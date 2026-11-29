@@ -382,6 +382,7 @@ def process_body_response(
     try:
         if adapter is not None and hasattr(adapter, "apply_body_semantic_ir"):
             result = adapter.apply_body_semantic_ir(handle, raw_body_response)
+            _record_body_ir_telemetry(handle, result)
             return result.prose, result
         from mind_runtime.semantic_ir.parser import extract_body_ir
 
@@ -395,6 +396,35 @@ def process_body_response(
             return extract_body_ir(raw_body_response).prose, None
         except Exception:  # noqa: BLE001
             return raw_body_response, None
+
+
+def _record_body_ir_telemetry(handle: Any, result: Any) -> None:
+    """Record Body `<mr_ir>` outcome into TransientTraceJournal (fail-open)."""
+    journal = get_trace_journal()
+    if journal is None or handle is None:
+        return
+    try:
+        interaction_id = getattr(handle, "interaction_id", str(handle))
+        status = "APPLIED" if getattr(result, "applied", False) else "NOOP"
+        if getattr(result, "parse_error", None):
+            status = "DEGRADED"
+        journal.record(
+            interaction_id=interaction_id,
+            stage="SEMANTIC_EXECUTION",
+            status=status,
+            occurred_at=datetime.now(UTC),
+            payload={
+                "mode": "body_semantic_ir",
+                "applied": bool(getattr(result, "applied", False)),
+                "affect_deltas": dict(getattr(result, "affect_deltas", ())),
+                "durable_unit_count": len(getattr(result, "durable_units", ())),
+                "dropped_ungrounded": int(getattr(result, "dropped_ungrounded", 0)),
+                "parse_error": getattr(result, "parse_error", None),
+            },
+            source_refs=(),
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ---------------------------------------------------------------------------
