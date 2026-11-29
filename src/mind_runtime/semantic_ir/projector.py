@@ -1,0 +1,167 @@
+"""Deterministic dual-consumer projectors over GroundedSemanticIR.
+
+Parse Once, Project Twice:
+1. MR Affect/State Consumer -> `mind_runtime.dynamics.engine.Impulse` + `LongitudinalProposal`
+2. Durable Memory Consumer  -> `DurableSemanticUnit` (ready for MR-Mem Step-2)
+"""
+
+from __future__ import annotations
+
+from mind_runtime.dynamics.engine import Impulse
+from mind_runtime.semantic_ir.contracts import (
+    DurableSemanticUnit,
+    GroundedSemanticIR,
+    LongitudinalProposal,
+    RelationalSignal,
+)
+
+# Deterministic ordinal -> numeric magnitude table (owned by MR, never by LLM).
+_INTENSITY_SCALE: dict[str, float] = {
+    "low": 0.08,
+    "medium": 0.18,
+    "high": 0.30,
+}
+
+# Deterministic (polarity, facet) -> affect dimension weights.
+_PROJECTION_TABLE: dict[tuple[str, str | None], dict[str, float]] = {
+    ("warm", "closeness"): {
+        "agent.affect.longing": -0.60,
+        "agent.affect.excitement": 0.75,
+        "agent.affect.anxiety": -0.35,
+    },
+    ("warm", "trust"): {
+        "agent.affect.anxiety": -0.60,
+        "agent.affect.excitement": 0.45,
+    },
+    ("warm", "reliability"): {
+        "agent.affect.excitement": 0.80,
+        "agent.affect.anxiety": -0.40,
+    },
+    ("warm", None): {
+        "agent.affect.excitement": 0.55,
+        "agent.affect.longing": -0.30,
+    },
+    ("friction", "reliability"): {
+        "agent.affect.anxiety": 0.90,
+        "agent.affect.irritation": 0.40,
+    },
+    ("friction", "boundary"): {
+        "agent.affect.irritation": 0.85,
+        "agent.affect.anxiety": 0.35,
+    },
+    ("friction", "closeness"): {
+        "agent.affect.longing": 0.70,
+        "agent.affect.anxiety": 0.50,
+    },
+    ("friction", "trust"): {
+        "agent.affect.anxiety": 0.85,
+        "agent.affect.irritation": 0.50,
+    },
+    ("friction", None): {
+        "agent.affect.irritation": 0.60,
+        "agent.affect.anxiety": 0.40,
+    },
+    ("rupture", "boundary"): {
+        "agent.affect.irritation": 1.10,
+        "agent.affect.anxiety": 0.75,
+    },
+    ("rupture", "trust"): {
+        "agent.affect.anxiety": 1.15,
+        "agent.affect.irritation": 0.80,
+    },
+    ("rupture", None): {
+        "agent.affect.irritation": 1.00,
+        "agent.affect.anxiety": 0.70,
+    },
+}
+
+_STATUS_DAMPING: dict[str, float] = {
+    "settled": 1.0,
+    "retracted": 1.0,
+    "tentative": 0.25,
+}
+
+
+def _project_signal(
+    sig: RelationalSignal,
+    *,
+    status: str,
+    evidence_id: str,
+    unit_idx: int,
+) -> tuple[list[Impulse], LongitudinalProposal | None]:
+    scale = _INTENSITY_SCALE[sig.intensity] * _STATUS_DAMPING[status]
+    weights = _PROJECTION_TABLE.get((sig.polarity, sig.facet)) or _PROJECTION_TABLE.get(
+        (sig.polarity, None), {}
+    )
+    facet_tag = sig.facet or "general"
+    source_ref = f"semantic_ir:{evidence_id}:u{unit_idx}:{sig.polarity}/{facet_tag}"
+    impulses = [
+        Impulse(
+            dimension=dim,
+            amount=round(scale * weight, 4),
+            source_ref=source_ref,
+        )
+        for dim, weight in weights.items()
+    ]
+
+    longitudinal: LongitudinalProposal | None = None
+    if status != "tentative" and sig.intensity in {"medium", "high"}:
+        target: float | None = None
+        if sig.polarity == "warm":
+            target = 0.85 if sig.intensity == "high" else 0.72
+        elif sig.polarity == "rupture":
+            target = 0.15 if sig.intensity == "high" else 0.25
+        elif sig.polarity == "friction":
+            target = 0.30 if sig.intensity == "high" else 0.42
+        if target is not None:
+            longitudinal = LongitudinalProposal(
+                dimension="agent.longitudinal.relationship_security",
+                proposed_value=target,
+                evidence_id=evidence_id,
+                reason=f"{sig.polarity}:{sig.intensity}:{sig.facet or 'general'}",
+            )
+    return impulses, longitudinal
+
+
+def project_to_impulses(
+    grounded_ir: GroundedSemanticIR,
+) -> tuple[tuple[Impulse, ...], tuple[LongitudinalProposal, ...]]:
+    """Project grounded units into deterministic DynamicsEngine Impulses."""
+    all_impulses: list[Impulse] = []
+    all_long: list[LongitudinalProposal] = []
+    for idx, gu in enumerate(grounded_ir.units):
+        sig = gu.unit.relational_signal
+        if sig is None:
+            continue
+        imps, lp = _project_signal(
+            sig,
+            status=gu.unit.status,
+            evidence_id=gu.evidence_id,
+            unit_idx=idx,
+        )
+        all_impulses.extend(imps)
+        if lp is not None:
+            all_long.append(lp)
+    return tuple(all_impulses), tuple(all_long)
+
+
+def project_to_durable_units(
+    grounded_ir: GroundedSemanticIR,
+) -> tuple[DurableSemanticUnit, ...]:
+    """Filter non-tentative `durable=True` units for MR-Mem / durable memory."""
+    out: list[DurableSemanticUnit] = []
+    for gu in grounded_ir.units:
+        unit = gu.unit
+        if not unit.durable or unit.status == "tentative":
+            continue
+        out.append(
+            DurableSemanticUnit(
+                summary=unit.summary,
+                quote=unit.quote,
+                kind=unit.kind,
+                action="retract" if unit.status == "retracted" else "admit",
+                time_expr=unit.time_expr,
+                evidence_id=gu.evidence_id,
+            )
+        )
+    return tuple(out)
