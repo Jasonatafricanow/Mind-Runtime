@@ -110,3 +110,86 @@ def test_process_body_response_strips_tag_and_evolves_state(
         assert res_none is None
     finally:
         backend.close()
+
+
+def test_hermes_patch_template_wires_process_body_response_before_commit() -> None:
+    template = Path(__file__).resolve().parents[2] / (
+        "xiyue/patches/hermes-0.19.0-mr-current.patch.template"
+    )
+    text = template.read_text(encoding="utf-8")
+    proc_idx = text.index("_mr_seam.process_body_response")
+    commit_idx = text.index("_active_adapter.commit_turn(_mr_handle)")
+    assert proc_idx < commit_idx
+    assert "@@ -20963,6 +21031,34 @@" in text
+    assert "@@ -22817,6 +22913,10 @@" in text
+
+
+def test_process_body_response_records_ow_telemetry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class _StubPort:
+        pass
+
+    recorded: list[dict[str, object]] = []
+
+    class _FakeJournal:
+        def record(self, **kwargs: object) -> None:
+            recorded.append(kwargs)
+
+    monkeypatch.setenv("MR_BODY_SEMANTIC_IR_ENABLED", "true")
+    monkeypatch.setattr(mr_seam, "get_trace_journal", lambda *a, **kw: _FakeJournal())
+    backend = SqliteStateBackend(tmp_path / "state.sqlite")
+    try:
+        adapter = XiyueMRAdapter(
+            _StubPort(),  # type: ignore[arg-type]
+            runtime_id="xiyue",
+            semantic_ir_consumer=BodySemanticIRConsumer(
+                persona=kayla_v0_profile(),
+                state_backend=backend,
+                runtime_id="xiyue",
+            ),
+        )
+        handle = MrTurnHandle(
+            interaction_id="seam-ow-1",
+            turn_id="t-ow-1",
+            user_message="算了，反正你每次也记不住我说过的事。",
+            channel="weixin",
+        )
+        raw = (
+            "对不起，是我没记牢。\n"
+            "<mr_ir>"
+            + json.dumps(
+                {
+                    "schema_version": "semantic_ir_v1",
+                    "units": [
+                        {
+                            "quote": "反正你每次也记不住我说过的事",
+                            "kind": "feedback",
+                            "status": "settled",
+                            "durable": True,
+                            "summary": "用户对对方反复遗忘感到失望",
+                            "relational_signal": {
+                                "polarity": "friction",
+                                "intensity": "high",
+                                "facet": "trust",
+                            },
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            + "</mr_ir>"
+        )
+        prose, result = mr_seam.process_body_response(adapter, handle, raw)
+        assert prose == "对不起，是我没记牢。"
+        assert result is not None and result.applied is True
+        assert len(recorded) == 1
+        assert recorded[0]["stage"] == "SEMANTIC_EXECUTION"
+        assert recorded[0]["status"] == "APPLIED"
+        payload = recorded[0]["payload"]
+        assert isinstance(payload, dict)
+        assert payload["mode"] == "body_semantic_ir"
+        assert payload["durable_unit_count"] == 1
+    finally:
+        backend.close()
