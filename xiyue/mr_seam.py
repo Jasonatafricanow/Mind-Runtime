@@ -308,11 +308,26 @@ def get_mr_adapter():
                     # Native Delta admission owns the online memory path in composition.
                     # Keep the legacy Raw -> extractor -> pair-adapter pipeline disconnected.
                     memory_enabled = False
+                dc_config = composition["decision_context_config"]
+                if (
+                    mr_mem is not None
+                    and dc_config is not None
+                    and "memory.mr_mem_projection" not in dc_config.allowed_history_kinds
+                ):
+                    from dataclasses import replace as _dc_replace
+
+                    dc_config = _dc_replace(
+                        dc_config,
+                        allowed_history_kinds=(
+                            *dc_config.allowed_history_kinds,
+                            "memory.mr_mem_projection",
+                        ),
+                    )
                 adapter = default_adapter(
                     mr_mem=mr_mem,
                     persona=composition["persona"],
                     situation=composition["situation"],
-                    decision_context_config=composition["decision_context_config"],
+                    decision_context_config=dc_config,
                     effect_rules=composition["effect_rules"],
                     definitions=composition["definitions"],
                     appraisal_producer=composition["appraisal_producer"],

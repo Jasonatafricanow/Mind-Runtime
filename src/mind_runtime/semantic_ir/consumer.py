@@ -18,14 +18,20 @@ from mind_runtime.contracts import (
 )
 from mind_runtime.dynamics.engine import DynamicsEngine
 from mind_runtime.dynamics.persona import PersonaProfile
-from mind_runtime.semantic_ir.contracts import BodyIRApplicationResult
+from mind_runtime.homeostasis.contracts import (
+    CandidateStateDelta,
+    StateUpdateDecision,
+    StateUpdateDisposition,
+)
+from mind_runtime.semantic_ir.contracts import BodyIRApplicationResult, LongitudinalProposal
 from mind_runtime.semantic_ir.parser import extract_body_ir, ground_semantic_ir
 from mind_runtime.semantic_ir.projector import project_to_durable_units, project_to_impulses
+from mind_runtime.slow_plasticity.writer import SlowPlasticityWriter
 from mind_runtime.state.persistence import SqliteStateBackend
 
 
 class BodySemanticIRConsumer:
-    """Applies Body LLM's <mr_ir> trailer to MR's canonical affect plane."""
+    """Applies Body LLM's <mr_ir> trailer to MR's fast affect & slow longitudinal planes."""
 
     def __init__(
         self,
@@ -34,10 +40,12 @@ class BodySemanticIRConsumer:
         state_backend: SqliteStateBackend,
         runtime_id: str,
         agent_id: str | None = None,
+        slow_plasticity_writer: SlowPlasticityWriter | None = None,
     ) -> None:
         self._engine = DynamicsEngine(persona=persona)
         self._state_backend = state_backend
         self._runtime_id = runtime_id
+        self._slow_writer = slow_plasticity_writer
         self._agent_scope = Scope(
             domain=ScopeDomain.AGENT,
             agent_id=agent_id or runtime_id,
@@ -159,11 +167,49 @@ class BodySemanticIRConsumer:
                 for row in to_save:
                     self._state_backend.save_state(row)
 
+        slow_flushed = self._apply_longitudinal(long_proposals, now=now)
+
         return BodyIRApplicationResult(
             prose=extracted.prose,
-            applied=bool(to_save),
+            applied=bool(to_save) or slow_flushed,
             affect_deltas=tuple(deltas),
             longitudinal_proposals=long_proposals,
             durable_units=durable_units,
             dropped_ungrounded=grounded.dropped_ungrounded,
         )
+
+    def _apply_longitudinal(
+        self,
+        proposals: tuple[LongitudinalProposal, ...],
+        *,
+        now: datetime,
+    ) -> bool:
+        """Persist qualifying longitudinal proposals via SlowPlasticityWriter (ADR-0017)."""
+        if not proposals or self._slow_writer is None:
+            return False
+        accepted_any = False
+        for idx, prop in enumerate(proposals):
+            salience = 0.85 if ":high:" in prop.reason else 0.70
+            candidate = CandidateStateDelta(
+                target_dimension=prop.dimension,
+                proposed_value=prop.proposed_value,
+                scope=self._agent_scope,
+                evidence_refs=(prop.evidence_id,),
+                salience=salience,
+                confidence=0.90,
+                source_event_ref=f"semantic_ir:{prop.evidence_id}:long{idx}",
+                observed_at=now,
+            )
+            decision = StateUpdateDecision(
+                candidate=candidate,
+                prior_value=None,
+                decision=StateUpdateDisposition.SLOW_ACCEPT,
+                reason_code=f"semantic_ir:{prop.reason}",
+                decided_at=now,
+            )
+            if self._slow_writer.accept(decision, target_scope=self._agent_scope) is not None:
+                accepted_any = True
+        if not accepted_any:
+            return False
+        flushed = self._slow_writer.flush(self._agent_scope)
+        return bool(flushed)

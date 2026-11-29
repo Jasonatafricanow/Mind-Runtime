@@ -143,6 +143,7 @@ class MrTurnHandle:
     user_message: str
     channel: str
     bounded_context: object | None = None
+    session_id: str = ""
 
 
 class XiyueMRAdapter:
@@ -215,6 +216,7 @@ class XiyueMRAdapter:
                 user_message=message,
                 channel=channel,
                 bounded_context=bounded,
+                session_id=session_id,
             )
         except Exception as exc:  # noqa: BLE001 — fail-soft boundary
             _logger.warning("MR begin_turn exception (fail-soft): %s", exc)
@@ -269,12 +271,14 @@ class XiyueMRAdapter:
                 parse_error=extracted.parse_error,
             )
         try:
-            return self._semantic_ir_consumer.apply(
+            result = self._semantic_ir_consumer.apply(
                 interaction_id=handle.interaction_id,
                 raw_user_text=handle.user_message,
                 raw_body_response=raw_body_response,
                 occurred_at=occurred_at,
             )
+            self._sync_turn_to_mr_mem(handle=handle, prose=result.prose, occurred_at=occurred_at)
+            return result
         except Exception as exc:  # noqa: BLE001 — fail-soft host boundary
             _logger.warning("MR apply_body_semantic_ir failed (fail-soft): %s", exc)
             extracted = extract_body_ir(raw_body_response)
@@ -286,6 +290,29 @@ class XiyueMRAdapter:
                 durable_units=(),
                 parse_error=str(exc),
             )
+
+    def _sync_turn_to_mr_mem(
+        self,
+        *,
+        handle: MrTurnHandle,
+        prose: str,
+        occurred_at: datetime | None,
+    ) -> None:
+        """Fail-open delivery of the clean turn pair to bound MR-Mem core."""
+        if self.memory is None or not prose.strip():
+            return
+        try:
+            ts_ms = int((occurred_at or datetime.now(UTC)).timestamp() * 1000)
+            self.memory.add(
+                request_id=handle.interaction_id,
+                session_id=handle.session_id or handle.channel,
+                messages=[
+                    {"role": "user", "content": handle.user_message, "timestamp": ts_ms},
+                    {"role": "assistant", "content": prose, "timestamp": ts_ms + 1},
+                ],
+            )
+        except Exception as exc:  # noqa: BLE001 — never fail reply on memory outage
+            _logger.warning("MR-Mem core add failed (fail-open): %s", exc)
 
     def guard_turn_prose(self, handle: MrTurnHandle, prose: str) -> bool:
         """Run MR ExpressionGuard before Body transports a SURFACE_V1 reply."""
@@ -505,6 +532,7 @@ def default_adapter(
             persona=persona,
             state_backend=state_backend,
             runtime_id=binding.runtime_id,
+            slow_plasticity_writer=getattr(orchestrator, "_slow_writer", None),
         )
     port = MindRuntimeHostAdapter(orchestrator=orchestrator)
     return XiyueMRAdapter(
