@@ -14,10 +14,10 @@ from mind_runtime.semantic_ir import BODY_IR_INSTRUCTION, BodySemanticIRConsumer
 from mind_runtime.state.persistence import SqliteStateBackend
 
 
-def test_load_production_composition_skips_online_models_when_body_ir_enabled(
+def test_load_production_composition_skips_online_models_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("MR_BODY_SEMANTIC_IR_ENABLED", "true")
+    monkeypatch.delenv("MR_BODY_SEMANTIC_IR_ENABLED", raising=False)
     monkeypatch.delenv("MR_SEMANTIC_PROVIDER", raising=False)
     monkeypatch.delenv("GLM_API_KEY", raising=False)
     monkeypatch.delenv("APPRAISAL_API_KEY", raising=False)
@@ -28,13 +28,13 @@ def test_load_production_composition_skips_online_models_when_body_ir_enabled(
     assert comp["persona"] is not None
 
 
-def test_render_bounded_appends_body_ir_instruction_only_when_enabled(
+def test_render_bounded_appends_body_ir_instruction_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("MR_BODY_SEMANTIC_IR_ENABLED", raising=False)
+    monkeypatch.setenv("MR_BODY_SEMANTIC_IR_ENABLED", "false")
     assert mr_seam.render_bounded(None) is None
 
-    monkeypatch.setenv("MR_BODY_SEMANTIC_IR_ENABLED", "true")
+    monkeypatch.delenv("MR_BODY_SEMANTIC_IR_ENABLED", raising=False)
     rendered = mr_seam.render_bounded(None)
     assert rendered == BODY_IR_INSTRUCTION
 
@@ -72,14 +72,14 @@ def test_process_body_response_strips_tag_and_evolves_state(
         + "</mr_ir>"
     )
 
-    # Disabled: pass-through untouched
-    monkeypatch.delenv("MR_BODY_SEMANTIC_IR_ENABLED", raising=False)
+    # Explicitly disabled: pass-through untouched
+    monkeypatch.setenv("MR_BODY_SEMANTIC_IR_ENABLED", "false")
     prose_off, res_off = mr_seam.process_body_response(None, None, raw)
     assert prose_off == raw
     assert res_off is None
 
-    # Enabled with real adapter + SQLite backend
-    monkeypatch.setenv("MR_BODY_SEMANTIC_IR_ENABLED", "true")
+    # Default (enabled) with real adapter + SQLite backend
+    monkeypatch.delenv("MR_BODY_SEMANTIC_IR_ENABLED", raising=False)
     backend = SqliteStateBackend(tmp_path / "state.sqlite")
     try:
         adapter = XiyueMRAdapter(
