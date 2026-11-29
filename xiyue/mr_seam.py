@@ -42,8 +42,16 @@ def _env_enabled(name: str) -> bool:
 
 
 def body_semantic_ir_enabled() -> bool:
-    """ADR-0034 opt-in flag: Body LLM owns online semantics via `<mr_ir>` trailer."""
-    return _env_enabled("MR_BODY_SEMANTIC_IR_ENABLED")
+    """ADR-0034 default-ON flag: Body LLM owns online semantics via `<mr_ir>` trailer.
+
+    Online side-model calls (GLM semantic provider + DeepSeek appraisal model)
+    are disabled by default. Set `MR_BODY_SEMANTIC_IR_ENABLED=false` only to
+    opt back into the legacy side-model path.
+    """
+    raw = os.environ.get("MR_BODY_SEMANTIC_IR_ENABLED")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
 def get_readiness_file_path() -> Path:

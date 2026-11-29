@@ -70,6 +70,7 @@ def test_semantic_provider_rejects_invalid_mode() -> None:
 
 
 def test_mode_enabled_missing_provider_selection_fails_closed(monkeypatch) -> None:
+    monkeypatch.setenv("MR_BODY_SEMANTIC_IR_ENABLED", "false")
     monkeypatch.delenv("MR_SEMANTIC_PROVIDER", raising=False)
     monkeypatch.delenv("GLM_API_KEY", raising=False)
     seam = _load_seam()
@@ -78,6 +79,7 @@ def test_mode_enabled_missing_provider_selection_fails_closed(monkeypatch) -> No
 
 
 def test_mode_enabled_missing_provider_credential_fails_closed(monkeypatch) -> None:
+    monkeypatch.setenv("MR_BODY_SEMANTIC_IR_ENABLED", "false")
     monkeypatch.setenv("MR_SEMANTIC_PROVIDER", "glm")
     monkeypatch.delenv("GLM_API_KEY", raising=False)
     seam = _load_seam()
@@ -86,6 +88,7 @@ def test_mode_enabled_missing_provider_credential_fails_closed(monkeypatch) -> N
 
 
 def test_mode_enabled_constructs_provider(monkeypatch) -> None:
+    monkeypatch.setenv("MR_BODY_SEMANTIC_IR_ENABLED", "false")
     monkeypatch.setenv("MR_SEMANTIC_PROVIDER", "glm")
     monkeypatch.setenv("GLM_API_KEY", "test-key")
     seam = _load_seam()
