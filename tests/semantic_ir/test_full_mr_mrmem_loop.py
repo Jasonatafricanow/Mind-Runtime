@@ -174,27 +174,31 @@ def test_full_end_to_end_body_ir_slow_plasticity_mr_mem_and_restart(
             )
             + "</mr_ir>"
         )
+        assert adapter1.commit_turn(handle1) is True
         clean_prose, ir_result = mr_seam.process_body_response(adapter1, handle1, raw_body_reply)
         assert clean_prose == "没事，工作要紧，晚饭改天再约，也祝你去上海组一切顺利。"
         assert ir_result is not None and ir_result.applied is True
         assert dict(ir_result.affect_deltas)["agent.affect.anxiety"] > 0
         assert len(ir_result.longitudinal_proposals) == 1
         assert len(ir_result.durable_units) == 2
-        assert adapter1.commit_turn(handle1) is True
 
         # Verify MR-Mem received the clean Turn 1 pair (without <mr_ir> tag)
         assert len(mrmem_srv.added) == 1
         assert mrmem_srv.added[0]["session_id"] == "sess-1"
         assert "<mr_ir>" not in mrmem_srv.added[0]["messages"][1]["content"]
 
-        # Verify BOTH fast affect and slow longitudinal persisted in SQLite
+        # Verify BOTH fast affect (v2 > baseline) and slow longitudinal persisted in SQLite
         paths = resolve_storage_paths(binding)
         check_db = SqliteStateBackend(paths.state_db)
         try:
-            dims = {row.dimension: row for row in check_db.load_states()}
-            assert "agent.affect.anxiety" in dims
-            assert "agent.longitudinal.relationship_security" in dims
-            assert dims["agent.longitudinal.relationship_security"].value == pytest.approx(0.42)
+            latest: dict[str, Any] = {}
+            for row in check_db.load_states():
+                prev = latest.get(row.dimension)
+                if prev is None or row.version > prev.version:
+                    latest[row.dimension] = row
+            assert latest["agent.affect.anxiety"].version == 2
+            assert latest["agent.affect.anxiety"].value == pytest.approx(0.3634, abs=1e-3)
+            assert latest["agent.longitudinal.relationship_security"].value == pytest.approx(0.42)
         finally:
             check_db.close()
 

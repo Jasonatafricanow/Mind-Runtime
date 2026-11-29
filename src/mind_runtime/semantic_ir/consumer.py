@@ -48,7 +48,7 @@ class BodySemanticIRConsumer:
         self._slow_writer = slow_plasticity_writer
         self._agent_scope = Scope(
             domain=ScopeDomain.AGENT,
-            agent_id=agent_id or runtime_id,
+            agent_id=agent_id or persona.persona_id,
             persona_id=persona.persona_id,
         )
 
