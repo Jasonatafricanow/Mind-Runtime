@@ -53,7 +53,7 @@ def _write(path: Path, profile: dict) -> Path:
 
 def _process(root: Path, action: str, source: str, version: int = 2, digest: str = ""):
     repo_root = Path(__file__).resolve().parents[2]
-    env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+    env = {**os.environ, "PYTHONPATH": str(repo_root / "src"), "PYTHONUTF8": "1"}
     program = (
         "from mind_runtime.persona_publication import "
         "PersonaConfigPublicationRepository,PersonaRevisionRef;"
@@ -68,6 +68,8 @@ def _process(root: Path, action: str, source: str, version: int = 2, digest: str
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
 
