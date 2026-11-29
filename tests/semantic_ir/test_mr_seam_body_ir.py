@@ -112,14 +112,15 @@ def test_process_body_response_strips_tag_and_evolves_state(
         backend.close()
 
 
-def test_hermes_patch_template_wires_process_body_response_before_commit() -> None:
+def test_hermes_patch_template_wires_process_body_response_after_commit() -> None:
     template = Path(__file__).resolve().parents[2] / (
         "xiyue/patches/hermes-0.19.0-mr-current.patch.template"
     )
     text = template.read_text(encoding="utf-8")
-    proc_idx = text.index("_mr_seam.process_body_response")
     commit_idx = text.index("_active_adapter.commit_turn(_mr_handle)")
-    assert proc_idx < commit_idx
+    proc_idx = text.index("_mr_seam.process_body_response")
+    on_commit_idx = text.index("_mr_seam.on_turn_commit")
+    assert commit_idx < proc_idx < on_commit_idx
     assert "@@ -20963,6 +21031,34 @@" in text
     assert "@@ -22817,6 +22913,10 @@" in text
 

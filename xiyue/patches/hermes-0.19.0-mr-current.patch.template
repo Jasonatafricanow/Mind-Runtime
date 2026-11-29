@@ -96,13 +96,13 @@ __PATCH_CONTEXT_BLANK_13__
 +                    _active_adapter = _mr_seam.get_mr_adapter() if _mr_seam else None
 +                    if _active_adapter is not None:
 +                        if final_response:
++                            _active_adapter.commit_turn(_mr_handle)
 +                            if _mr_seam is not None and hasattr(_mr_seam, "process_body_response"):
 +                                final_response, _ = _mr_seam.process_body_response(
 +                                    _active_adapter,
 +                                    _mr_handle,
 +                                    final_response,
 +                                )
-+                            _active_adapter.commit_turn(_mr_handle)
 +                            if _mr_seam is not None and hasattr(_mr_seam, "on_turn_commit"):
 +                                _mr_seam.on_turn_commit(
 +                                    handle=_mr_handle,
