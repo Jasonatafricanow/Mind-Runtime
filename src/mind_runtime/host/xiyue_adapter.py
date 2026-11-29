@@ -52,6 +52,8 @@ if TYPE_CHECKING:
     from mind_runtime.integrations.mr_mem_core import MrMemClient
     from mind_runtime.memory.retrieval import RetrievalProvider
     from mind_runtime.runtime_binding import RuntimeBinding
+    from mind_runtime.semantic_ir.consumer import BodySemanticIRConsumer
+    from mind_runtime.semantic_ir.contracts import BodyIRApplicationResult
     from mind_runtime.situation.builder import SituationBuilder
     from mind_runtime.state.definitions import StateDefinitionRegistry
 
@@ -158,6 +160,7 @@ class XiyueMRAdapter:
         user_id: str = "user",
         persona_id: str | None = None,
         memory: MrMemClient | None = None,
+        semantic_ir_consumer: BodySemanticIRConsumer | None = None,
     ) -> None:
         if memory is not None and memory.user_id != user_id:
             raise ValueError("MR-Mem client and MR adapter must share user_id")
@@ -167,6 +170,7 @@ class XiyueMRAdapter:
         self._user_id = user_id
         self._persona_id = persona_id
         self._scope = Scope(domain=ScopeDomain.USER, user_id=user_id)
+        self._semantic_ir_consumer = semantic_ir_consumer
 
     # ---- begin -----------------------------------------------------------
 
@@ -238,6 +242,50 @@ class XiyueMRAdapter:
         except Exception as exc:  # noqa: BLE001
             _logger.warning("MR commit_turn exception: %s", exc)
             return False
+
+    def apply_body_semantic_ir(
+        self,
+        handle: MrTurnHandle | None,
+        raw_body_response: str,
+        *,
+        occurred_at: datetime | None = None,
+    ) -> BodyIRApplicationResult:
+        """Strip `<mr_ir>` from Body output and evolve MR affect deterministically (ADR-0034).
+
+        Fail-soft: always returns clean user-facing prose even if MR is disabled,
+        the consumer is unwired, or the trailing `<mr_ir>` JSON is malformed.
+        """
+        from mind_runtime.semantic_ir.contracts import BodyIRApplicationResult
+        from mind_runtime.semantic_ir.parser import extract_body_ir
+
+        if handle is None or self._semantic_ir_consumer is None:
+            extracted = extract_body_ir(raw_body_response)
+            return BodyIRApplicationResult(
+                prose=extracted.prose,
+                applied=False,
+                affect_deltas=(),
+                longitudinal_proposals=(),
+                durable_units=(),
+                parse_error=extracted.parse_error,
+            )
+        try:
+            return self._semantic_ir_consumer.apply(
+                interaction_id=handle.interaction_id,
+                raw_user_text=handle.user_message,
+                raw_body_response=raw_body_response,
+                occurred_at=occurred_at,
+            )
+        except Exception as exc:  # noqa: BLE001 — fail-soft host boundary
+            _logger.warning("MR apply_body_semantic_ir failed (fail-soft): %s", exc)
+            extracted = extract_body_ir(raw_body_response)
+            return BodyIRApplicationResult(
+                prose=extracted.prose,
+                applied=False,
+                affect_deltas=(),
+                longitudinal_proposals=(),
+                durable_units=(),
+                parse_error=str(exc),
+            )
 
     def guard_turn_prose(self, handle: MrTurnHandle, prose: str) -> bool:
         """Run MR ExpressionGuard before Body transports a SURFACE_V1 reply."""
@@ -448,5 +496,21 @@ def default_adapter(
         delivery_db=delivery_db,
         expression_guard=expression_guard,
     )
+    semantic_ir_consumer = None
+    state_backend = getattr(orchestrator, "_state_backend", None)
+    if persona is not None and state_backend is not None:
+        from mind_runtime.semantic_ir.consumer import BodySemanticIRConsumer
+
+        semantic_ir_consumer = BodySemanticIRConsumer(
+            persona=persona,
+            state_backend=state_backend,
+            runtime_id=binding.runtime_id,
+        )
     port = MindRuntimeHostAdapter(orchestrator=orchestrator)
-    return XiyueMRAdapter(port, runtime_id=binding.runtime_id, user_id=user_id, memory=mr_mem)
+    return XiyueMRAdapter(
+        port,
+        runtime_id=binding.runtime_id,
+        user_id=user_id,
+        memory=mr_mem,
+        semantic_ir_consumer=semantic_ir_consumer,
+    )
