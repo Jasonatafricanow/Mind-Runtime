@@ -33,7 +33,7 @@ def _latest_states(db_path: Path) -> dict[str, tuple[int, object]]:
 
 
 def test_xiyue_and_kayla_are_physically_isolated_with_distinct_personas(tmp_path: Path) -> None:
-    pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", default_user_id="jason")
+    pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", default_user_id="user")
     client = TestClient(create_app(pool))
 
     # 1. Xiyue experiences friction -> anxiety rises & relationship_security drops to 0.42

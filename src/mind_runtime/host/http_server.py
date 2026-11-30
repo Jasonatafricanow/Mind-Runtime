@@ -246,7 +246,7 @@ class MultiAgentRuntimePool:
         self,
         storage_root: Path | str,
         *,
-        default_user_id: str = "jason",
+        default_user_id: str = "user",
         persona_by_agent: Mapping[str, PersonaProfile] | None = None,
         mr_mem_url: str | None = None,
         mr_mem_token_env: str | None = None,
@@ -579,7 +579,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--default-user-id",
-        default=os.environ.get("MR_USER_ID", "jason"),
+        default=os.environ.get("MR_USER_ID", "user"),
     )
     parser.add_argument(
         "--mr-mem-url",
