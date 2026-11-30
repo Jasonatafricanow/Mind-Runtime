@@ -180,13 +180,14 @@ def test_full_end_to_end_body_ir_slow_plasticity_mr_mem_and_restart(
         assert clean_prose == "没事，工作要紧，晚饭改天再约，也祝你去上海组一切顺利。"
         assert ir_result is not None and ir_result.applied is True
         assert dict(ir_result.affect_deltas)["agent.affect.anxiety"] > 0
-        assert len(ir_result.longitudinal_proposals) == 1
+        # ADR-0017 / ADR-0018 superseded: no scalar relationship_security written.
+        assert ir_result.longitudinal_proposals == ()
         assert len(ir_result.durable_units) == 2
 
         # A5: adapter must NOT duplicate MR-Mem writes (NativeMemoryDelivery owns /add).
         assert len(mrmem_srv.added) == 0
 
-        # Single-writer fast affect (v1 updated in-lease) + gated slow longitudinal persisted.
+        # Single-writer fast affect (v1 updated in-lease) persisted; no superseded slow score.
         paths = resolve_storage_paths(binding)
         check_db = SqliteStateBackend(paths.state_db)
         try:
@@ -201,8 +202,7 @@ def test_full_end_to_end_body_ir_slow_plasticity_mr_mem_and_restart(
                 for row in check_db.load_states()
                 if row.dimension == "agent.longitudinal.relationship_security"
             ]
-            assert len(slow_rows) == 1
-            assert slow_rows[0].value == pytest.approx(0.42)
+            assert slow_rows == []
         finally:
             check_db.close()
 

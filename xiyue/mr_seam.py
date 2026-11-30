@@ -411,7 +411,7 @@ def _record_body_ir_telemetry(handle: Any, result: Any) -> None:
         return
     try:
         interaction_id = getattr(handle, "interaction_id", str(handle))
-        status = "APPLIED" if getattr(result, "applied", False) else "NOOP"
+        status = "STAGED" if getattr(result, "applied", False) else "NOOP"
         if getattr(result, "parse_error", None):
             status = "DEGRADED"
         journal.record(
@@ -421,7 +421,7 @@ def _record_body_ir_telemetry(handle: Any, result: Any) -> None:
             occurred_at=datetime.now(UTC),
             payload={
                 "mode": "body_semantic_ir",
-                "applied": bool(getattr(result, "applied", False)),
+                "staged": bool(getattr(result, "applied", False)),
                 "affect_deltas": dict(getattr(result, "affect_deltas", ())),
                 "durable_unit_count": len(getattr(result, "durable_units", ())),
                 "dropped_ungrounded": int(getattr(result, "dropped_ungrounded", 0)),

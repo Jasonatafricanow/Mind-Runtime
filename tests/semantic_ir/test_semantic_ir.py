@@ -154,7 +154,8 @@ def test_dual_projection_separates_affect_and_durable_memory() -> None:
 
     assert any(imp.dimension == "agent.affect.excitement" and imp.amount > 0 for imp in impulses)
     assert any(imp.dimension == "agent.affect.longing" and imp.amount < 0 for imp in impulses)
-    assert len(long_props) == 1 and long_props[0].proposed_value > 0.5
+    # ADR-0017 / ADR-0018 superseded: no scalar slow relationship score emitted.
+    assert long_props == ()
     assert len(durable) == 1
     assert durable[0].summary == "用户下周三调岗上海组"
     assert durable[0].action == "admit"
@@ -256,7 +257,7 @@ def test_body_semantic_ir_consumer_stages_in_lease_and_persists_on_commit(
     # Single-writer guarantee: commit_turn persists atomically inside the lease.
     assert adapter.commit_turn(handle) is True
 
-    # Reopen SQLite from disk and confirm single canonical version + gated slow state.
+    # Reopen SQLite from disk: single canonical affect version, NO superseded scalar slow score.
     reopened = SqliteStateBackend(db_path)
     try:
         rows = [row for row in reopened.load_states() if row.dimension == "agent.affect.irritation"]
@@ -268,7 +269,7 @@ def test_body_semantic_ir_consumer_stages_in_lease_and_persists_on_commit(
             for row in reopened.load_states()
             if row.dimension == "agent.longitudinal.relationship_security"
         ]
-        assert len(slow_rows) == 1
+        assert slow_rows == []
     finally:
         reopened.close()
 

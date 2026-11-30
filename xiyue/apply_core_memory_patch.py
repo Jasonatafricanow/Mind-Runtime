@@ -5,6 +5,7 @@ from pathlib import Path
 
 BEGIN = "                        _mr_handle, _mr_verdict = _mr_seam.begin_turn_clean("
 COMMIT = "                            _active_adapter.commit_turn(_mr_handle)"
+COMMIT_IF = "                            if _active_adapter.commit_turn(_mr_handle):"
 MARKER = "# MR-Mem core HTTP synchronization"
 
 
@@ -14,7 +15,9 @@ def render(source, repo_root):
         if source.count(MARKER) != 1 or source.count("_core_sync(") != 2 or root not in source:
             raise ValueError("incomplete core memory patch or different repository")
         return source
-    if (source.count(BEGIN) != 1 or source.count(COMMIT) != 1
+    has_plain = source.count(COMMIT) == 1
+    has_if = source.count(COMMIT_IF) == 1
+    if (source.count(BEGIN) != 1 or (not has_plain and not has_if)
             or "# MR-Mem native source synchronization" in source):
         raise ValueError("Hermes MR seam drift or competing native writer")
     newline = "\r\n" if "\r\n" in source else "\n"
@@ -30,7 +33,7 @@ def render(source, repo_root):
         "_active_adapter, after_commit=True)",
     ))
     patched = source.replace(BEGIN, before + newline + BEGIN, 1)
-    patched = patched.replace(COMMIT, committed, 1)
+    patched = patched.replace(COMMIT_IF if has_if else COMMIT, committed, 1)
     compile(patched, "gateway/run.py", "exec")
     return patched
 

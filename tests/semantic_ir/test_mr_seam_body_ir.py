@@ -118,11 +118,12 @@ def test_hermes_patch_template_passes_real_git_apply_check_and_upgrade(tmp_path:
     repo_root = Path(__file__).resolve().parents[2]
     rendered = apply_mr_patch._render_template(repo_root, tmp_path / "site-packages")
 
-    # Verify in-lease ordering: process_body_response runs BEFORE commit_turn.
+    # Verify in-lease ordering + commit_turn bool guard -> on_turn_commit / on_turn_abort.
     proc_idx = rendered.index("_mr_seam.process_body_response")
-    commit_idx = rendered.index("_active_adapter.commit_turn(_mr_handle)")
+    commit_idx = rendered.index("if _active_adapter.commit_turn(_mr_handle):")
     on_commit_idx = rendered.index("_mr_seam.on_turn_commit")
-    assert proc_idx < commit_idx < on_commit_idx
+    commit_failed_idx = rendered.index('reason="commit_failed"')
+    assert proc_idx < commit_idx < on_commit_idx < commit_failed_idx
 
     # Reconstruct a minimal synthetic gateway/run.py matching every context line & hunk line number.
     hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -165,16 +166,39 @@ def test_hermes_patch_template_passes_real_git_apply_check_and_upgrade(tmp_path:
     )
     assert proc.returncode == 0, f"git apply --check failed: {proc.stderr}"
 
-    # Verify _rewrite_current upgrades an older patched gateway to include process_body_response.
-    legacy_patched = (
+    # Verify _rewrite_current upgrades BOTH plain and Core-patched gateways (both orders).
+    from xiyue import apply_core_memory_patch
+
+    base_gateway = (
+        "def run():\n"
+        "    if True:\n"
+        "        if True:\n"
+        "            if True:\n"
+        "                if True:\n"
+        "                    if True:\n"
+        "                        _mr_handle, _mr_verdict = _mr_seam.begin_turn_clean(\n"
+        "                            None)\n"
         "                        if final_response:\n"
         "                            _active_adapter.commit_turn(_mr_handle)\n"
     )
-    upgraded = apply_mr_patch._rewrite_current(
-        legacy_patched, repo_root, tmp_path / "site-packages"
+    # Order A: Core patch first, then MR upgrade
+    core_then_mr = apply_mr_patch._rewrite_current(
+        apply_core_memory_patch.render(base_gateway, repo_root),
+        repo_root,
+        tmp_path / "site-packages",
     )
-    assert "process_body_response" in upgraded
-    assert upgraded.index("process_body_response") < upgraded.index("commit_turn")
+    assert core_then_mr.count("_mr_seam.process_body_response(") == 1
+    assert core_then_mr.count("_core_sync(") == 2
+    assert core_then_mr.index("_mr_seam.process_body_response(") < core_then_mr.index("commit_turn")
+
+    # Order B: MR upgrade first, then Core patch
+    mr_then_core = apply_core_memory_patch.render(
+        apply_mr_patch._rewrite_current(base_gateway, repo_root, tmp_path / "site-packages"),
+        repo_root,
+    )
+    assert mr_then_core.count("_mr_seam.process_body_response(") == 1
+    assert mr_then_core.count("_core_sync(") == 2
+    assert mr_then_core.index("_mr_seam.process_body_response(") < mr_then_core.index("commit_turn")
 
 
 def test_process_body_response_records_ow_telemetry(
@@ -232,8 +256,9 @@ def test_process_body_response_records_ow_telemetry(
     assert result is not None and result.applied is True
     assert len(recorded) == 1
     assert recorded[0]["stage"] == "SEMANTIC_EXECUTION"
-    assert recorded[0]["status"] == "APPLIED"
+    assert recorded[0]["status"] == "STAGED"
     payload = recorded[0]["payload"]
     assert isinstance(payload, dict)
     assert payload["mode"] == "body_semantic_ir"
+    assert payload["staged"] is True
     assert payload["durable_unit_count"] == 1
