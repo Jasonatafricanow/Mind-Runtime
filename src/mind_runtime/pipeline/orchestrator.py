@@ -1543,6 +1543,140 @@ class TurnOrchestrator:
             at=self._clock.now(),
         )
 
+    def stage_body_semantic_ir(
+        self,
+        *,
+        interaction_id: str,
+        impulses: Sequence[Any],
+        longitudinal_proposals: Sequence[Any],
+        evidence_id: str,
+        now: datetime | None = None,
+    ) -> tuple[tuple[tuple[str, float], ...], bool]:
+        """Stage Body-owned `<mr_ir>` proposals INSIDE the active turn lease.
+
+        Must be called after `begin_turn` / `run` and BEFORE `commit_turn` so
+        that:
+        1. `TurnOrchestrator.commit_turn()` remains the single canonical writer
+           for `agent.affect.*` within the namespace admission lease (MR-RUNTIME-05).
+        2. Longitudinal proposals are evaluated by the real configured
+           HomeostasisGate (`decide()`), never fabricated as `SLOW_ACCEPT`, and
+           persisted atomically via `commit_turn()`'s `SlowPlasticityWriter` tx.
+        """
+        turn = self._require_turn()
+        if self.state in {TurnState.COMMITTED, TurnState.ABORTED}:
+            raise RuntimeError(
+                f"cannot stage Body semantic IR after turn reached {self.state.value}"
+            )
+        if turn.interaction.interaction_id != interaction_id:
+            raise RuntimeError(
+                f"interaction_id mismatch: active={turn.interaction.interaction_id} "
+                f"staged={interaction_id}"
+            )
+        if self._turn_admission is not None and self._admission_lease is None:
+            raise RuntimeError("cannot stage Body semantic IR outside admission lease")
+
+        ts = now or self._clock.now()
+        deltas: list[tuple[str, float]] = []
+
+        if impulses and self._persona is not None and turn.projection is not None:
+            from mind_runtime.dynamics.engine import DynamicsEngine
+
+            engine = DynamicsEngine(persona=self._persona)
+            baseline = {d.dimension: d.initial_value for d in self._persona.dimensions}
+            projected_states = list(turn.projection.projected_mind_state.projected_states)
+            idx_by_dim: dict[str, int] = {}
+            current: dict[str, float] = dict(baseline)
+            for idx, st in enumerate(projected_states):
+                if st.dimension in baseline:
+                    idx_by_dim[st.dimension] = idx
+                    if isinstance(st.value, (int, float)) and not isinstance(st.value, bool):
+                        current[st.dimension] = float(st.value)
+
+            step_result = engine.step(
+                current=current,
+                elapsed=timedelta(0),
+                impulses=tuple(impulses),
+            )
+            updated_by_dim: dict[str, RuntimeState] = {}
+            for dim, new_val in dict(step_result.proposed).items():
+                old_val = current.get(dim, 0.0)
+                delta = round(new_val - old_val, 4)
+                if abs(delta) <= 1e-6:
+                    continue
+                deltas.append((dim, delta))
+                if dim in idx_by_dim:
+                    old_state = projected_states[idx_by_dim[dim]]
+                    merged_refs = (
+                        old_state.evidence_refs
+                        if evidence_id in old_state.evidence_refs
+                        else (*old_state.evidence_refs, evidence_id)
+                    )
+                    updated_state = _replace(
+                        old_state,
+                        value=round(new_val, 6),
+                        evidence_refs=merged_refs,
+                        last_observed_at=ts,
+                        updated_at=ts,
+                    )
+                    projected_states[idx_by_dim[dim]] = updated_state
+                    updated_by_dim[dim] = updated_state
+
+            if updated_by_dim:
+                new_intents = tuple(
+                    _replace(intent, proposed_after=updated_by_dim[intent.proposed_after.dimension])
+                    if intent.proposed_after.dimension in updated_by_dim
+                    else intent
+                    for intent in turn.projection.transition_intents
+                )
+                new_mind_state = _replace(
+                    turn.projection.projected_mind_state,
+                    projected_states=tuple(projected_states),
+                )
+                turn.projection = _replace(
+                    turn.projection,
+                    projected_mind_state=new_mind_state,
+                    transition_intents=new_intents,
+                )
+
+        slow_accepted = False
+        if longitudinal_proposals:
+            gate = getattr(self.emotional_transition, "_homeostasis_gate", None) or getattr(
+                self.emotional_transition, "homeostasis_gate", None
+            )
+            if gate is not None and hasattr(gate, "decide"):
+                from mind_runtime.homeostasis.contracts import CandidateStateDelta
+
+                slow_scope = self._derive_slow_scope(turn)
+                prior_by_dim: dict[str, float] = {}
+                for st in self._canonical.values():
+                    if st.scope == slow_scope and isinstance(st.value, (int, float)):
+                        if not isinstance(st.value, bool):
+                            prior_by_dim[st.dimension] = float(st.value)
+
+                new_decisions: list[HomeostasisDecision] = list(turn.slow_decisions)
+                for idx, prop in enumerate(longitudinal_proposals):
+                    salience = 0.85 if ":high:" in prop.reason else 0.70
+                    candidate = CandidateStateDelta(
+                        target_dimension=prop.dimension,
+                        proposed_value=prop.proposed_value,
+                        scope=slow_scope,
+                        evidence_refs=(prop.evidence_id,),
+                        salience=salience,
+                        confidence=0.90,
+                        source_event_ref=f"semantic_ir:{prop.evidence_id}:long{idx}",
+                        observed_at=ts,
+                    )
+                    decision = gate.decide(
+                        candidate,
+                        prior_value=prior_by_dim.get(prop.dimension),
+                    )
+                    new_decisions.append(decision)
+                    if decision.decision.value == "slow_accept":
+                        slow_accepted = True
+                turn.slow_decisions = tuple(new_decisions)
+
+        return tuple(deltas), slow_accepted
+
     def commit_turn(self) -> None:
         try:
             self._commit_turn_admitted()

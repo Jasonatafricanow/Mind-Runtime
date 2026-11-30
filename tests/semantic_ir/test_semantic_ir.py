@@ -160,16 +160,70 @@ def test_dual_projection_separates_affect_and_durable_memory() -> None:
     assert durable[0].action == "admit"
 
 
-def test_body_semantic_ir_consumer_persists_affect_across_restart(tmp_path: Path) -> None:
-    db_path = tmp_path / "cognition_state.sqlite"
-    persona = kayla_v0_profile()
-    backend = SqliteStateBackend(db_path)
-    consumer = BodySemanticIRConsumer(
-        persona=persona,
-        state_backend=backend,
-        runtime_id="xiyue",
+def test_body_semantic_ir_consumer_stages_in_lease_and_persists_on_commit(
+    tmp_path: Path,
+) -> None:
+    from mind_runtime.contracts import StateDomain, StateValueType
+    from mind_runtime.homeostasis.policy import (
+        FixedSalienceThresholdConfig,
+        SalienceThresholdPolicy,
     )
-    now = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+    from mind_runtime.host.runtime_adapter import MindRuntimeHostAdapter
+    from mind_runtime.shadow.runtime_loop import build_runtime_stack
+    from mind_runtime.state.definitions import StateDefinition, StateDefinitionRegistry
+
+    class _Clock:
+        def now(self) -> datetime:
+            return datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+
+    defs = StateDefinitionRegistry()
+    defs.register(
+        StateDefinition(
+            key="agent.longitudinal.relationship_security",
+            domain=StateDomain.AGENT,
+            value_type=StateValueType.SCALAR,
+            dynamics_policy="accumulator",
+            default_validity_policy=None,
+            bounds=(0.0, 1.0),
+        )
+    )
+
+    db_path = tmp_path / "cognition_state.sqlite"
+    orchestrator, _ = build_runtime_stack(
+        clock=_Clock(),
+        facts_db=tmp_path / "facts.sqlite",
+        state_db=db_path,
+        origin_runtime_id="xiyue",
+        user_id="u-1",
+        persona=kayla_v0_profile(),
+        definitions=defs,
+        homeostasis_gate=SalienceThresholdPolicy(
+            config=FixedSalienceThresholdConfig(
+                salience_floor_fast_apply=0.7,
+                salience_floor_slow_accept=0.6,
+                confidence_floor_slow=0.8,
+            )
+        ),
+        slow_plasticity_window_size=1,
+    )
+    consumer = BodySemanticIRConsumer(orchestrator=orchestrator)
+    adapter = XiyueMRAdapter(
+        MindRuntimeHostAdapter(orchestrator=orchestrator),
+        runtime_id="xiyue",
+        user_id="u-1",
+        persona_id="kayla_v0",
+        semantic_ir_consumer=consumer,
+        always_enabled=True,
+    )
+    handle = adapter.begin_turn(
+        message="以后我开会的时候别连续发消息，看到会焦虑。",
+        channel="weixin",
+        session_id="s-1",
+        message_id="m-1",
+        occurred_at=_Clock().now(),
+    )
+    assert handle is not None
+
     raw_reply = _wrap(
         "抱歉，我记住开会时不连续发消息了。",
         {
@@ -191,82 +245,119 @@ def test_body_semantic_ir_consumer_persists_affect_across_restart(tmp_path: Path
         },
     )
 
-    result = consumer.apply(
-        interaction_id="turn-1",
-        raw_user_text="以后我开会的时候别连续发消息，看到会焦虑。",
-        raw_body_response=raw_reply,
-        occurred_at=now,
-    )
+    result = adapter.apply_body_semantic_ir(handle, raw_reply, occurred_at=_Clock().now())
     assert result.prose == "抱歉，我记住开会时不连续发消息了。"
     assert result.applied is True
     deltas = dict(result.affect_deltas)
     assert deltas["agent.affect.irritation"] > 0
     assert deltas["agent.affect.anxiety"] > 0
     assert len(result.durable_units) == 1
-    backend.close()
 
-    # Reopen SQLite from disk and confirm canonical affect state survived restart.
+    # Single-writer guarantee: commit_turn persists atomically inside the lease.
+    assert adapter.commit_turn(handle) is True
+
+    # Reopen SQLite from disk and confirm single canonical version + gated slow state.
     reopened = SqliteStateBackend(db_path)
     try:
-        rows = {row.dimension: row for row in reopened.load_states()}
-        assert "agent.affect.irritation" in rows
-        assert rows["agent.affect.irritation"].version == 1
-        assert rows["agent.affect.irritation"].evidence_refs == ("ev-turn-1",)
+        rows = [row for row in reopened.load_states() if row.dimension == "agent.affect.irritation"]
+        assert len(rows) == 1
+        assert rows[0].version == 1
+        assert f"ev-{handle.interaction_id}" in rows[0].evidence_refs
+        slow_rows = [
+            row
+            for row in reopened.load_states()
+            if row.dimension == "agent.longitudinal.relationship_security"
+        ]
+        assert len(slow_rows) == 1
     finally:
         reopened.close()
 
 
-def test_xiyue_adapter_apply_body_semantic_ir_fail_soft(tmp_path: Path) -> None:
+def test_xiyue_adapter_apply_body_semantic_ir_fail_soft_and_single_char_quote_rejected() -> None:
+    class _RecordingStage:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def stage_body_semantic_ir(
+            self,
+            *,
+            interaction_id: str,
+            impulses: object,
+            longitudinal_proposals: object,
+            evidence_id: str,
+            now: datetime | None = None,
+        ) -> tuple[tuple[tuple[str, float], ...], bool]:
+            self.calls += 1
+            return (("agent.affect.irritation", 0.12),), False
+
     class _StubPort:
         pass
 
-    db_path = tmp_path / "state.sqlite"
-    backend = SqliteStateBackend(db_path)
-    try:
-        consumer = BodySemanticIRConsumer(
-            persona=kayla_v0_profile(),
-            state_backend=backend,
-            runtime_id="xiyue",
-        )
-        adapter = XiyueMRAdapter(
-            _StubPort(),  # type: ignore[arg-type]
-            runtime_id="xiyue",
-            semantic_ir_consumer=consumer,
-        )
-        handle = MrTurnHandle(
-            interaction_id="i-1",
-            turn_id="t-1",
-            user_message="你别老管我行不行，真的很烦。",
-            channel="weixin",
-        )
-        raw = _wrap(
-            "好，我先退一步，不催你了。",
-            {
-                "schema_version": "semantic_ir_v1",
-                "units": [
-                    {
-                        "quote": "你别老管我行不行，真的很烦",
-                        "kind": "interpersonal",
-                        "status": "settled",
-                        "durable": False,
-                        "summary": "用户反感被干预",
-                        "relational_signal": {
-                            "polarity": "rupture",
-                            "intensity": "high",
-                            "facet": "boundary",
-                        },
-                    }
-                ],
-            },
-        )
-        out = adapter.apply_body_semantic_ir(handle, raw)
-        assert out.prose == "好，我先退一步，不催你了。"
-        assert out.applied is True
-        assert dict(out.affect_deltas)["agent.affect.irritation"] > 0
+    stage = _RecordingStage()
+    adapter = XiyueMRAdapter(
+        _StubPort(),  # type: ignore[arg-type]
+        runtime_id="xiyue",
+        semantic_ir_consumer=BodySemanticIRConsumer(orchestrator=stage),
+    )
+    handle = MrTurnHandle(
+        interaction_id="i-1",
+        turn_id="t-1",
+        user_message="你别老管我行不行，真的很烦。",
+        channel="weixin",
+    )
+    # 1-character quote must be dropped (prevents trivial self-authorization)
+    weak_raw = _wrap(
+        "好，我先退一步。",
+        {
+            "schema_version": "semantic_ir_v1",
+            "units": [
+                {
+                    "quote": "烦",
+                    "kind": "interpersonal",
+                    "status": "settled",
+                    "durable": False,
+                    "summary": "单字引用",
+                    "relational_signal": {
+                        "polarity": "rupture",
+                        "intensity": "high",
+                        "facet": "boundary",
+                    },
+                }
+            ],
+        },
+    )
+    weak_out = adapter.apply_body_semantic_ir(handle, weak_raw)
+    assert weak_out.applied is False
+    assert weak_out.dropped_ungrounded == 1
+    assert stage.calls == 0
 
-        # When handle is None (MR disabled), <mr_ir> is still cleanly stripped from prose.
-        stripped = adapter.apply_body_semantic_ir(None, raw)
-        assert stripped.prose == "好，我先退一步，不催你了。"
-        assert stripped.applied is False
-    finally:
-        backend.close()
+    raw = _wrap(
+        "好，我先退一步，不催你了。",
+        {
+            "schema_version": "semantic_ir_v1",
+            "units": [
+                {
+                    "quote": "你别老管我行不行，真的很烦",
+                    "kind": "interpersonal",
+                    "status": "settled",
+                    "durable": False,
+                    "summary": "用户反感被干预",
+                    "relational_signal": {
+                        "polarity": "rupture",
+                        "intensity": "high",
+                        "facet": "boundary",
+                    },
+                }
+            ],
+        },
+    )
+    out = adapter.apply_body_semantic_ir(handle, raw)
+    assert out.prose == "好，我先退一步，不催你了。"
+    assert out.applied is True
+    assert dict(out.affect_deltas)["agent.affect.irritation"] > 0
+    assert stage.calls == 1
+
+    # When handle is None (MR disabled), <mr_ir> is still cleanly stripped from prose.
+    stripped = adapter.apply_body_semantic_ir(None, raw)
+    assert stripped.prose == "好，我先退一步，不催你了。"
+    assert stripped.applied is False
