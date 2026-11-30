@@ -22,56 +22,86 @@ _INTENSITY_SCALE: dict[str, float] = {
     "high": 0.30,
 }
 
-# Deterministic (polarity, facet) -> affect dimension weights.
+# Deterministic (polarity, facet) -> affect dimension weights (includes SURFACE_V1 roots).
 _PROJECTION_TABLE: dict[tuple[str, str | None], dict[str, float]] = {
     ("warm", "closeness"): {
         "agent.affect.longing": -0.60,
         "agent.affect.excitement": 0.75,
         "agent.affect.anxiety": -0.35,
+        "agent.affect.closeness_craving": 0.80,
+        "agent.affect.social_pull": 0.70,
+        "agent.affect.anger": -0.50,
     },
     ("warm", "trust"): {
         "agent.affect.anxiety": -0.60,
         "agent.affect.excitement": 0.45,
+        "agent.affect.social_pull": 0.65,
+        "agent.affect.anger": -0.45,
     },
     ("warm", "reliability"): {
         "agent.affect.excitement": 0.80,
         "agent.affect.anxiety": -0.40,
+        "agent.affect.social_pull": 0.60,
+        "agent.affect.anger": -0.40,
     },
     ("warm", None): {
         "agent.affect.excitement": 0.55,
         "agent.affect.longing": -0.30,
+        "agent.affect.closeness_craving": 0.55,
+        "agent.affect.social_pull": 0.50,
     },
     ("friction", "reliability"): {
         "agent.affect.anxiety": 0.90,
         "agent.affect.irritation": 0.40,
+        "agent.affect.anger": 0.95,
+        "agent.affect.sadness": 0.75,
+        "agent.affect.social_pull": -0.55,
     },
     ("friction", "boundary"): {
         "agent.affect.irritation": 0.85,
         "agent.affect.anxiety": 0.35,
+        "agent.affect.anger": 1.05,
+        "agent.affect.social_pull": -0.60,
     },
     ("friction", "closeness"): {
         "agent.affect.longing": 0.70,
         "agent.affect.anxiety": 0.50,
+        "agent.affect.sadness": 0.90,
+        "agent.affect.anger": 0.55,
     },
     ("friction", "trust"): {
         "agent.affect.anxiety": 0.85,
         "agent.affect.irritation": 0.50,
+        "agent.affect.anger": 0.95,
+        "agent.affect.sadness": 0.80,
+        "agent.affect.social_pull": -0.60,
     },
     ("friction", None): {
         "agent.affect.irritation": 0.60,
         "agent.affect.anxiety": 0.40,
+        "agent.affect.anger": 0.85,
+        "agent.affect.sadness": 0.55,
     },
     ("rupture", "boundary"): {
         "agent.affect.irritation": 1.10,
         "agent.affect.anxiety": 0.75,
+        "agent.affect.anger": 1.30,
+        "agent.affect.sadness": 0.85,
+        "agent.affect.social_pull": -0.80,
     },
     ("rupture", "trust"): {
         "agent.affect.anxiety": 1.15,
         "agent.affect.irritation": 0.80,
+        "agent.affect.anger": 1.25,
+        "agent.affect.sadness": 1.05,
+        "agent.affect.social_pull": -0.85,
     },
     ("rupture", None): {
         "agent.affect.irritation": 1.00,
         "agent.affect.anxiety": 0.70,
+        "agent.affect.anger": 1.20,
+        "agent.affect.sadness": 0.90,
+        "agent.affect.social_pull": -0.75,
     },
 }
 
@@ -104,23 +134,11 @@ def _project_signal(
         for dim, weight in weights.items()
     ]
 
-    longitudinal: LongitudinalProposal | None = None
-    if status != "tentative" and sig.intensity in {"medium", "high"}:
-        target: float | None = None
-        if sig.polarity == "warm":
-            target = 0.85 if sig.intensity == "high" else 0.72
-        elif sig.polarity == "rupture":
-            target = 0.15 if sig.intensity == "high" else 0.25
-        elif sig.polarity == "friction":
-            target = 0.30 if sig.intensity == "high" else 0.42
-        if target is not None:
-            longitudinal = LongitudinalProposal(
-                dimension="agent.longitudinal.relationship_security",
-                proposed_value=target,
-                evidence_id=evidence_id,
-                reason=f"{sig.polarity}:{sig.intensity}:{sig.facet or 'general'}",
-            )
-    return impulses, longitudinal
+    # ADR-0017 / ADR-0018 are superseded: numeric slow relationship scores
+    # (e.g. `agent.longitudinal.relationship_security`) must NOT be emitted or
+    # persisted into canonical state. Long-term relational history is carried
+    # by evidence-backed `durable_units`, not scalar slow scores.
+    return impulses, None
 
 
 _MAX_PER_TURN_DIMENSION_IMPULSE = 0.6

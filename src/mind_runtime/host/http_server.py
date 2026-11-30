@@ -7,12 +7,16 @@ memory namespaces across agents.
 
 Isolation & safety guarantees:
 - Every `agent_id` gets its own dedicated storage directory
-  `<storage_root>/<agent_id>/{facts.sqlite, cognition_state.sqlite}`.
+  `<storage_root>/<agent_id>/` (`facts`, `cognition_state`, `intents`, `delivery`).
+- Every `agent_id` runs full `SURFACE_V1` compilation/rendering with qualitative
+  `AffectExpressionRule` bands, durable Intent/Policy/Delivery handoff, and
+  admitted `HISTORY` transport (no raw numeric affect or superseded scalar
+  slow-state scores leak into Body prompts).
 - Every `agent_id` gets its own single-thread executor (SQLite thread affinity)
   and non-blocking turn concurrency guard: an overlapping `begin_turn` while a
   non-expired turn is already active returns HTTP 409 immediately instead of
-  deadlocking the worker thread, and abandoned turns expire via `turn_ttl_s`
-  and auto-abort cleanly.
+  deadlocking the worker thread; expired turns auto-abort on both `begin_turn`
+  and `commit_turn` (`reason="turn_expired"`).
 - Missing `message_id` is assigned a unique server-generated ID so consecutive
   turns in the same session never collide on `interaction_id`.
 - `xiyue` and `kayla` load distinct PersonaProfile trait dimensions by default.
@@ -22,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import json
 import logging
 import os
 import re
@@ -30,22 +35,32 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
+from mind_runtime.binding_registry import BindingRegistry
 from mind_runtime.contracts import (
     AffectiveDimensionProfile,
     StateDefinition,
     StateDomain,
     StateValueType,
 )
+from mind_runtime.contracts.intent import ReconsiderationPolicy
 from mind_runtime.dynamics.kayla_v0 import kayla_v0_profile
 from mind_runtime.dynamics.persona import PersonaProfile
-from mind_runtime.expression.context import DecisionContextConfig
+from mind_runtime.expression.context import (
+    AffectBand,
+    AffectExpressionRule,
+    DecisionContextConfig,
+)
+from mind_runtime.expression.guards import (
+    DeterministicExpressionGuardChain,
+    ExpressionGuardConfig,
+)
 from mind_runtime.homeostasis.policy import (
     FixedSalienceThresholdConfig,
     SalienceThresholdPolicy,
@@ -58,10 +73,15 @@ from mind_runtime.host.xiyue_adapter import (
 )
 from mind_runtime.integrations.mr_mem_core import MrMemClient
 from mind_runtime.integrations.mr_mem_core_history import MrMemCoreHistory
+from mind_runtime.intents.engine import IntentRule
+from mind_runtime.intents.policy import ActionPolicyConfig, IntentPolicyRule
+from mind_runtime.persona_publication import PersonaConfigPublicationRepository
+from mind_runtime.runtime_binding import RuntimeBinding, RuntimeEnvironment
 from mind_runtime.semantic_ir.consumer import BodySemanticIRConsumer
 from mind_runtime.semantic_ir.parser import BODY_IR_INSTRUCTION, extract_body_ir
 from mind_runtime.shadow.runtime_loop import build_runtime_stack
 from mind_runtime.state.definitions import StateDefinitionRegistry
+from mind_runtime.surface.recipe import ALL_DECLARED_DYNAMICS_ROOTS
 
 _logger = logging.getLogger("mind_runtime.host.http_server")
 _AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -121,32 +141,149 @@ def xiyue_v0_profile() -> PersonaProfile:
     )
 
 
+def _default_affect_rules() -> tuple[AffectExpressionRule, ...]:
+    """Qualitative affect-to-expression bands (no internal numbers exposed)."""
+    return (
+        AffectExpressionRule(
+            dimension="agent.affect.anxiety",
+            output_key="affect_unease_tone",
+            bands=(
+                AffectBand(upper_bound=0.28, label="calm_and_grounded"),
+                AffectBand(upper_bound=0.55, label="cautious_and_attentive"),
+                AffectBand(upper_bound=1.0, label="guarded_and_reassurance_seeking"),
+            ),
+            priority=1,
+        ),
+        AffectExpressionRule(
+            dimension="agent.affect.irritation",
+            output_key="affect_boundary_tone",
+            bands=(
+                AffectBand(upper_bound=0.25, label="relaxed_and_patient"),
+                AffectBand(upper_bound=0.50, label="measured_and_direct"),
+                AffectBand(upper_bound=1.0, label="firm_and_concise"),
+            ),
+            priority=2,
+        ),
+        AffectExpressionRule(
+            dimension="agent.affect.excitement",
+            output_key="affect_energy_tone",
+            bands=(
+                AffectBand(upper_bound=0.35, label="steady_and_composed"),
+                AffectBand(upper_bound=0.60, label="warm_and_engaged"),
+                AffectBand(upper_bound=1.0, label="bright_and_enthusiastic"),
+            ),
+            priority=3,
+        ),
+        AffectExpressionRule(
+            dimension="agent.affect.longing",
+            output_key="affect_closeness_tone",
+            bands=(
+                AffectBand(upper_bound=0.35, label="natural_distance"),
+                AffectBand(upper_bound=0.60, label="affectionate_and_present"),
+                AffectBand(upper_bound=1.0, label="deeply_attuned"),
+            ),
+            priority=4,
+        ),
+    )
+
+
 def _default_decision_context_config(
     *, allow_mr_mem_projection: bool = False
 ) -> DecisionContextConfig:
     return DecisionContextConfig(
         allowed_situation_facts=(),
-        affect_rules=(),
-        persona_style_constraints=(),
+        affect_rules=_default_affect_rules(),
+        persona_style_constraints=(("language", "zh-CN"), ("channel", "chat")),
         allowed_history_kinds=(
             ("memory.mr_mem_projection",) if allow_mr_mem_projection else ()
         ),
         max_history_items=4,
         max_prior_expression_chars=32,
-        max_item_chars=160,
+        max_item_chars=240,
         max_items=16,
         max_render_chars=2048,
+        mode="SURFACE_V1",
+    )
+
+
+def _default_intent_rules() -> tuple[IntentRule, ...]:
+    return (
+        IntentRule(
+            rule_id="g14",
+            kind="respond",
+            base_strength=0.7,
+            dimension_weights=(),
+            event_kind=None,
+            event_bonus=0.0,
+            minimum_strength=0.5,
+            due_at_attribute=None,
+            expires_after=None,
+            reconsideration_policy=ReconsiderationPolicy.ON_CONTEXT_CHANGE,
+        ),
+        IntentRule(
+            rule_id="scheduled-follow-up",
+            kind="scheduled_follow_up",
+            base_strength=0.2,
+            dimension_weights=(),
+            event_kind="follow_up_due",
+            event_bonus=0.4,
+            minimum_strength=0.5,
+            due_at_attribute="due_at",
+            expires_after=timedelta(hours=4),
+            reconsideration_policy=ReconsiderationPolicy.ON_DUE,
+        ),
+    )
+
+
+def _default_action_policy_config() -> ActionPolicyConfig:
+    return ActionPolicyConfig(
+        rules=(
+            IntentPolicyRule(
+                intent_kind="respond",
+                action_type="text_message",
+                proactive=False,
+                interrupts_active_conversation=False,
+                media_counter_fact=None,
+                media_limit=None,
+                required_resource=None,
+            ),
+            IntentPolicyRule(
+                intent_kind="scheduled_follow_up",
+                action_type="text_message",
+                proactive=False,
+                interrupts_active_conversation=False,
+                media_counter_fact=None,
+                media_limit=None,
+                required_resource=None,
+            ),
+        ),
+        proactive_cooldown=timedelta(minutes=30),
+    )
+
+
+def _default_expression_guard() -> DeterministicExpressionGuardChain:
+    return DeterministicExpressionGuardChain(
+        config=ExpressionGuardConfig(
+            prefix_length=8,
+            transport_markers=("【助手】",),
+            banned_openings=("刚忙完", "刚闲下来", "刚闲了", "忙完了没", "在干嘛"),
+            temporal_rules=(),
+        )
     )
 
 
 def _default_state_definitions() -> StateDefinitionRegistry:
     reg = StateDefinitionRegistry()
-    for key in (
-        "agent.affect.longing",
-        "agent.affect.irritation",
-        "agent.affect.anxiety",
-        "agent.affect.excitement",
-    ):
+    all_keys = dict.fromkeys(
+        (
+            "agent.affect.longing",
+            "agent.affect.irritation",
+            "agent.affect.anxiety",
+            "agent.affect.excitement",
+            *ALL_DECLARED_DYNAMICS_ROOTS,
+        )
+    )
+    for key in all_keys:
         reg.register(
             StateDefinition(
                 key=key,
@@ -157,17 +294,112 @@ def _default_state_definitions() -> StateDefinitionRegistry:
                 bounds=(0.0, 1.0),
             )
         )
-    reg.register(
-        StateDefinition(
-            key="agent.longitudinal.relationship_security",
-            domain=StateDomain.AGENT,
-            value_type=StateValueType.SCALAR,
-            dynamics_policy="accumulator",
-            default_validity_policy=None,
-            bounds=(0.0, 1.0),
-        )
-    )
     return reg
+
+
+def _ensure_surface_persona_binding(
+    *,
+    agent_dir: Path,
+    agent_id: str,
+    persona: PersonaProfile,
+) -> tuple[
+    PersonaConfigPublicationRepository,
+    BindingRegistry,
+    str,
+    RuntimeEnvironment,
+    PersonaProfile,
+]:
+    """Durably publish and bind an agent's PersonaProfile for SURFACE_V1."""
+    is_xiyue = persona.persona_id == "xiyue_v0"
+    disposition = persona.behavioral_disposition or (
+        {
+            "attachment_approach": 0.65,
+            "confrontation_readiness": 0.35,
+            "expressive_restraint": 0.35,
+            "expressive_warmth_bias": 0.72,
+        }
+        if is_xiyue
+        else {
+            "attachment_approach": 0.55,
+            "confrontation_readiness": 0.50,
+            "expressive_restraint": 0.45,
+            "expressive_warmth_bias": 0.55,
+        }
+    )
+    dims_list = [
+        {
+            "dimension": d.dimension,
+            "baseline": float(d.baseline),
+            "initial_value": float(d.initial_value),
+            "sensitivity": float(d.sensitivity),
+            "recovery_rate": float(d.recovery_rate),
+            "floor": float(d.floor),
+            "ceiling": float(d.ceiling),
+            "growth_profile": [[k, float(v)] for k, v in d.growth_profile],
+            "coupling_profile": [[k, float(v)] for k, v in d.coupling_profile],
+        }
+        for d in persona.dimensions
+    ]
+    declared_dims = {entry["dimension"] for entry in dims_list}
+    for root_dim in ALL_DECLARED_DYNAMICS_ROOTS:
+        if root_dim not in declared_dims:
+            base_val = 0.25 if is_xiyue else 0.20
+            dims_list.append(
+                {
+                    "dimension": root_dim,
+                    "baseline": base_val,
+                    "initial_value": base_val,
+                    "sensitivity": 0.75 if is_xiyue else 0.70,
+                    "recovery_rate": 0.10,
+                    "floor": 0.0,
+                    "ceiling": 1.0,
+                    "growth_profile": [],
+                    "coupling_profile": [],
+                }
+            )
+    payload = {
+        "schema_version": 2,
+        "profile_version": int(persona.version),
+        "persona_id": persona.persona_id,
+        "dimensions": dims_list,
+        "behavioral_disposition": {
+            "attachment_approach": float(disposition["attachment_approach"]),
+            "confrontation_readiness": float(disposition["confrontation_readiness"]),
+            "expressive_restraint": float(disposition["expressive_restraint"]),
+            "expressive_warmth_bias": float(disposition["expressive_warmth_bias"]),
+        },
+    }
+    publication = PersonaConfigPublicationRepository(agent_dir / "published")
+    binding_id = f"http-{agent_id}"
+    env = RuntimeEnvironment.PRODUCTION
+    registry_dir = agent_dir / "registry"
+    registry = BindingRegistry(registry_dir)
+    if not registry_dir.exists() or not any(registry_dir.iterdir()):
+        registry.initialize()
+
+    try:
+        revision = registry.resolve_persona_revision(binding_id, environment=env)
+        resolved_persona = publication.resolve(revision).profile
+    except Exception:  # noqa: BLE001
+        profile_path = agent_dir / "persona_profile.json"
+        profile_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        revision = publication.publish(profile_path)
+        resolved_persona = publication.resolve(revision).profile
+        try:
+            registry.resolve_binding(binding_id, environment=env)
+        except Exception:  # noqa: BLE001
+            binding = RuntimeBinding(
+                persona_id=resolved_persona.persona_id,
+                agent_id=agent_id,
+                runtime_id=agent_id,
+                storage_namespace=f"production/{agent_id}",
+                environment=env,
+            )
+            registry.register(binding, binding_id)
+        registry.pin_persona_revision(binding_id, revision)
+    return publication, registry, binding_id, env, resolved_persona
 
 
 class _UtcClock:
@@ -207,12 +439,15 @@ class _AgentSlot:
     def run(self, fn: Callable[[], _T]) -> _T:
         return self._executor.submit(fn).result()
 
-    def expire_stale_handle_locked(self) -> bool:
-        """Auto-abort an expired in-flight turn (must be called on slot thread)."""
+    def expire_stale_handle_locked(self) -> str | None:
+        """Auto-abort an expired in-flight turn (must be called on slot thread).
+
+        Returns the expired `interaction_id` if a turn was aborted, else None.
+        """
         if self.active_handle is None:
-            return False
+            return None
         if time.monotonic() < self.active_expires_at:
-            return False
+            return None
         stale = self.active_handle
         self.active_handle = None
         self.active_expires_at = 0.0
@@ -222,7 +457,7 @@ class _AgentSlot:
             stale.interaction_id,
         )
         self.adapter.abort_turn(stale, reason="ttl_expired")
-        return True
+        return stale.interaction_id
 
     def close(self) -> None:
         def _abort_if_active() -> None:
@@ -252,7 +487,7 @@ class MultiAgentRuntimePool:
         mr_mem_token_env: str | None = None,
         decision_context_config: DecisionContextConfig | None = None,
         definitions: StateDefinitionRegistry | None = None,
-        slow_plasticity_window_size: int = 1,
+        slow_plasticity_window_size: int | None = None,
         turn_ttl_s: float = 120.0,
         max_agents: int = 16,
         allowed_agents: frozenset[str] | None = None,
@@ -342,6 +577,8 @@ class MultiAgentRuntimePool:
         agent_dir.mkdir(parents=True, exist_ok=True)
         facts_db = agent_dir / "facts.sqlite"
         state_db = agent_dir / "cognition_state.sqlite"
+        intent_db = agent_dir / "intents.sqlite"
+        delivery_db = agent_dir / "delivery.sqlite"
 
         persona = self._persona_for(agent_id)
         scoped_user_id = f"{self._default_user_id}:{agent_id}"
@@ -371,18 +608,36 @@ class MultiAgentRuntimePool:
             )
         )
 
+        publication, binding_registry, binding_id, binding_env, published_persona = (
+            _ensure_surface_persona_binding(
+                agent_dir=agent_dir,
+                agent_id=agent_id,
+                persona=persona,
+            )
+        )
+
         orchestrator, _bridge = build_runtime_stack(
             clock=_UtcClock(),
             facts_db=facts_db,
             state_db=state_db,
             origin_runtime_id=agent_id,
             user_id=scoped_user_id,
-            persona=persona,
+            persona=published_persona,
             definitions=self._definitions,
             decision_context_config=dc_cfg,
             homeostasis_gate=homeostasis_gate,
             historical_context=history,
             slow_plasticity_window_size=self._slow_window,
+            intent_rules=_default_intent_rules(),
+            action_policy_config=_default_action_policy_config(),
+            policy_resources=("text_message",),
+            intent_db=intent_db,
+            delivery_db=delivery_db,
+            expression_guard=_default_expression_guard(),
+            persona_publication=publication,
+            surface_binding_registry=binding_registry,
+            surface_binding_id=binding_id,
+            surface_binding_environment=binding_env,
         )
         consumer = BodySemanticIRConsumer(orchestrator=orchestrator)
         port = MindRuntimeHostAdapter(orchestrator=orchestrator)
@@ -390,12 +645,12 @@ class MultiAgentRuntimePool:
             port,
             runtime_id=agent_id,
             user_id=scoped_user_id,
-            persona_id=persona.persona_id,
+            persona_id=published_persona.persona_id,
             memory=mr_mem,
             semantic_ir_consumer=consumer,
             always_enabled=True,
         )
-        return adapter, agent_dir, persona.persona_id
+        return adapter, agent_dir, published_persona.persona_id
 
 
 class BeginTurnPayload(BaseModel):
@@ -424,7 +679,7 @@ def create_app(
     bearer_token: str | None = None,
 ) -> FastAPI:
     """Build the multi-agent Mind-Runtime FastAPI app."""
-    app = FastAPI(title="Mind-Runtime Multi-Agent Host API", version="1.1.0")
+    app = FastAPI(title="Mind-Runtime Multi-Agent Host API", version="1.2.0")
 
     def _check_auth(authorization: str | None) -> None:
         if not bearer_token:
@@ -505,6 +760,17 @@ def create_app(
         slot = _resolve_slot(payload.agent_id)
 
         def _do_commit() -> dict[str, Any]:
+            expired_id = slot.expire_stale_handle_locked()
+            if expired_id == payload.interaction_id:
+                extracted = extract_body_ir(payload.raw_body_response)
+                return {
+                    "ok": False,
+                    "reason": "turn_expired",
+                    "prose": extracted.prose,
+                    "applied": False,
+                    "affect_deltas": {},
+                    "durable_units": [],
+                }
             handle = slot.active_handle
             if handle is None or handle.interaction_id != payload.interaction_id:
                 extracted = extract_body_ir(payload.raw_body_response)
@@ -519,11 +785,13 @@ def create_app(
             slot.active_handle = None
             slot.active_expires_at = 0.0
             # Stage Body <mr_ir> proposals INSIDE the active turn lease first,
+            # run ExpressionGuard on the clean prose (required by SURFACE_V1),
             # then commit atomically through TurnOrchestrator.commit_turn().
             ir_result = slot.adapter.apply_body_semantic_ir(
                 handle,
                 payload.raw_body_response,
             )
+            slot.adapter.guard_turn_prose(handle, ir_result.prose)
             committed = slot.adapter.commit_turn(handle)
             return {
                 "ok": committed,
@@ -534,6 +802,7 @@ def create_app(
                 "affect_deltas": dict(ir_result.affect_deltas) if committed else {},
                 "durable_units": [
                     {
+                        "evidence_id": u.evidence_id,
                         "summary": u.summary,
                         "quote": u.quote,
                         "kind": u.kind,
@@ -557,6 +826,9 @@ def create_app(
         slot = _resolve_slot(payload.agent_id)
 
         def _do_abort() -> bool:
+            expired_id = slot.expire_stale_handle_locked()
+            if expired_id == payload.interaction_id:
+                return False
             handle = slot.active_handle
             if handle is None or handle.interaction_id != payload.interaction_id:
                 return False

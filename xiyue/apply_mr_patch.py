@@ -73,12 +73,7 @@ def _rewrite_current(source: str, repo_root: Path, hermes_site_packages: Path) -
     )
     if "process_body_response" not in source:
         line_ending = "\r\n" if "\r\n" in source else "\n"
-        commit_anchor = (
-            f"                        if final_response:{line_ending}"
-            f"                            _active_adapter.commit_turn(_mr_handle){line_ending}"
-        )
-        upgraded = (
-            f"                        if final_response:{line_ending}"
+        insert_block = (
             "                            if _mr_seam is not None and "
             f'hasattr(_mr_seam, "process_body_response"):{line_ending}'
             "                                final_response, _ = "
@@ -87,10 +82,20 @@ def _rewrite_current(source: str, repo_root: Path, hermes_site_packages: Path) -
             f"                                    _mr_handle,{line_ending}"
             f"                                    final_response,{line_ending}"
             f"                                ){line_ending}"
-            f"                            _active_adapter.commit_turn(_mr_handle){line_ending}"
         )
-        if source.count(commit_anchor) == 1:
-            source = source.replace(commit_anchor, upgraded, 1)
+        for commit_stmt in (
+            f"                            _active_adapter.commit_turn(_mr_handle){line_ending}",
+            f"                            if _active_adapter.commit_turn(_mr_handle):{line_ending}",
+        ):
+            anchor = f"                        if final_response:{line_ending}{commit_stmt}"
+            if source.count(anchor) == 1:
+                source = source.replace(
+                    anchor,
+                    f"                        if final_response:{line_ending}"
+                    f"{insert_block}{commit_stmt}",
+                    1,
+                )
+                break
     return source
 
 

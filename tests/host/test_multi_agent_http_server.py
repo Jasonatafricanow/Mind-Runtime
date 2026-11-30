@@ -1,14 +1,19 @@
-"""Behavioral tests for Mind-Runtime Multi-Agent HTTP API (xiyue + kayla isolation)."""
+"""Behavioral & acceptance tests for Mind-Runtime Multi-Agent HTTP API."""
 
 from __future__ import annotations
 
 import json
+import threading
 import time
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
+from mind_runtime.contracts import RuntimeState, Scope, ScopeDomain, SyncFields
 from mind_runtime.expression.context import DecisionContextConfig
 from mind_runtime.host.http_server import MultiAgentRuntimePool, create_app
 from mind_runtime.state.persistence import SqliteStateBackend
@@ -32,11 +37,51 @@ def _latest_states(db_path: Path) -> dict[str, tuple[int, object]]:
         backend.close()
 
 
-def test_xiyue_and_kayla_are_physically_isolated_with_distinct_personas(tmp_path: Path) -> None:
+class _FakeMrMemServer:
+    """Minimal MR-Mem /search server returning a fixed fact for delivery verification."""
+
+    def __init__(self, fact: str) -> None:
+        self.fact = fact
+        self.searches: list[dict[str, Any]] = []
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/search":
+                    parent.searches.append(body)
+                    resp = {"data": [{"id": "mem-1", "content": parent.fact}]}
+                    encoded = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(encoded)))
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        self._server = HTTPServer(("127.0.0.1", 0), _Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def test_xiyue_and_kayla_isolated_distinct_personas_and_no_scalar_slow_score(
+    tmp_path: Path,
+) -> None:
+    """Finding 1 acceptance (new DB + restart): fast affect persists, no scalar slow score."""
     pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", default_user_id="user")
     client = TestClient(create_app(pool))
 
-    # 1. Xiyue experiences friction -> anxiety rises & relationship_security drops to 0.42
     b1 = client.post(
         "/v1/turns/begin",
         json={
@@ -81,11 +126,10 @@ def test_xiyue_and_kayla_are_physically_isolated_with_distinct_personas(tmp_path
     assert res1["prose"] == "没事，工作要紧，晚饭改天再约。"
     assert res1["affect_deltas"]["agent.affect.anxiety"] > 0
     assert len(res1["durable_units"]) == 1
+    assert res1["durable_units"][0]["evidence_id"] == f"ev-{body1['interaction_id']}"
 
-    # Kayla has not even been created on disk yet
     assert not (tmp_path / "agents" / "kayla").exists()
 
-    # 2. Kayla experiences warmth -> excitement rises & relationship_security rises to 0.85
     b2 = client.post(
         "/v1/turns/begin",
         json={
@@ -97,13 +141,11 @@ def test_xiyue_and_kayla_are_physically_isolated_with_distinct_personas(tmp_path
         },
     )
     assert b2.status_code == 200
-    body2 = b2.json()
-
     c2 = client.post(
         "/v1/turns/commit",
         json={
             "agent_id": "kayla",
-            "interaction_id": body2["interaction_id"],
+            "interaction_id": b2.json()["interaction_id"],
             "raw_body_response": _wrap(
                 "欢迎回来呀，这几天我也一直在等你。",
                 [
@@ -124,22 +166,18 @@ def test_xiyue_and_kayla_are_physically_isolated_with_distinct_personas(tmp_path
         },
     )
     assert c2.status_code == 200
-    res2 = c2.json()
-    assert res2["ok"] is True
-    assert res2["prose"] == "欢迎回来呀，这几天我也一直在等你。"
-    assert res2["affect_deltas"]["agent.affect.excitement"] > 0
+    assert c2.json()["affect_deltas"]["agent.affect.excitement"] > 0
 
-    # 3. Verify physically separate SQLite DBs & single-writer version=1 + distinct personas
     xiyue_states = _latest_states(tmp_path / "agents" / "xiyue" / "cognition_state.sqlite")
     kayla_states = _latest_states(tmp_path / "agents" / "kayla" / "cognition_state.sqlite")
 
     assert xiyue_states["agent.affect.anxiety"][0] == 1
     assert float(xiyue_states["agent.affect.anxiety"][1]) > 0.25  # type: ignore[arg-type]
-    assert xiyue_states["agent.longitudinal.relationship_security"][1] == pytest.approx(0.42)
+    assert "agent.longitudinal.relationship_security" not in xiyue_states
 
     assert kayla_states["agent.affect.excitement"][0] == 1
     assert float(kayla_states["agent.affect.excitement"][1]) > 0.45  # type: ignore[arg-type]
-    assert kayla_states["agent.longitudinal.relationship_security"][1] == pytest.approx(0.85)
+    assert "agent.longitudinal.relationship_security" not in kayla_states
 
     health = client.get("/health").json()
     assert health["agents"] == ["kayla", "xiyue"]
@@ -147,29 +185,233 @@ def test_xiyue_and_kayla_are_physically_isolated_with_distinct_personas(tmp_path
     assert health["agent_status"]["kayla"]["persona_id"] == "kayla_v0"
     pool.close()
 
+    # Finding 1 legacy DB acceptance: even if an older DB already holds
+    # `agent.longitudinal.relationship_security = 0.42`, restarting the pool
+    # MUST NOT surface that superseded numeric score in Body prompt_block.
+    state_db = tmp_path / "agents" / "xiyue" / "cognition_state.sqlite"
+    legacy_db = SqliteStateBackend(state_db)
+    try:
+        now = datetime.now(UTC)
+        scope = Scope(domain=ScopeDomain.AGENT, agent_id="xiyue_v0", persona_id="xiyue_v0")
+        legacy_db.save_state(
+            RuntimeState(
+                state_id="legacy-slow-1",
+                scope=scope,
+                dimension="agent.longitudinal.relationship_security",
+                value=0.42,
+                status="active",
+                valid_from=now,
+                valid_until=None,
+                relevant_until=None,
+                last_observed_at=now,
+                evidence_refs=("ev-legacy",),
+                transition_refs=(),
+                updated_at=now,
+                origin_runtime_id="xiyue",
+                version=1,
+                sync=SyncFields(scope, "xiyue", "legacy-slow-1", 1, "idem-legacy-slow-1"),
+            )
+        )
+    finally:
+        legacy_db.close()
 
-def test_overlapping_begin_returns_409_and_ttl_auto_aborts(tmp_path: Path) -> None:
-    """B3: overlapping begin returns 409 (never deadlocks) and TTL recovers."""
-    pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", turn_ttl_s=0.15)
+    restarted_pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", default_user_id="user")
+    try:
+        restarted_client = TestClient(create_app(restarted_pool))
+        b_next = restarted_client.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "明天中午有空吗？", "session_id": "s-xiyue"},
+        )
+        assert b_next.status_code == 200
+        prompt_block = b_next.json()["prompt_block"]
+        assert "relationship_security" not in prompt_block
+        assert "0.42" not in prompt_block
+    finally:
+        restarted_pool.close()
+
+
+def test_admitted_mr_mem_history_reaches_body_prompt_block(tmp_path: Path) -> None:
+    """Finding 2 acceptance: admitted MR-Mem fact appears verbatim in final prompt_block."""
+    fact = "The archived instrument is a marimba."
+    srv = _FakeMrMemServer(fact)
+    pool_on = MultiAgentRuntimePool(
+        storage_root=tmp_path / "with_mrmem",
+        default_user_id="user",
+        mr_mem_url=srv.url,
+    )
+    pool_off = MultiAgentRuntimePool(
+        storage_root=tmp_path / "without_mrmem",
+        default_user_id="user",
+    )
+    try:
+        c_on = TestClient(create_app(pool_on))
+        b_on = c_on.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "What is the archived instrument?"},
+        )
+        assert b_on.status_code == 200
+        assert fact in b_on.json()["prompt_block"]
+
+        c_off = TestClient(create_app(pool_off))
+        b_off = c_off.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "What is the archived instrument?"},
+        )
+        assert b_off.status_code == 200
+        assert fact not in b_off.json()["prompt_block"]
+    finally:
+        pool_on.close()
+        pool_off.close()
+        srv.close()
+
+
+def test_fast_affect_crossing_bands_changes_qualitative_body_guidance_without_numbers(
+    tmp_path: Path,
+) -> None:
+    """Finding 3 acceptance: distinct affect bands yield distinct qualitative Body prompts."""
+    pool_warm = MultiAgentRuntimePool(storage_root=tmp_path / "warm", default_user_id="user")
+    pool_fric = MultiAgentRuntimePool(storage_root=tmp_path / "fric", default_user_id="user")
+    try:
+        cw = TestClient(create_app(pool_warm))
+        cf = TestClient(create_app(pool_fric))
+
+        # Turn 1A: warm signal keeps anxiety in low band (calm_and_grounded)
+        bw1 = cw.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "谢谢你一直这么耐心地听我说。"},
+        ).json()
+        cw.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": bw1["interaction_id"],
+                "raw_body_response": _wrap(
+                    "随时都在呀。",
+                    [
+                        {
+                            "quote": "谢谢你一直这么耐心地听我说",
+                            "kind": "interpersonal",
+                            "status": "settled",
+                            "durable": False,
+                            "summary": "用户表达感谢",
+                            "relational_signal": {
+                                "polarity": "warm",
+                                "intensity": "high",
+                                "facet": "closeness",
+                            },
+                        }
+                    ],
+                ),
+            },
+        )
+
+        # Turn 1B: friction signal pushes anxiety above 0.28 into cautious_and_attentive
+        bf1 = cf.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "不好意思，明天晚上的晚饭我临时加班去不了了。"},
+        ).json()
+        cf.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": bf1["interaction_id"],
+                "raw_body_response": _wrap(
+                    "没事，工作要紧。",
+                    [
+                        {
+                            "quote": "明天晚上的晚饭我临时加班去不了了",
+                            "kind": "commitment",
+                            "status": "retracted",
+                            "durable": True,
+                            "summary": "用户取消晚饭",
+                            "relational_signal": {
+                                "polarity": "friction",
+                                "intensity": "high",
+                                "facet": "reliability",
+                            },
+                        }
+                    ],
+                ),
+            },
+        )
+
+        # Turn 2: identical follow-up prompt yields DIFFERENT qualitative SURFACE_V1 guidance
+        follow_up = {"agent_id": "xiyue", "message": "你现在在干嘛呀？"}
+        pw2 = cw.post("/v1/turns/begin", json=follow_up).json()["prompt_block"]
+        pf2 = cf.post("/v1/turns/begin", json=follow_up).json()["prompt_block"]
+
+        guidance_w = pw2.split("<mr_ir>")[0]
+        guidance_f = pf2.split("<mr_ir>")[0]
+        assert guidance_w != guidance_f
+        # No raw internal affect numbers or dimension names leak into Surface guidance
+        assert "agent.affect." not in guidance_w
+        assert "agent.affect." not in guidance_f
+        assert "relationship_security" not in guidance_w
+        assert "relationship_security" not in guidance_f
+    finally:
+        pool_warm.close()
+        pool_fric.close()
+
+
+def test_overlapping_begin_returns_409_and_late_commit_after_ttl_returns_turn_expired(
+    tmp_path: Path,
+) -> None:
+    """B3 & TTL consistency: overlapping begin -> 409; late commit after TTL -> turn_expired."""
+    pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", turn_ttl_s=0.10)
     client = TestClient(create_app(pool))
 
     b1 = client.post("/v1/turns/begin", json={"agent_id": "xiyue", "message": "turn A"})
     assert b1.status_code == 200
 
-    # Second overlapping begin on xiyue MUST immediately fail with 409, not block.
+    # Overlapping begin on xiyue MUST immediately fail with 409, not block.
     b2 = client.post("/v1/turns/begin", json={"agent_id": "xiyue", "message": "turn B"})
     assert b2.status_code == 409
 
     # Kayla is completely unaffected while xiyue has an active turn.
     bk = client.post("/v1/turns/begin", json={"agent_id": "kayla", "message": "kayla turn"})
     assert bk.status_code == 200
-    assert client.post(
-        "/v1/turns/abort",
-        json={"agent_id": "kayla", "interaction_id": bk.json()["interaction_id"]},
-    ).json()["ok"] is True
+    assert (
+        client.post(
+            "/v1/turns/abort",
+            json={"agent_id": "kayla", "interaction_id": bk.json()["interaction_id"]},
+        ).json()["ok"]
+        is True
+    )
 
-    # After TTL expires, abandoned xiyue turn is auto-aborted and a new turn succeeds.
-    time.sleep(0.2)
+    # Wait past TTL, then attempt late commit -> MUST reject with turn_expired & keep DB clean.
+    time.sleep(0.18)
+    late = client.post(
+        "/v1/turns/commit",
+        json={
+            "agent_id": "xiyue",
+            "interaction_id": b1.json()["interaction_id"],
+            "raw_body_response": _wrap(
+                "迟到的回复。",
+                [
+                    {
+                        "quote": "turn A",
+                        "kind": "interpersonal",
+                        "status": "settled",
+                        "durable": False,
+                        "summary": "迟到测试",
+                        "relational_signal": {
+                            "polarity": "friction",
+                            "intensity": "high",
+                            "facet": "trust",
+                        },
+                    }
+                ],
+            ),
+        },
+    ).json()
+    assert late["ok"] is False
+    assert late["reason"] == "turn_expired"
+    assert late["applied"] is False
+    assert late["prose"] == "迟到的回复。"
+    # State DB was NOT mutated by the expired commit
+    assert _latest_states(tmp_path / "agents" / "xiyue" / "cognition_state.sqlite") == {}
+
+    # A new turn on xiyue immediately succeeds after expiry.
     b3 = client.post("/v1/turns/begin", json={"agent_id": "xiyue", "message": "turn C"})
     assert b3.status_code == 200
     assert b3.json()["interaction_id"] != b1.json()["interaction_id"]
@@ -201,7 +443,6 @@ def test_empty_message_id_generates_unique_interaction_ids(tmp_path: Path) -> No
 
 
 def test_invalid_agent_id_auth_limits_and_fail_closed_dc(tmp_path: Path) -> None:
-    # A4 fail-closed: mr_mem_url with explicit DC config lacking memory.mr_mem_projection raises.
     with pytest.raises(ValueError, match="memory.mr_mem_projection"):
         MultiAgentRuntimePool(
             storage_root=tmp_path / "bad",
@@ -246,7 +487,6 @@ def test_invalid_agent_id_auth_limits_and_fail_closed_dc(tmp_path: Path) -> None
 
     b = client.post("/v1/turns/begin", headers=hdr, json={"agent_id": "xiyue", "message": "hi"})
     assert b.status_code == 200
-    # max_agents=1 reached -> kayla rejected with 429
     assert (
         client.post(
             "/v1/turns/begin", headers=hdr, json={"agent_id": "kayla", "message": "hi"}
