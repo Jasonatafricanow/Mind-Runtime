@@ -196,6 +196,11 @@ def ground_semantic_ir(
     raw_norm = _normalize_ws(raw_user_text)
 
     for unit in ir.units:
+        # Guard against trivial 1-character / punctuation-only self-authorization.
+        if len("".join(unit.quote.split())) < 2:
+            dropped += 1
+            continue
+
         idx = raw_user_text.find(unit.quote)
         if idx >= 0:
             grounded.append(

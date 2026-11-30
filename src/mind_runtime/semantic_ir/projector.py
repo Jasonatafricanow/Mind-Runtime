@@ -123,11 +123,14 @@ def _project_signal(
     return impulses, longitudinal
 
 
+_MAX_PER_TURN_DIMENSION_IMPULSE = 0.6
+
+
 def project_to_impulses(
     grounded_ir: GroundedSemanticIR,
 ) -> tuple[tuple[Impulse, ...], tuple[LongitudinalProposal, ...]]:
-    """Project grounded units into deterministic DynamicsEngine Impulses."""
-    all_impulses: list[Impulse] = []
+    """Project grounded units into deterministic, bounded DynamicsEngine Impulses."""
+    raw_impulses: list[Impulse] = []
     all_long: list[LongitudinalProposal] = []
     for idx, gu in enumerate(grounded_ir.units):
         sig = gu.unit.relational_signal
@@ -139,10 +142,31 @@ def project_to_impulses(
             evidence_id=gu.evidence_id,
             unit_idx=idx,
         )
-        all_impulses.extend(imps)
+        raw_impulses.extend(imps)
         if lp is not None:
             all_long.append(lp)
-    return tuple(all_impulses), tuple(all_long)
+
+    # Cap cumulative per-turn impulse per dimension to prevent multi-unit runaway.
+    by_dim: dict[str, list[Impulse]] = {}
+    for imp in raw_impulses:
+        by_dim.setdefault(imp.dimension, []).append(imp)
+
+    bounded_impulses: list[Impulse] = []
+    for dim, group in by_dim.items():
+        total = sum(item.amount for item in group)
+        capped = max(
+            -_MAX_PER_TURN_DIMENSION_IMPULSE,
+            min(_MAX_PER_TURN_DIMENSION_IMPULSE, round(total, 4)),
+        )
+        if abs(capped) > 1e-6:
+            bounded_impulses.append(
+                Impulse(
+                    dimension=dim,
+                    amount=capped,
+                    source_ref=group[0].source_ref,
+                )
+            )
+    return tuple(bounded_impulses), tuple(all_long)
 
 
 def project_to_durable_units(

@@ -42,16 +42,13 @@ def _env_enabled(name: str) -> bool:
 
 
 def body_semantic_ir_enabled() -> bool:
-    """ADR-0034 default-ON flag: Body LLM owns online semantics via `<mr_ir>` trailer.
+    """Opt-in flag for ADR-0034 Body-owned `<mr_ir>` semantic IR channel.
 
-    Online side-model calls (GLM semantic provider + DeepSeek appraisal model)
-    are disabled by default. Set `MR_BODY_SEMANTIC_IR_ENABLED=false` only to
-    opt back into the legacy side-model path.
+    Defaults to False so existing patched Hermes gateways without the
+    `process_body_response` strip hook never emit raw `<mr_ir>` JSON to users.
+    Set `MR_BODY_SEMANTIC_IR_ENABLED=true` once the host strips `<mr_ir>`.
     """
-    raw = os.environ.get("MR_BODY_SEMANTIC_IR_ENABLED")
-    if raw is None:
-        return True
-    return raw.strip().lower() not in {"0", "false", "no", "off"}
+    return _env_enabled("MR_BODY_SEMANTIC_IR_ENABLED")
 
 
 def get_readiness_file_path() -> Path:
@@ -309,20 +306,6 @@ def get_mr_adapter():
                     # Keep the legacy Raw -> extractor -> pair-adapter pipeline disconnected.
                     memory_enabled = False
                 dc_config = composition["decision_context_config"]
-                if (
-                    mr_mem is not None
-                    and dc_config is not None
-                    and "memory.mr_mem_projection" not in dc_config.allowed_history_kinds
-                ):
-                    from dataclasses import replace as _dc_replace
-
-                    dc_config = _dc_replace(
-                        dc_config,
-                        allowed_history_kinds=(
-                            *dc_config.allowed_history_kinds,
-                            "memory.mr_mem_projection",
-                        ),
-                    )
                 adapter = default_adapter(
                     mr_mem=mr_mem,
                     persona=composition["persona"],

@@ -80,7 +80,7 @@ def test_full_end_to_end_body_ir_slow_plasticity_mr_mem_and_restart(
     monkeypatch.setenv("MR_ENABLED", "true")
     monkeypatch.setenv("MR_FACTS_DB", str(tmp_path / "facts.sqlite"))
     monkeypatch.setenv("MR_STATE_DB", str(tmp_path / "state.sqlite"))
-    monkeypatch.delenv("MR_BODY_SEMANTIC_IR_ENABLED", raising=False)
+    monkeypatch.setenv("MR_BODY_SEMANTIC_IR_ENABLED", "true")
     monkeypatch.delenv("GLM_API_KEY", raising=False)
     monkeypatch.delenv("APPRAISAL_API_KEY", raising=False)
 
@@ -174,31 +174,35 @@ def test_full_end_to_end_body_ir_slow_plasticity_mr_mem_and_restart(
             )
             + "</mr_ir>"
         )
-        assert adapter1.commit_turn(handle1) is True
+        # Stage Body <mr_ir> INSIDE the turn lease BEFORE commit_turn (A1/A2/A3).
         clean_prose, ir_result = mr_seam.process_body_response(adapter1, handle1, raw_body_reply)
+        assert adapter1.commit_turn(handle1) is True
         assert clean_prose == "没事，工作要紧，晚饭改天再约，也祝你去上海组一切顺利。"
         assert ir_result is not None and ir_result.applied is True
         assert dict(ir_result.affect_deltas)["agent.affect.anxiety"] > 0
         assert len(ir_result.longitudinal_proposals) == 1
         assert len(ir_result.durable_units) == 2
 
-        # Verify MR-Mem received the clean Turn 1 pair (without <mr_ir> tag)
-        assert len(mrmem_srv.added) == 1
-        assert mrmem_srv.added[0]["session_id"] == "sess-1"
-        assert "<mr_ir>" not in mrmem_srv.added[0]["messages"][1]["content"]
+        # A5: adapter must NOT duplicate MR-Mem writes (NativeMemoryDelivery owns /add).
+        assert len(mrmem_srv.added) == 0
 
-        # Verify BOTH fast affect (v2 > baseline) and slow longitudinal persisted in SQLite
+        # Single-writer fast affect (v1 updated in-lease) + gated slow longitudinal persisted.
         paths = resolve_storage_paths(binding)
         check_db = SqliteStateBackend(paths.state_db)
         try:
-            latest: dict[str, Any] = {}
-            for row in check_db.load_states():
-                prev = latest.get(row.dimension)
-                if prev is None or row.version > prev.version:
-                    latest[row.dimension] = row
-            assert latest["agent.affect.anxiety"].version == 2
-            assert latest["agent.affect.anxiety"].value == pytest.approx(0.3634, abs=1e-3)
-            assert latest["agent.longitudinal.relationship_security"].value == pytest.approx(0.42)
+            anxiety_rows = [
+                row for row in check_db.load_states() if row.dimension == "agent.affect.anxiety"
+            ]
+            assert len(anxiety_rows) == 1
+            assert anxiety_rows[0].version == 1
+            assert anxiety_rows[0].value == pytest.approx(0.3634, abs=1e-3)
+            slow_rows = [
+                row
+                for row in check_db.load_states()
+                if row.dimension == "agent.longitudinal.relationship_security"
+            ]
+            assert len(slow_rows) == 1
+            assert slow_rows[0].value == pytest.approx(0.42)
         finally:
             check_db.close()
 

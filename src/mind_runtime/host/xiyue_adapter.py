@@ -162,6 +162,7 @@ class XiyueMRAdapter:
         persona_id: str | None = None,
         memory: MrMemClient | None = None,
         semantic_ir_consumer: BodySemanticIRConsumer | None = None,
+        always_enabled: bool = False,
     ) -> None:
         if memory is not None and memory.user_id != user_id:
             raise ValueError("MR-Mem client and MR adapter must share user_id")
@@ -172,6 +173,7 @@ class XiyueMRAdapter:
         self._persona_id = persona_id
         self._scope = Scope(domain=ScopeDomain.USER, user_id=user_id)
         self._semantic_ir_consumer = semantic_ir_consumer
+        self._always_enabled = always_enabled
 
     # ---- begin -----------------------------------------------------------
 
@@ -189,7 +191,7 @@ class XiyueMRAdapter:
         Returns None (and logs) on any MR failure — Hermes must reply
         normally regardless (HI-2 §8). Raises nothing.
         """
-        if not mr_enabled():
+        if not self._always_enabled and not mr_enabled():
             return None
         _mr_thread_trace("BEGIN_TURN_ENTRY", self, interaction_id="")
         try:
@@ -271,14 +273,12 @@ class XiyueMRAdapter:
                 parse_error=extracted.parse_error,
             )
         try:
-            result = self._semantic_ir_consumer.apply(
+            return self._semantic_ir_consumer.apply(
                 interaction_id=handle.interaction_id,
                 raw_user_text=handle.user_message,
                 raw_body_response=raw_body_response,
                 occurred_at=occurred_at,
             )
-            self._sync_turn_to_mr_mem(handle=handle, prose=result.prose, occurred_at=occurred_at)
-            return result
         except Exception as exc:  # noqa: BLE001 — fail-soft host boundary
             _logger.warning("MR apply_body_semantic_ir failed (fail-soft): %s", exc)
             extracted = extract_body_ir(raw_body_response)
@@ -290,29 +290,6 @@ class XiyueMRAdapter:
                 durable_units=(),
                 parse_error=str(exc),
             )
-
-    def _sync_turn_to_mr_mem(
-        self,
-        *,
-        handle: MrTurnHandle,
-        prose: str,
-        occurred_at: datetime | None,
-    ) -> None:
-        """Fail-open delivery of the clean turn pair to bound MR-Mem core."""
-        if self.memory is None or not prose.strip():
-            return
-        try:
-            ts_ms = int((occurred_at or datetime.now(UTC)).timestamp() * 1000)
-            self.memory.add(
-                request_id=handle.interaction_id,
-                session_id=handle.session_id or handle.channel,
-                messages=[
-                    {"role": "user", "content": handle.user_message, "timestamp": ts_ms},
-                    {"role": "assistant", "content": prose, "timestamp": ts_ms + 1},
-                ],
-            )
-        except Exception as exc:  # noqa: BLE001 — never fail reply on memory outage
-            _logger.warning("MR-Mem core add failed (fail-open): %s", exc)
 
     def guard_turn_prose(self, handle: MrTurnHandle, prose: str) -> bool:
         """Run MR ExpressionGuard before Body transports a SURFACE_V1 reply."""
@@ -524,16 +501,10 @@ def default_adapter(
         expression_guard=expression_guard,
     )
     semantic_ir_consumer = None
-    state_backend = getattr(orchestrator, "_state_backend", None)
-    if persona is not None and state_backend is not None:
+    if persona is not None:
         from mind_runtime.semantic_ir.consumer import BodySemanticIRConsumer
 
-        semantic_ir_consumer = BodySemanticIRConsumer(
-            persona=persona,
-            state_backend=state_backend,
-            runtime_id=binding.runtime_id,
-            slow_plasticity_writer=getattr(orchestrator, "_slow_writer", None),
-        )
+        semantic_ir_consumer = BodySemanticIRConsumer(orchestrator=orchestrator)
     port = MindRuntimeHostAdapter(orchestrator=orchestrator)
     return XiyueMRAdapter(
         port,
