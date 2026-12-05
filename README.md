@@ -1,5 +1,23 @@
 # Mind Runtime
 
+[![quality](https://github.com/Jasonatafricanow/Mind-Runtime/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/Mind-Runtime/actions/workflows/quality.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
+![Storage](https://img.shields.io/badge/storage-SQLite-003B57?logo=sqlite&logoColor=white)
+
+**A runtime that keeps an agent's facts, state and intentions across turns and restarts, with code, not the model, deciding what becomes state.**
+
+- **The model proposes, runtime code commits.** Retrieved memories are context candidates only; persistent facts, state and intents are written by runtime checks.
+- **Turns either commit or abort.** Admission plus commit/abort keeps half-finished work from becoming state, and restart validation checks recovery.
+- **Inspectable.** A read-only Observation Window and telemetry show what the runtime believes and why.
+
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest -q
+```
+
+---
+
 Mind Runtime is a Python runtime for keeping agent state across turns and process restarts.
 
 The repository currently implements persistent facts/state/intents/checkpoints, runtime identity and storage isolation, bounded memory retrieval, turn commit/abort handling, restart validation, telemetry, and a read-only Observation Window.
