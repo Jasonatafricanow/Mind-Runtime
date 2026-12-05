@@ -4,8 +4,10 @@
 - **Status:** Proposed (accepted when merged by the owner)
 - **Would supersede:** ADR-0026 (optional LCE binding), once step 4 lands
 - **Would amend:** ADR-0020 and ADR-0021 (per-binding storage isolation), ADR-0023, ADR-0024,
-  ADR-0028, ADR-0033 (where memory is stored and read; the authority rules themselves stay) and the
-  AGENTS.md line "LCE remains optional"
+  ADR-0028, ADR-0029 (its LCE relation section), ADR-0033, ADR-0034 (where memory is stored and read;
+  the authority rules themselves stay), `docs/architecture/MR_LCE_TEMPORAL_AUTHORITY_CONTRACT.md`
+  (the production contract of the binding this plan removes) and the AGENTS.md line "LCE remains
+  optional"
 
 ## Context
 
@@ -28,7 +30,8 @@ Mind-Runtime bound to the older one.
 
 - Four open Mind-Runtime PRs (#28, #48, #53, #66) and two LCE PRs (#38, #50) move memory responsibility
   between these pieces instead of adding behavior.
-- Three LCE pins exist at once (`5228475` in MR-Mem, `5894a23` and `f6a4bc8` in Mind-Runtime docs/CI).
+- Three LCE pins exist at once (`5228475` in MR-Mem, `5894a23` and `f6a4bc8` in Mind-Runtime docs/CI),
+  plus an MR-Mem pin in Mind-Runtime CI (`mr-mem[aml] @ bb0d296`) that steps P and 1 have to bump.
 - Every memory contract change needs a matching change in up to three repositories and their adapters.
 
 ### The test applied
@@ -77,10 +80,10 @@ no get-by-id, and no lifecycle field. ADR-0024 Stage B therefore cannot run agai
 |---|---|---|---|
 | 0 | This ADR; freeze new features in `memory/` storage and `integrations/lce*.py` | Owner accepts | Revert the ADR |
 | P | MR-Mem seam gets Scope, get-by-id, lifecycle; one MR-Mem binding chosen | ADR-0024 Stage B tests pass against MR-Mem | Seam is additive; old callers unchanged |
-| 1 | MR-Mem ports what Mind-Runtime still takes from standalone LCE: the Baseline store, cognition worktree and accepted-understanding read API (used by `integrations/lce.py`), and Path B as an experimental module. Then MR-Mem drops its `lce` extra, `integrations/lce_path_a.py`, the `mr_mem_aml` LCE option and the tests that import `LcePathA` | MR-Mem tests cover what `lce.py`, `lce_inspiration.py` and `lce_projection.py` use today; MR-Mem installs with no `lce-core` | Re-add the extra |
-| 2 | Mind-Runtime replaces the ADR-0026 read path: `memory/retrieval_composition.py` (`open_lce_read_binding`), `shadow/runtime_loop.py` (LCE compiler and inspiration wiring), `cognition/modes.py` (`lce_consolidation` / LCE status) and `host/xiyue_adapter.py` read Baselines/inspiration from MR-Mem. The adapter guard that refuses the MR-Mem core alongside the legacy Memory/LCE composition is relaxed for the cut-over | Runtime-loop tests pass with Baselines served by MR-Mem (not merely "LCE uninstalled", which already passes today because the binding is optional) | Flag back to the ADR-0026 binding; the guard returns with it |
-| 3 | Rebuild memory in a **fresh** MR-Mem database from raw sources, as the Hot-Start frozen invariant requires (`docs/architecture/MR_HOT_START_SOURCE_CURATION_FROZEN_INVARIANT.md`); no copy of `memory.sqlite` rows. Until step 4, writes go to both stores (dual-write) | Per-field parity report against the old store. `memory_id` uses the same `mr-memory-v1` recipe on both sides, which hashes origin runtime, Scope, observation, evidence refs and extractor version, so IDs are equal **only if** the rebuild keeps those inputs; where it does not (new semantic compilation), the report lists an explicit old→new mapping. Lifecycle is compared state by state, with `INVALIDATED` reported separately | Old store is still written (dual-write) and wired behind a flag, so flipping back loses nothing |
-| 4 | Stop dual-write; remove `memory/` **storage** modules, `memory/retrieval_composition.py` and `integrations/lce*.py`. First move what the surviving seam imports: `mr_mem_core_history.py` imports `memory.retrieval` and `_query_text` from `retrieval_composition.py`, which imports `integrations.lce` at module top. Non-storage modules the pipeline imports (`memory.pending`, `memory.threading` from `pipeline/orchestrator.py`) move or stay. Drop `lce_root` from `runtime_binding.py` | An import-graph check shows no import of the removed modules; the step-P read counter shows zero reads of the old store for two weeks of real use | Revert the step-4 PR; since dual-write has stopped, writes made after it are replayed from raw into the old store |
+| 1 | MR-Mem ports everything `integrations/lce.py`, `lce_inspiration.py` and `lce_projection.py` import from standalone LCE (among others the Baseline store, cognition worktree, accepted-understanding read API, `LceCore`, projection core and contracts), with Path B as an experimental module. Then MR-Mem drops its `lce` extra, `integrations/lce_path_a.py`, the `mr_mem_aml` LCE option and the tests that import `LcePathA` | MR-Mem tests cover what `lce.py`, `lce_inspiration.py` and `lce_projection.py` use today; MR-Mem installs with no `lce-core` | Re-add the extra |
+| 2 | Mind-Runtime replaces the ADR-0026 read path: `memory/retrieval_composition.py` (`open_lce_read_binding`), `shadow/runtime_loop.py` (LCE compiler and inspiration wiring), `host/xiyue_adapter.py`, and the labels in `cognition/modes.py` (`lce_consolidation` / LCE status, a rename only) read Baselines/inspiration from MR-Mem. The adapter guard that refuses the MR-Mem core alongside the legacy Memory/LCE composition is relaxed for the cut-over | Runtime-loop tests pass with Baselines served by MR-Mem (not merely "LCE uninstalled", which already passes today because the binding is optional) | Flag back to the ADR-0026 binding; the guard returns with it |
+| 3 | Rebuild memory in a **fresh** MR-Mem database from raw sources, as the Hot-Start frozen invariant requires (`docs/architecture/MR_HOT_START_SOURCE_CURATION_FROZEN_INVARIANT.md`); no copy of `memory.sqlite` rows. Until step 4, writes go to both stores (dual-write). Once parity passes, canonical-memory **reads** switch to MR-Mem behind a flag (today `xiyue_adapter.py` uses the legacy composition unless `mr_mem` is set), so the step-4 read counter can reach zero. Deliverable: a replay-from-raw tool for the old store, used by the step-4 rollback | Per-field parity report against the old store. `memory_id` uses the same `mr-memory-v1` recipe on both sides, which hashes origin runtime, Scope, observation, evidence refs and extractor version, so IDs are equal **only if** the rebuild keeps those inputs; where it does not (new semantic compilation), the report lists an explicit old→new mapping. Lifecycle is compared state by state, with `INVALIDATED` reported separately | Old store is still written (dual-write) and wired behind a flag, so flipping back loses nothing |
+| 4 | Stop dual-write; remove `memory/` **storage** modules, `memory/retrieval_composition.py` and `integrations/lce*.py`. First move what the surviving seam imports: `mr_mem_core_history.py` imports `memory.retrieval` and `_query_text` from `retrieval_composition.py`, which imports `integrations.lce` at module top. Non-storage modules the pipeline imports (`memory.pending`, `memory.threading` from `pipeline/orchestrator.py`) move or stay. Drop `lce_root` from `runtime_binding.py` and the `MR_LCE_ENABLED` / `MR_LCE_INSPIRATION_ENABLED` flags in `xiyue/mr_seam.py` | An import-graph check shows no import of the removed modules; the step-P read counter shows zero reads of the old store for two weeks of real use | Revert the step-4 PR; since dual-write has stopped, writes made after it are replayed from raw into the old store |
 | 5 | LCE README marked archived; LCE #38 and #50 closed **after** each defect they fix is confirmed covered (or not applicable) in MR-Mem | Checklist in the closing comment | Reopen |
 
 ## Consequences
@@ -118,7 +121,10 @@ fixed: ID equality depends on unchanged recipe inputs; rollbacks lost writes (no
 `lce` users in MR-Mem; CI and the read counter were needed earlier; the xiyue adapter guard and
 `cognition/modes.py` were missing; an unsourced date.
 
-A third round is due before this ADR is accepted.
+Round 3 found nothing blocking. Applied: step 3 now switches canonical reads to MR-Mem (otherwise the
+step-4 gate could never pass); step 1 lists everything imported from LCE; the temporal-authority
+contract, ADR-0029 and ADR-0034 added to the amend list; the `mr_seam.py` LCE flags, the replay tool
+and the MR-Mem CI pin are named.
 
 ## Lesson recorded
 
