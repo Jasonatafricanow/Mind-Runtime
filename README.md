@@ -272,6 +272,8 @@ Some static-analysis findings are historical debt rather than a claim that the e
 
 ## Repository layout
 
+One-page map (module dependencies, host contracts, pitfalls already hit): [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ```text
 src/mind_runtime/
   facts/                persisted facts
