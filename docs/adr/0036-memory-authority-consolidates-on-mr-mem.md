@@ -34,6 +34,13 @@ Mind-Runtime bound to the older one.
   plus an MR-Mem pin in Mind-Runtime CI (`mr-mem[aml] @ bb0d296`) that steps P and 1 have to bump.
 - Every memory contract change needs a matching change in up to three repositories and their adapters.
 
+### Product positioning (owner, 2026-12-05)
+
+Mind-Runtime is the productized package and should work out of the box. MR-Mem is the MR system's
+memory module: optional for Mind-Runtime, and also usable on its own. The shared "MR" name marks that
+continuity. This ADR therefore moves memory **code** into the MR-Mem module, not memory **out of the
+product**: a default Mind-Runtime install still has memory.
+
 ### The test applied
 
 A design review asked which boundaries would be cut if the repositories had to be halved. The test:
@@ -48,7 +55,9 @@ MR-Mem never sees. That part stays.
 
 ## Decision
 
-1. **MR-Mem is the single home of memory storage and derived structure.** Raw evidence, Semantic
+1. **MR-Mem is the MR system's memory module and the single home of memory storage and derived
+   structure.** It ships with Mind-Runtime's default install and runs in-process there, so memory works
+   out of the box; it can also run standalone (its own service or library) for other hosts. Raw evidence, Semantic
    Blocks, Line/Thread/Path A, and (after porting) Path B as an experimental module behind a flag. An
    import rule inside MR-Mem replaces the repository boundary: LCE modules may read Semantic Blocks and
    may not write raw evidence.
@@ -61,7 +70,9 @@ MR-Mem never sees. That part stays.
 3. **Mind-Runtime keeps governance and stops owning storage.** `facts/` stays the factual authority.
    Admission rules (Evidence/Observation, "retrieval is not authority", Scope checks, ACTIVE-only reads)
    stay in Mind-Runtime and are stored as metadata keyed by MR-Mem `memory_id`. Mind-Runtime talks to
-   MR-Mem through **one** seam (read and write), not two.
+   MR-Mem through **one** seam contract (read and write): in-process by default, HTTP when MR-Mem runs as
+   its own service; both transports pass the same contract tests. Without the MR-Mem module, Mind-Runtime
+   still starts and runs with long-term memory off; `facts/` and governance keep working.
 
 The AGENTS.md boundaries do not change: model output is not self-authorizing, retrieval is not
 authority, LCE cannot write canonical state, derived structure is rebuildable.
@@ -72,7 +83,8 @@ The current HTTP seam cannot carry Mind-Runtime's semantics: it has no Scope (US
 no get-by-id, and no lifecycle field. ADR-0024 Stage B therefore cannot run against it. Step P:
 
 - extends the MR-Mem API with Scope, get-by-id and lifecycle (including MR-Mem's `INVALIDATED`);
-- picks one of the two MR-Mem bindings as the only one;
+- turns the two MR-Mem bindings into one seam contract with two transports (in-process default, HTTP
+  for standalone MR-Mem) and one shared contract-test suite;
 - **decides binding isolation.** Today a shared MR-Mem service separates bindings only by a hashed
   session prefix (`mr_mem_delivery.py`), which is the WHERE-filter isolation ADR-0020 forbids. The
   default is one MR-Mem database per Runtime binding (same disjoint-root rule as ADR-0020); an ADR-0020
@@ -96,8 +108,11 @@ no get-by-id, and no lifecycle field. ADR-0024 Stage B therefore cannot run agai
 ## Consequences
 
 - One place to change memory storage contracts; the adapter PR triangle goes away.
-- Mind-Runtime memory depends on a running MR-Mem service (or the in-process binding), one database
-  per Runtime binding. CI starts MR-Mem from step P on.
+- Mind-Runtime's default install includes MR-Mem in-process, so it still works out of the box; one
+  MR-Mem database per Runtime binding. Running MR-Mem as a separate service is optional. CI runs the
+  seam contract tests against both transports from step P on.
+- Mind-Runtime without the MR-Mem module runs with long-term memory off instead of failing; this is a
+  tested configuration.
 - Mind-Runtime still owns its governance code and `facts/`; it is smaller, not empty.
 - LCE keeps standing on its own as a library others can install and reproduce. The cost is two
   implementations of one rule; it is bounded by testing that rule on both sides, not by keeping the code
@@ -107,6 +122,9 @@ no get-by-id, and no lifecycle field. ADR-0024 Stage B therefore cannot run agai
 
 - LCE and MR-Mem start to disagree on the anti-self-contamination rule itself. Then one of them is wrong,
   and the shared test is missing or too weak.
+- Bundling MR-Mem in-process cannot meet the out-of-the-box bar (install size, start-up time, one
+  database per binding). Then the product needs a lighter built-in default, and the module split is
+  revisited.
 - Step P shows MR-Mem cannot carry Scope or lifecycle without importing Mind-Runtime's governance. Then
   the seam is wrong, and the store split is a symptom of a missing contract, not of too many repositories.
 - Step 3 parity fails on fields that only Mind-Runtime can compute; those stay as Mind-Runtime metadata
@@ -143,6 +161,11 @@ base library with MR's implementation of guarding model memory against self-cont
 barrier for other developers to reproduce it. Decision 2, step 5, the consequences and the lesson were
 changed accordingly. The rest of the decision (storage on MR-Mem, governance in Mind-Runtime, one seam,
 Mind-Runtime no longer binding standalone LCE at runtime) is unchanged.
+
+A second clarification followed: Mind-Runtime is the out-of-the-box product and MR-Mem is its optional
+memory module that also works standalone. Decision 1 and 3, step P and the consequences now say MR-Mem
+ships in-process with the default install, that both transports share one contract, and that Mind-Runtime
+runs with memory off when the module is absent.
 
 ## Lesson recorded
 
