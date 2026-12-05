@@ -19,17 +19,20 @@
 | LCE-Longitudinal-Cognition-Engine | Derived structure only: Line graph, Baselines, Path B discovery (trajectory, convergence, surface, inspiration). Open PRs #38 and #50 fix Path A/B contracts. |
 | Mind-Runtime | (a) Its own canonical Memory store, `src/mind_runtime/memory/` (ADR-0022/0023/0024/0033). (b) Fact authority in `src/mind_runtime/facts/` (FactIngestService). (c) A standalone-LCE binding, `integrations/lce*.py` (ADR-0026), pinned in CI at `f6a4bc8` (ADR-0026 addendum; originally `5894a23`). (d) Two MR-Mem bindings: the HTTP `MrMemClient` (`integrations/mr_mem_core*.py`, used read **and** write: `add()`/`flush()` are called from `mr_mem_delivery.py`) and an in-process seam in `xiyue/semantic_delta_gateway.py` (at the repository root, not under `src/`), made exclusive by a flag in `xiyue/mr_seam.py`. (e) Per-binding storage isolation (ADR-0020): each Runtime binding gets its own SQLite files, including `lce_root` (`runtime_binding.py`); WHERE-filter isolation is a forbidden shortcut (F2). |
 
-### Root cause
+### Where the staged plan stands
 
-MR-Mem's memory package was extracted from Mind-Runtime, and the original was left in place. LCE was
-then kept as a third repository so it could be shown to work without MR-Mem (it did). The result is a
-fork in two places: two memory stores, and two LCE implementations that drift independently, with
-Mind-Runtime bound to the older one.
+MR-Mem's memory package was extracted from Mind-Runtime so it could be iterated on as its own module.
+Wiring it back into Mind-Runtime was **deliberately deferred**: MR-Mem is still changing quickly, and a
+solo developer's time goes further iterating one module than re-wiring a moving target. Mind-Runtime's
+modular design was built for this: its original memory store sits behind its own interfaces, so it can
+be cut out and MR-Mem wired in once MR-Mem is stable. Meanwhile Mind-Runtime keeps its original store and
+its direct binding to standalone LCE (a separate research repository that was shown to work without
+MR-Mem). This ADR is the plan for that pending wiring step, not a correction of the split.
 
-### Cost evidence
+### What waiting costs
 
-- Four open Mind-Runtime PRs (#28, #48, #53, #66) and two LCE PRs (#38, #50) move memory responsibility
-  between these pieces instead of adding behavior.
+- While the wiring waits, the old store and MR-Mem drift. Four Mind-Runtime draft PRs (#28, #48, #53,
+  #66) and two LCE PRs (#38, #50) were spent moving memory responsibility between the pieces.
 - Three LCE pins exist at once (`5228475` in MR-Mem, `5894a23` and `f6a4bc8` in Mind-Runtime docs/CI),
   plus an MR-Mem pin in Mind-Runtime CI (`mr-mem[aml] @ bb0d296`) that steps P and 1 have to bump.
 - Every memory contract change needs a matching change in up to three repositories and their adapters.
@@ -49,7 +52,8 @@ facts nobody else owns and talks to memory through a host adapter. LCE fails: by
 no facts, so it is not a **runtime** boundary for Mind-Runtime. Its reason to be a repository is a
 different one: it is the standalone, reproducible implementation of the rule that derived structure must
 not contaminate memory as new evidence, kept so other developers can reproduce it without MR-Mem or
-Mind-Runtime. Mind-Runtime's memory **store** fails as a second copy of storage. Mind-Runtime's **governance**
+Mind-Runtime. Mind-Runtime's original memory **store** is the pre-MR-Mem implementation kept in place
+until the wiring step; once MR-Mem is wired in, keeping it would make it a second copy of storage. Mind-Runtime's **governance**
 does not fail: Evidence admission, `facts/` and CommittedMemory rules are Mind-Runtime decisions that
 MR-Mem never sees. That part stays.
 
@@ -162,6 +166,10 @@ barrier for other developers to reproduce it. Decision 2, step 5, the consequenc
 changed accordingly. The rest of the decision (storage on MR-Mem, governance in Mind-Runtime, one seam,
 Mind-Runtime no longer binding standalone LCE at runtime) is unchanged.
 
+The owner also clarified that keeping Mind-Runtime's original memory store was a deliberate staging
+choice, not a design mistake: MR-Mem is still being iterated on, and wiring it back was deferred until it
+settles. The context and lesson now describe that staged plan.
+
 A second clarification followed: Mind-Runtime is the out-of-the-box product and MR-Mem is its optional
 memory module that also works standalone. Decision 1 and 3, step P and the consequences now say MR-Mem
 ships in-process with the default install, that both transports share one contract, and that Mind-Runtime
@@ -169,8 +177,8 @@ runs with memory off when the module is absent.
 
 ## Lesson recorded
 
-The repositories were split so each project could be explained on its own, and an extraction left the
-original in place. For a system maintained by one person, keeping cross-repo contracts in sync cost more
-than the modularity returned. Split runtime boundaries by data authority and delete the original when
-extracting. A research library that outside developers can reproduce from is a consumer in its own right
+Extracting a module and wiring it back later is a sound plan for a solo developer, as long as the
+wiring step is written down with its gates, so the waiting period has an end. Keeping cross-repo
+contracts in sync is the price of that waiting period, and it grows with every month of drift. Split
+runtime boundaries by data authority, and retire the original once the extracted module is wired in. A research library that outside developers can reproduce from is a consumer in its own right
 and may stay a separate repository, as long as the production path does not depend on it.
