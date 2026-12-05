@@ -248,6 +248,15 @@ The following are not complete production claims:
 
 Research experiments that do not belong in the runtime are kept separate or moved to LCE.
 
+**Transitional memory paths (deliberate).** MR-Mem is MR's memory module (optional inside MR, also
+usable on its own), and LCE is the research library behind it. Two paths in this repository predate
+MR-Mem becoming a separate module: the in-core canonical memory store (`src/mind_runtime/memory/`) and
+the direct LCE adapter (`src/mind_runtime/integrations/lce*.py`). MR is modular, so the old store can be
+cut out and MR-Mem wired in its place; that is not done yet because MR-Mem's compile and readout are
+still changing quickly after the AML 2026 review, and wiring it in early would mean changing both sides
+on every iteration. The order of the switch is recorded in
+[ADR-0036](docs/adr/0036-memory-authority-consolidates-on-mr-mem.md).
+
 ## Verification
 
 Install and run the local test suite:
