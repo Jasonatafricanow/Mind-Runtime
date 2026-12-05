@@ -6,23 +6,15 @@ The repository currently implements persistent facts/state/intents/checkpoints, 
 
 ## Runtime shape
 
-```text
-user / host input
-      |
-      v
-interaction + evidence
-      |
-      v
-runtime checks / state transition logic
-      |
-      +----> facts / state / intents / delivery / checkpoints (SQLite)
-      |
-      +----> bounded memory retrieval
-      |
-      +----> telemetry / trace
-      |
-      v
-decision context -> model / agent host
+```mermaid
+flowchart TB
+  I["user / host input"] --> E["interaction + evidence"]
+  E --> C["runtime checks /<br/>state transition logic"]
+  C --> DB[("facts / state / intents /<br/>delivery / checkpoints<br/>SQLite")]
+  C --> M["bounded memory retrieval"]
+  C --> T["telemetry / trace"]
+  C --> D["decision context"] --> H["model / agent host"]
+  H -. "proposes changes;<br/>runtime code writes state" .-> C
 ```
 
 The model can interpret input and propose changes, but persistent state is written by runtime code. Retrieved items are context candidates; retrieval alone does not modify stored state.
