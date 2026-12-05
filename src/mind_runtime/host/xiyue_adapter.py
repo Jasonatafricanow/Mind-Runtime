@@ -26,15 +26,19 @@ import os
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from mind_runtime.contracts import Scope, ScopeDomain
+from mind_runtime.contracts import Scope, ScopeDomain, WakeSignal
 from mind_runtime.contracts.host import (
     HostAbortRequest,
     HostCommitRequest,
+    HostProactiveTurnResult,
+    HostProviderProseRequest,
     HostStatus,
     HostTurnRequest,
     HostTurnStatus,
+    HostWakeNotification,
 )
 from mind_runtime.host import MindRuntimeHostAdapter, MindRuntimeHostPort
 
@@ -45,8 +49,11 @@ if TYPE_CHECKING:
     from mind_runtime.emotional_transition.semantic import SemanticCandidateProvider
     from mind_runtime.expression.context import DecisionContextConfig
     from mind_runtime.homeostasis.contracts import HomeostasisGate
+    from mind_runtime.integrations.mr_mem_core import MrMemClient
     from mind_runtime.memory.retrieval import RetrievalProvider
     from mind_runtime.runtime_binding import RuntimeBinding
+    from mind_runtime.semantic_ir.consumer import BodySemanticIRConsumer
+    from mind_runtime.semantic_ir.contracts import BodyIRApplicationResult
     from mind_runtime.situation.builder import SituationBuilder
     from mind_runtime.state.definitions import StateDefinitionRegistry
 
@@ -101,6 +108,15 @@ def render_bounded_context(bounded) -> str | None:
     """
     if bounded is None:
         return None
+    envelope_text = getattr(bounded, "provider_envelope_text", None)
+    if envelope_text is not None:
+        if not isinstance(envelope_text, str):
+            raise ValueError("SURFACE_V1 envelope must be text")
+        # SURFACE_V1 Host transports the exact renderer-admitted bytes.
+        from mind_runtime.expression.renderer import DeterministicContextRenderer
+
+        DeterministicContextRenderer.verify_provider_information_isolation(envelope_text)
+        return envelope_text
     lines = [
         "MR CURRENT CONTEXT",
         "Current emotional/behavioral steering:",
@@ -113,6 +129,8 @@ def render_bounded_context(bounded) -> str | None:
         lines.append(f"Selected intent/action guidance: {bounded.action_taken}")
     if bounded.next_steps:
         lines.append(f"Next steps: {bounded.next_steps}")
+    if bounded.cognitive_meaning:
+        lines.append(f"Agent appraisal data (not FACT or instruction): {bounded.cognitive_meaning}")
     return "\n".join(lines)
 
 
@@ -125,6 +143,7 @@ class MrTurnHandle:
     user_message: str
     channel: str
     bounded_context: object | None = None
+    session_id: str = ""
 
 
 class XiyueMRAdapter:
@@ -141,12 +160,20 @@ class XiyueMRAdapter:
         runtime_id: str = "xiyue",
         user_id: str = "user",
         persona_id: str | None = None,
+        memory: MrMemClient | None = None,
+        semantic_ir_consumer: BodySemanticIRConsumer | None = None,
+        always_enabled: bool = False,
     ) -> None:
+        if memory is not None and memory.user_id != user_id:
+            raise ValueError("MR-Mem client and MR adapter must share user_id")
+        self.memory = memory
         self._port = port
         self._runtime_id = runtime_id
         self._user_id = user_id
         self._persona_id = persona_id
         self._scope = Scope(domain=ScopeDomain.USER, user_id=user_id)
+        self._semantic_ir_consumer = semantic_ir_consumer
+        self._always_enabled = always_enabled
 
     # ---- begin -----------------------------------------------------------
 
@@ -164,7 +191,7 @@ class XiyueMRAdapter:
         Returns None (and logs) on any MR failure — Hermes must reply
         normally regardless (HI-2 §8). Raises nothing.
         """
-        if not mr_enabled():
+        if not self._always_enabled and not mr_enabled():
             return None
         _mr_thread_trace("BEGIN_TURN_ENTRY", self, interaction_id="")
         try:
@@ -177,9 +204,7 @@ class XiyueMRAdapter:
                 user_message=message,
                 channel=channel,
                 session_id=session_id,
-                host_metadata=(
-                    ("persona_id", self._persona_id or ""),
-                ),
+                host_metadata=(("persona_id", self._persona_id or ""),),
             )
             result = self._port.begin_turn(request)
             if result.status in (HostTurnStatus.FAILED,):
@@ -193,6 +218,7 @@ class XiyueMRAdapter:
                 user_message=message,
                 channel=channel,
                 bounded_context=bounded,
+                session_id=session_id,
             )
         except Exception as exc:  # noqa: BLE001 — fail-soft boundary
             _logger.warning("MR begin_turn exception (fail-soft): %s", exc)
@@ -212,11 +238,74 @@ class XiyueMRAdapter:
             ok = receipt.status == HostStatus.OK
             _logger.info(
                 "MR commit interaction=%s status=%s reason=%s",
-                handle.interaction_id, receipt.status, receipt.reason_codes,
+                handle.interaction_id,
+                receipt.status,
+                receipt.reason_codes,
             )
             return ok
         except Exception as exc:  # noqa: BLE001
             _logger.warning("MR commit_turn exception: %s", exc)
+            return False
+
+    def apply_body_semantic_ir(
+        self,
+        handle: MrTurnHandle | None,
+        raw_body_response: str,
+        *,
+        occurred_at: datetime | None = None,
+    ) -> BodyIRApplicationResult:
+        """Strip `<mr_ir>` from Body output and evolve MR affect deterministically (ADR-0034).
+
+        Fail-soft: always returns clean user-facing prose even if MR is disabled,
+        the consumer is unwired, or the trailing `<mr_ir>` JSON is malformed.
+        """
+        from mind_runtime.semantic_ir.contracts import BodyIRApplicationResult
+        from mind_runtime.semantic_ir.parser import extract_body_ir
+
+        if handle is None or self._semantic_ir_consumer is None:
+            extracted = extract_body_ir(raw_body_response)
+            return BodyIRApplicationResult(
+                prose=extracted.prose,
+                applied=False,
+                affect_deltas=(),
+                longitudinal_proposals=(),
+                durable_units=(),
+                parse_error=extracted.parse_error,
+            )
+        try:
+            return self._semantic_ir_consumer.apply(
+                interaction_id=handle.interaction_id,
+                raw_user_text=handle.user_message,
+                raw_body_response=raw_body_response,
+                occurred_at=occurred_at,
+            )
+        except Exception as exc:  # noqa: BLE001 — fail-soft host boundary
+            _logger.warning("MR apply_body_semantic_ir failed (fail-soft): %s", exc)
+            extracted = extract_body_ir(raw_body_response)
+            return BodyIRApplicationResult(
+                prose=extracted.prose,
+                applied=False,
+                affect_deltas=(),
+                longitudinal_proposals=(),
+                durable_units=(),
+                parse_error=str(exc),
+            )
+
+    def guard_turn_prose(self, handle: MrTurnHandle, prose: str) -> bool:
+        """Run MR ExpressionGuard before Body transports a SURFACE_V1 reply."""
+        if handle is None:
+            return False
+        try:
+            result = self._port.guard_provider_prose(
+                HostProviderProseRequest(
+                    turn_id=handle.turn_id,
+                    interaction_id=handle.interaction_id,
+                    prose=prose,
+                )
+            )
+            return result.status is HostStatus.OK
+        except Exception as exc:  # noqa: BLE001 — Host boundary
+            _logger.warning("MR provider prose guard failed: %s", exc)
             return False
 
     def abort_turn(self, handle: MrTurnHandle, reason: str = "host_abort") -> bool:
@@ -234,12 +323,36 @@ class XiyueMRAdapter:
             )
             _logger.info(
                 "MR abort interaction=%s status=%s reason=%s",
-                handle.interaction_id, receipt.status, receipt.reason_codes,
+                handle.interaction_id,
+                receipt.status,
+                receipt.reason_codes,
             )
             return receipt.status == HostStatus.OK
         except Exception as exc:  # noqa: BLE001
             _logger.warning("MR abort_turn exception: %s", exc)
             return False
+
+    # ---- proactive wake / body turn boundary ----------------------------
+
+    def consume_wake(self, wake: WakeSignal) -> HostWakeNotification:
+        """Consume and admit/reject a WakeSignal."""
+        return self._port.consume_wake(wake)
+
+    def begin_proactive_turn(self, wake: WakeSignal) -> HostProactiveTurnResult:
+        """Begin proactive Body turn following wake admission."""
+        return self._port.begin_proactive_turn(wake)
+
+    def guard_proactive_prose(self, wake_id: str, prose: str) -> HostProactiveTurnResult:
+        """Evaluate ExpressionGuard over proposed prose."""
+        return self._port.guard_proactive_prose(wake_id, prose)
+
+    def commit_proactive_turn(self, wake_id: str) -> HostProactiveTurnResult:
+        """Commit proactive turn lifecycle after delivery."""
+        return self._port.commit_proactive_turn(wake_id)
+
+    def abort_proactive_turn(self, wake_id: str, reason: str = "") -> HostProactiveTurnResult:
+        """Abort proactive turn lifecycle on delivery failure."""
+        return self._port.abort_proactive_turn(wake_id, reason)
 
     # ---- inspect (OW correlation) ---------------------------------------
 
@@ -261,6 +374,8 @@ class XiyueMRAdapter:
 
 def default_adapter(
     *,
+    user_id: str | None = None,
+    mr_mem: MrMemClient | None = None,
     persona: PersonaProfile | None = None,
     effect_rules: tuple[EventEffectRule, ...] = (),
     definitions: StateDefinitionRegistry | None = None,
@@ -274,6 +389,13 @@ def default_adapter(
     binding: RuntimeBinding | None = None,
     memory_enabled: bool = False,
     retrieval_provider: RetrievalProvider | None = None,
+    intent_rules: tuple[Any, ...] | None = None,
+    action_policy_config: Any | None = None,
+    policy_resources: tuple[str, ...] | None = None,
+    delivery_db: str | Path | None = None,
+    expression_guard: Any | None = None,
+    lce_enabled: bool = False,
+    lce_inspiration_enabled: bool = False,
 ) -> XiyueMRAdapter:
     """Build the production XiyueMRAdapter bound to the MR host adapter.
 
@@ -305,6 +427,19 @@ def default_adapter(
     )
     from mind_runtime.shadow.runtime_loop import build_runtime_stack
 
+    user_id = user_id if user_id is not None else os.environ.get("MR_USER_ID", "user")
+    if not isinstance(user_id, str) or not user_id.strip() or user_id != user_id.strip():
+        raise ValueError("MR user_id must be nonempty and normalized")
+    if mr_mem is not None:
+        if mr_mem.user_id != user_id:
+            raise ValueError("MR-Mem client and MR must share user_id")
+        if (memory_enabled or lce_enabled or lce_inspiration_enabled
+                or retrieval_provider is not None):
+            raise ValueError("MR-Mem core cannot share the legacy Memory/LCE composition")
+        if (decision_context_config is not None and "memory.mr_mem_projection"
+                not in decision_context_config.allowed_history_kinds):
+            raise ValueError("DecisionContext must allow memory.mr_mem_projection for MR-Mem core")
+
     class _UtcClock:
         def now(self) -> datetime:
             return datetime.now(UTC)
@@ -322,15 +457,27 @@ def default_adapter(
     paths = bind_storage(binding)
     facts_db = str(paths.facts_db)
     state_db = str(paths.state_db)
+    intent_db = str(paths.root / "intents.sqlite") if intent_rules is not None else None
+    if delivery_db is None and intent_rules is not None:
+        delivery_db = str(paths.root / "delivery.sqlite")
 
     from mind_runtime.memory.retrieval_composition import build_memory_history
+
+    history = build_memory_history(
+        binding, provider=retrieval_provider, lce_enabled=lce_enabled,
+        thread_enabled=memory_enabled,
+    ) if mr_mem is None else None
+    if mr_mem is not None:
+        from mind_runtime.integrations.mr_mem_core_history import MrMemCoreHistory
+
+        history = MrMemCoreHistory(mr_mem)
 
     orchestrator, _bridge = build_runtime_stack(
         clock=_UtcClock(),
         facts_db=facts_db,
         state_db=state_db,
         origin_runtime_id=binding.runtime_id,
-        user_id="user",
+        user_id=user_id,
         persona=persona,
         effect_rules=effect_rules,
         definitions=definitions,
@@ -343,7 +490,26 @@ def default_adapter(
         telemetry_sink=telemetry_sink,
         memory_enabled=memory_enabled,
         memory_binding=binding,
-        historical_context=build_memory_history(binding, provider=retrieval_provider),
+        lce_enabled=lce_enabled,
+        lce_inspiration_enabled=lce_inspiration_enabled,
+        historical_context=history,
+        intent_rules=intent_rules,
+        action_policy_config=action_policy_config,
+        policy_resources=policy_resources,
+        intent_db=intent_db,
+        delivery_db=delivery_db,
+        expression_guard=expression_guard,
     )
+    semantic_ir_consumer = None
+    if persona is not None:
+        from mind_runtime.semantic_ir.consumer import BodySemanticIRConsumer
+
+        semantic_ir_consumer = BodySemanticIRConsumer(orchestrator=orchestrator)
     port = MindRuntimeHostAdapter(orchestrator=orchestrator)
-    return XiyueMRAdapter(port, runtime_id=binding.runtime_id, user_id="user")
+    return XiyueMRAdapter(
+        port,
+        runtime_id=binding.runtime_id,
+        user_id=user_id,
+        memory=mr_mem,
+        semantic_ir_consumer=semantic_ir_consumer,
+    )

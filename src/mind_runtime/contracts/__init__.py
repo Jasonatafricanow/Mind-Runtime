@@ -12,7 +12,11 @@ from mind_runtime.contracts.action import (
     ActionPermission,
     ActionPolicyResult,
 )
-from mind_runtime.contracts.affect import AffectiveDimensionProfile
+from mind_runtime.contracts.affect import (
+    DISPOSITION_TRAIT_NAMES,
+    AffectiveDimensionProfile,
+    BehavioralDisposition,
+)
 from mind_runtime.contracts.appraisal import (
     AmbiguityAssessment,
     AppraisalModelProposal,
@@ -56,6 +60,7 @@ from mind_runtime.contracts.expression import (
     ExpressionDisposition,
     ExpressionGuardInput,
     ExpressionGuardResult,
+    ExpressionMode,
     ExpressionOutcome,
     PreviousExpression,
     ProviderExpressionContext,
@@ -66,6 +71,14 @@ from mind_runtime.contracts.historical import (
     HistoricalContextItem,
     HistoricalContextQuery,
 )
+from mind_runtime.contracts.host import (
+    HostDecisionContext,
+    HostProactiveTurnResult,
+    HostStatus,
+    HostTurnStatus,
+    HostWakeNotification,
+)
+from mind_runtime.contracts.inspiration import InspirationMaterial
 from mind_runtime.contracts.intent import (
     Intent,
     IntentEngineResult,
@@ -75,11 +88,21 @@ from mind_runtime.contracts.intent import (
     IntentTransition,
     IntentWake,
     ReconsiderationPolicy,
+    WakeSignal,
 )
 from mind_runtime.contracts.interaction import Interaction, InteractionStatus
 from mind_runtime.contracts.observation import Observation
 from mind_runtime.contracts.pattern import PatternMatchSummary, PatternQuery
 from mind_runtime.contracts.projection import ProjectedMindState, TurnProjection
+from mind_runtime.contracts.reality import (
+    EffectiveWindow,
+    EffectiveWindowKind,
+    ObservationModality,
+    SemanticDaypart,
+    SemanticPrecision,
+    SemanticRelation,
+    SemanticTime,
+)
 from mind_runtime.contracts.replication import ReplicationEnvelope, ReplicationPort
 from mind_runtime.contracts.scope import (
     Authority,
@@ -92,6 +115,23 @@ from mind_runtime.contracts.scope import (
 from mind_runtime.contracts.situation import Situation
 from mind_runtime.contracts.slow_state import SlowStateProjection
 from mind_runtime.contracts.state import RuntimeState, StateDefinition, StateDomain, StateValueType
+from mind_runtime.contracts.surface import (
+    DEFERRED_CONTROLS,
+    ENABLED_CONTROLS,
+    SURFACE_INELIGIBLE_PERSONA,
+    SURFACE_MISSING_STATE,
+    SURFACE_NONFINITE,
+    SURFACE_NUMERIC_TYPE,
+    SURFACE_PERSONA_CONTENT_MISMATCH,
+    SURFACE_RANGE,
+    SURFACE_RECIPE_CONTENT_CONFLICT,
+    SURFACE_RECIPE_UNSUPPORTED,
+    SURFACE_SCHEMA_MISMATCH,
+    SurfaceControl,
+    SurfaceProjectionPort,
+    SurfaceProjectionResult,
+    SurfaceProjectionStatus,
+)
 from mind_runtime.contracts.trace import EvidenceRef, TraceKind, TraceRef
 from mind_runtime.contracts.transition import StateTransition, TransitionIntent
 
@@ -110,14 +150,20 @@ __all__ = [
     "AppraisalRouteDecision",
     "Authority",
     "AuthorityLevel",
+    "BehavioralDisposition",
     "BehavioralPriorContribution",
+    "DISPOSITION_TRAIT_NAMES",
     "DataSensitivity",
     "DecisionContext",
+    "DEFERRED_CONTROLS",
     "DeliveryReceipt",
     "DeliveryStatus",
     "DynamicsPolicy",
+    "EffectiveWindow",
+    "EffectiveWindowKind",
     "EmotionalTransitionInput",
     "EmotionalTransitionResult",
+    "ENABLED_CONTROLS",
     "Evidence",
     "EvidenceRef",
     "DecisionContextCompileTrace",
@@ -128,10 +174,17 @@ __all__ = [
     "ExpressionDisposition",
     "ExpressionGuardInput",
     "ExpressionGuardResult",
+    "ExpressionMode",
     "ExpressionOutcome",
     "HistoricalContextBundle",
     "HistoricalContextItem",
     "HistoricalContextQuery",
+    "HostDecisionContext",
+    "HostProactiveTurnResult",
+    "HostStatus",
+    "HostTurnStatus",
+    "HostWakeNotification",
+    "InspirationMaterial",
     "Interaction",
     "InteractionStatus",
     "Intent",
@@ -142,7 +195,9 @@ __all__ = [
     "IntentStatus",
     "IntentTransition",
     "IntentWake",
+    "WakeSignal",
     "Observation",
+    "ObservationModality",
     "Ownership",
     "PatternMatchSummary",
     "PatternQuery",
@@ -159,8 +214,12 @@ __all__ = [
     "Scope",
     "ScopeDomain",
     "SemanticAppraisal",
+    "SemanticDaypart",
     "SemanticEventCandidate",
+    "SemanticPrecision",
+    "SemanticRelation",
     "SemanticRoutingResult",
+    "SemanticTime",
     "Situation",
     "StateDefinition",
     "StateDomain",
@@ -169,6 +228,19 @@ __all__ = [
     "SyncFields",
     "Syncable",
     "SlowStateProjection",
+    "SURFACE_INELIGIBLE_PERSONA",
+    "SURFACE_MISSING_STATE",
+    "SURFACE_NONFINITE",
+    "SURFACE_NUMERIC_TYPE",
+    "SURFACE_PERSONA_CONTENT_MISMATCH",
+    "SURFACE_RANGE",
+    "SURFACE_RECIPE_CONTENT_CONFLICT",
+    "SURFACE_RECIPE_UNSUPPORTED",
+    "SURFACE_SCHEMA_MISMATCH",
+    "SurfaceControl",
+    "SurfaceProjectionPort",
+    "SurfaceProjectionResult",
+    "SurfaceProjectionStatus",
     "TraceKind",
     "TraceRef",
     "TransitionIntent",

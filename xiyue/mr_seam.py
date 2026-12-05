@@ -11,16 +11,16 @@ only references it via an absolute path.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import UTC, datetime, timezone
 import json
 import logging
 import os
-from pathlib import Path
 import sqlite3
 import sys
 import threading
 import urllib.request
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 _logger = logging.getLogger("xiyue.mr.seam")
@@ -33,6 +33,22 @@ _ADAPTER_PATH = None
 
 _RUNTIME_DIR = Path.home() / ".hermes" / "profiles" / "xiyue" / "runtime"
 _DEFAULT_READINESS_FILE = _RUNTIME_DIR / "readiness.json"
+_active_gateway_epoch: tuple[str, int, str] | None = None
+
+
+def _env_enabled(name: str) -> bool:
+    raw = os.environ.get(name)
+    return raw is not None and raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def body_semantic_ir_enabled() -> bool:
+    """Opt-in flag for ADR-0034 Body-owned `<mr_ir>` semantic IR channel.
+
+    Defaults to False so existing patched Hermes gateways without the
+    `process_body_response` strip hook never emit raw `<mr_ir>` JSON to users.
+    Set `MR_BODY_SEMANTIC_IR_ENABLED=true` once the host strips `<mr_ir>`.
+    """
+    return _env_enabled("MR_BODY_SEMANTIC_IR_ENABLED")
 
 
 def get_readiness_file_path() -> Path:
@@ -40,6 +56,16 @@ def get_readiness_file_path() -> Path:
     if override:
         return Path(override)
     return _DEFAULT_READINESS_FILE
+
+
+def _owns_readiness_epoch(data: dict[str, Any]) -> bool:
+    """Only this gateway process's startup epoch may authorize ingress."""
+    expected = _active_gateway_epoch
+    return expected is not None and (
+        data.get("epoch_id"),
+        data.get("gateway_pid"),
+        data.get("gateway_started_at"),
+    ) == expected
 
 
 _TRACE_JOURNAL = None
@@ -68,6 +94,7 @@ def get_trace_journal(db_path: Path | str | None = None) -> Any | None:
         _logger.warning("get_trace_journal failed: %s", exc)
         return None
 
+
 # INGRESS-DECONTAMINATION (P1, 2026-09-05): the Hermes gateway wraps the
 # user message in a "[System note: ...]" recovery note when the previous
 # turn was interrupted mid-tool-tail (gateway/run.py around line 20878).
@@ -86,7 +113,7 @@ _SYSTEM_NOTE_PREFIX = (
 def _strip_host_system_note(message: str) -> str:
     """Remove the gateway's host-dialogue system-note wrapper, if present."""
     if isinstance(message, str) and message.startswith(_SYSTEM_NOTE_PREFIX):
-        stripped = message[len(_SYSTEM_NOTE_PREFIX):]
+        stripped = message[len(_SYSTEM_NOTE_PREFIX) :]
         return stripped if stripped.strip() else message
     return message
 
@@ -161,38 +188,46 @@ def _load_production_composition() -> dict[str, object]:
         )
     decoded = decode_runtime_manifest(load_runtime_config_manifest(Path(config_path)))
 
-    # Semantic provider activation (AUTHORITY 2026-09-05):
-    #   mode=disabled -> provider absent by design (None).
-    #   mode=enabled  -> production host MUST construct the existing provider
-    #                    via create_semantic_provider(); missing/invalid
-    #                    backend selection or credential FAILS CLOSED at
-    #                    composition (never silently degrade to provider=None).
-    if decoded.semantic_provider.mode == "enabled":
-        semantic_provider = create_semantic_provider()
-        if semantic_provider is None:
-            raise RuntimeError(
-                "semantic_provider.mode=enabled but no SemanticCandidateProvider "
-                "could be constructed — set MR_SEMANTIC_PROVIDER (e.g. glm) and the "
-                "required backend credential (e.g. GLM_API_KEY)"
-            )
-    else:
+    # ADR-0034 Body-owned online semantics: when MR_BODY_SEMANTIC_IR_ENABLED=true,
+    # Body LLM emits the trailing `<mr_ir>` proposal in its single inference pass,
+    # so MR constructs neither an online GLM semantic provider nor a second
+    # DeepSeek appraisal model call on `begin_turn`.
+    if body_semantic_ir_enabled():
         semantic_provider = None
-
-    # Appraisal producer (same model-backed authority as core composition).
-    strategy = decoded.appraisal_producer_strategy
-    if strategy.strategy == "model_backed":
-        appraisal_model = ModelBackedSemanticAppraisalModel(
-            endpoint_url=strategy.endpoint_url,
-            model=strategy.model,
-            api_key_env=strategy.api_key_env,
-            timeout_s=strategy.timeout_s,
-            allowed_hosts=strategy.allowed_hosts,
-        )
-    elif strategy.strategy == "configured":
-        appraisal_model = ConfiguredSemanticAppraisalModel()
+        appraisal_producer = None
     else:
-        raise ValueError(f"unsupported appraisal strategy: {strategy.strategy}")
-    appraisal_producer = SemanticAppraisalProducer(model=appraisal_model)
+        # Semantic provider activation (AUTHORITY 2026-09-05):
+        #   mode=disabled -> provider absent by design (None).
+        #   mode=enabled  -> production host MUST construct the existing provider
+        #                    via create_semantic_provider(); missing/invalid
+        #                    backend selection or credential FAILS CLOSED at
+        #                    composition (never silently degrade to provider=None).
+        if decoded.semantic_provider.mode == "enabled":
+            semantic_provider = create_semantic_provider()
+            if semantic_provider is None:
+                raise RuntimeError(
+                    "semantic_provider.mode=enabled but no SemanticCandidateProvider "
+                    "could be constructed — set MR_SEMANTIC_PROVIDER (e.g. glm) and the "
+                    "required backend credential (e.g. GLM_API_KEY)"
+                )
+        else:
+            semantic_provider = None
+
+        # Appraisal producer (same model-backed authority as core composition).
+        strategy = decoded.appraisal_producer_strategy
+        if strategy.strategy == "model_backed":
+            appraisal_model = ModelBackedSemanticAppraisalModel(
+                endpoint_url=strategy.endpoint_url,
+                model=strategy.model,
+                api_key_env=strategy.api_key_env,
+                timeout_s=strategy.timeout_s,
+                allowed_hosts=strategy.allowed_hosts,
+            )
+        elif strategy.strategy == "configured":
+            appraisal_model = ConfiguredSemanticAppraisalModel()
+        else:
+            raise ValueError(f"unsupported appraisal strategy: {strategy.strategy}")
+        appraisal_producer = SemanticAppraisalProducer(model=appraisal_model)
 
     # Homeostasis gate with config-owned thresholds (NOT the default 0.85).
     homeostasis_gate = SalienceThresholdPolicy(
@@ -202,6 +237,10 @@ def _load_production_composition() -> dict[str, object]:
             confidence_floor_slow=decoded.homeostasis.confidence_floor_slow,
         )
     )
+
+    from mind_runtime.expression.guards import DeterministicExpressionGuardChain
+
+    expression_guard = DeterministicExpressionGuardChain(config=decoded.expression_guard)
 
     return {
         "persona": decoded.persona_profile,
@@ -213,6 +252,10 @@ def _load_production_composition() -> dict[str, object]:
         "homeostasis_gate": homeostasis_gate,
         "semantic_provider": semantic_provider,
         "slow_plasticity_window_size": decoded.slow_plasticity.window_size,
+        "intent_rules": decoded.intent_engine.rules,
+        "action_policy_config": decoded.action_policy,
+        "policy_resources": decoded.policy_resources.available_actions,
+        "expression_guard": expression_guard,
     }
 
 
@@ -230,7 +273,10 @@ def get_mr_adapter():
     adapter = getattr(_local, "adapter", None)
     if adapter is None:
         if os.environ.get("MR_ENABLED", "false").strip().lower() not in {
-            "1", "true", "yes", "on",
+            "1",
+            "true",
+            "yes",
+            "on",
         }:
             adapter = None
         elif not _ensure_mr_importable():
@@ -240,17 +286,45 @@ def get_mr_adapter():
                 from mind_runtime.host.xiyue_adapter import default_adapter
 
                 composition = _load_production_composition()
+                inspiration_enabled = _env_enabled("MR_LCE_INSPIRATION_ENABLED")
+                lce_enabled = inspiration_enabled or _env_enabled("MR_LCE_ENABLED")
+                memory_enabled = lce_enabled or _env_enabled("MR_MEMORY_ENABLED")
+                mr_mem = None
+                if _env_enabled("MR_MEM_CORE_ENABLED"):
+                    from mind_runtime.integrations.mr_mem_core import MrMemClient
+
+                    if _env_enabled("SEMANTIC_DELTA_V1_ENABLED") or memory_enabled:
+                        raise ValueError("MR-Mem core requires the legacy memory writers disabled")
+                    mr_mem = MrMemClient(
+                        os.environ["MR_MEM_URL"], os.environ["MR_USER_ID"],
+                        token_env=os.environ.get("MR_MEM_TOKEN_ENV"),
+                        timeout=float(os.environ.get("MR_MEM_TIMEOUT", "120")),
+                        exclusive_instance=_env_enabled("MR_MEM_EXCLUSIVE_INSTANCE"),
+                    )
+                if _env_enabled("SEMANTIC_DELTA_V1_ENABLED"):
+                    # Native Delta admission owns the online memory path in composition.
+                    # Keep the legacy Raw -> extractor -> pair-adapter pipeline disconnected.
+                    memory_enabled = False
+                dc_config = composition["decision_context_config"]
                 adapter = default_adapter(
+                    mr_mem=mr_mem,
                     persona=composition["persona"],
                     situation=composition["situation"],
-                    decision_context_config=composition["decision_context_config"],
+                    decision_context_config=dc_config,
                     effect_rules=composition["effect_rules"],
                     definitions=composition["definitions"],
                     appraisal_producer=composition["appraisal_producer"],
                     homeostasis_gate=composition["homeostasis_gate"],
                     semantic_provider=composition["semantic_provider"],
                     slow_plasticity_window_size=composition["slow_plasticity_window_size"],
+                    intent_rules=composition.get("intent_rules"),
+                    action_policy_config=composition.get("action_policy_config"),
+                    policy_resources=composition.get("policy_resources"),
+                    expression_guard=composition.get("expression_guard"),
                     telemetry_sink=get_trace_journal(),
+                    memory_enabled=memory_enabled,
+                    lce_enabled=lce_enabled,
+                    lce_inspiration_enabled=inspiration_enabled,
                 )
                 _logger.info("XiyueMRAdapter initialized (thread %s)", threading.get_ident())
                 _thread_trace("ADAPTER_CREATE", adapter)
@@ -278,24 +352,96 @@ def get_mr_adapter():
 
 
 def render_bounded(bounded) -> str | None:
-    """Render a HostDecisionContext to a prompt block (fail-soft)."""
+    """Render a HostDecisionContext to a prompt block (fail-soft).
+
+    When `MR_BODY_SEMANTIC_IR_ENABLED=true`, appends the compact ADR-0034
+    `<mr_ir>` trailer instruction for Body LLM.
+    """
     try:
         from mind_runtime.host.xiyue_adapter import render_bounded_context
 
-        return render_bounded_context(bounded)
+        rendered = render_bounded_context(bounded)
+        if body_semantic_ir_enabled():
+            from mind_runtime.semantic_ir.parser import BODY_IR_INSTRUCTION
+
+            if rendered:
+                return f"{rendered}\n\n{BODY_IR_INSTRUCTION}"
+            return BODY_IR_INSTRUCTION
+        return rendered
     except Exception as exc:  # noqa: BLE001
         _logger.warning("render_bounded failed: %s", exc)
         return None
+
+
+def process_body_response(
+    adapter: Any,
+    handle: Any,
+    raw_body_response: str,
+) -> tuple[str, Any | None]:
+    """Strip `<mr_ir>` from Body output and apply deterministic MR state update.
+
+    Returns `(clean_prose, BodyIRApplicationResult | None)`. Fail-soft: never
+    raises and never leaks raw `<mr_ir>` tags to the user.
+    """
+    if not body_semantic_ir_enabled() or not isinstance(raw_body_response, str):
+        return raw_body_response, None
+    try:
+        if adapter is not None and hasattr(adapter, "apply_body_semantic_ir"):
+            result = adapter.apply_body_semantic_ir(handle, raw_body_response)
+            _record_body_ir_telemetry(handle, result)
+            return result.prose, result
+        from mind_runtime.semantic_ir.parser import extract_body_ir
+
+        extracted = extract_body_ir(raw_body_response)
+        return extracted.prose, None
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("process_body_response failed (fail-soft): %s", exc)
+        try:
+            from mind_runtime.semantic_ir.parser import extract_body_ir
+
+            return extract_body_ir(raw_body_response).prose, None
+        except Exception:  # noqa: BLE001
+            return raw_body_response, None
+
+
+def _record_body_ir_telemetry(handle: Any, result: Any) -> None:
+    """Record Body `<mr_ir>` outcome into TransientTraceJournal (fail-open)."""
+    journal = get_trace_journal()
+    if journal is None or handle is None:
+        return
+    try:
+        interaction_id = getattr(handle, "interaction_id", str(handle))
+        status = "STAGED" if getattr(result, "applied", False) else "NOOP"
+        if getattr(result, "parse_error", None):
+            status = "DEGRADED"
+        journal.record(
+            interaction_id=interaction_id,
+            stage="SEMANTIC_EXECUTION",
+            status=status,
+            occurred_at=datetime.now(UTC),
+            payload={
+                "mode": "body_semantic_ir",
+                "staged": bool(getattr(result, "applied", False)),
+                "affect_deltas": dict(getattr(result, "affect_deltas", ())),
+                "durable_unit_count": len(getattr(result, "durable_units", ())),
+                "dropped_ungrounded": int(getattr(result, "dropped_ungrounded", 0)),
+                "parse_error": getattr(result, "parse_error", None),
+            },
+            source_refs=(),
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ---------------------------------------------------------------------------
 # Gateway Runtime Epoch & Readiness Contracts
 # ---------------------------------------------------------------------------
 
+
 @dataclass(frozen=True)
 class IngressVerdict:
     admitted: bool
-    status: str  # "READY" | "NOT_READY" | "PRE_READY_BACKLOG" | "FAILED"
+    status: str  # "DISABLED" | "READY" | "NOT_READY" | "PRE_READY_BACKLOG" | "FAILED"
     reason: str
     error_message: str | None = None
 
@@ -309,19 +455,19 @@ def coerce_source_timestamp(ts: Any) -> datetime | None:
         return None
     if isinstance(ts, datetime):
         if ts.tzinfo is None:
-            return ts.replace(tzinfo=timezone.utc)
-        return ts.astimezone(timezone.utc)
+            return ts.replace(tzinfo=UTC)
+        return ts.astimezone(UTC)
     if isinstance(ts, (int, float)):
         try:
-            return datetime.fromtimestamp(float(ts), tz=timezone.utc)
+            return datetime.fromtimestamp(float(ts), tz=UTC)
         except Exception:
             return None
     if isinstance(ts, str):
         try:
             dt = datetime.fromisoformat(ts)
             if dt.tzinfo is None:
-                return dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(timezone.utc)
+                return dt.replace(tzinfo=UTC)
+            return dt.astimezone(UTC)
         except Exception:
             return None
     return None
@@ -335,7 +481,7 @@ def get_gateway_process_identity() -> tuple[int, str]:
         import psutil
 
         p = psutil.Process(pid)
-        dt = datetime.fromtimestamp(p.create_time(), tz=timezone.utc)
+        dt = datetime.fromtimestamp(p.create_time(), tz=UTC)
         started_iso = dt.isoformat()
     except Exception:
         started_iso = ""
@@ -344,13 +490,13 @@ def get_gateway_process_identity() -> tuple[int, str]:
 
 def save_readiness(data: dict[str, Any]) -> None:
     """Persist readiness record to disk atomically.
-    
+
     GATEWAY / TESTS ONLY: Must never be called by read-only viewers or evaluators.
     """
     target = get_readiness_file_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     temp_target = target.with_suffix(".tmp")
-    data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    data["updated_at"] = datetime.now(UTC).isoformat()
     content = json.dumps(data, indent=2)
     temp_target.write_text(content, encoding="utf-8")
     temp_target.replace(target)
@@ -358,10 +504,11 @@ def save_readiness(data: dict[str, Any]) -> None:
 
 def begin_runtime_epoch(pid: int | None = None, started_at: str | None = None) -> dict[str, Any]:
     """Establish a new process epoch. Starts strictly as NOT_READY with runtime_ready_at=None.
-    
+
     GATEWAY OWNED: Only called by the real gateway process startup hook
     (or explicit test fixtures). Non-gateway processes must never call this.
     """
+    global _active_gateway_epoch
     cur_pid, cur_started = get_gateway_process_identity()
     target_pid = pid if pid is not None else cur_pid
     target_started = started_at if started_at is not None else cur_started
@@ -393,14 +540,16 @@ def begin_runtime_epoch(pid: int | None = None, started_at: str | None = None) -
         "reasons": ["epoch_initialized"],
     }
     save_readiness(record)
+    _active_gateway_epoch = (epoch_id, target_pid, target_started)
     return record
+
 
 init_gateway_epoch = begin_runtime_epoch
 
 
 def load_readiness() -> dict[str, Any]:
     """Load the readiness record from disk.
-    
+
     PURE / READ-ONLY: Never creates, modifies, or repairs readiness.json.
     Calling from pytest, python -c, Observation Window, or status scripts has
     zero side effects on disk.
@@ -452,13 +601,13 @@ def load_readiness() -> dict[str, Any]:
 
 def evaluate_mr_core_readiness(adapter=None) -> tuple[bool, dict[str, bool], list[str]]:
     """Pure, read-only evaluation of the 5 MR core components:
-    
+
     1. mr_adapter_initialized
     2. runtime_db_available
     3. semantic_provider_available
     4. appraisal_provider_available
     5. slow_writer_active
-    
+
     Zero disk side effects (never writes readiness.json).
     Zero network API requests (no LLM connectivity probes).
     Separated from gateway alive (evaluated independently by bundle supervisor/watchers).
@@ -517,6 +666,7 @@ def evaluate_mr_core_readiness(adapter=None) -> tuple[bool, dict[str, bool], lis
         if not glm_key:
             try:
                 import winreg
+
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment") as rk:
                     glm_key, _ = winreg.QueryValueEx(rk, "GLM_API_KEY")
             except Exception:
@@ -534,6 +684,7 @@ def evaluate_mr_core_readiness(adapter=None) -> tuple[bool, dict[str, bool], lis
         if not appr_key:
             try:
                 import winreg
+
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment") as rk:
                     appr_key, _ = winreg.QueryValueEx(rk, "APPRAISAL_API_KEY")
             except Exception:
@@ -556,6 +707,7 @@ def evaluate_mr_core_readiness(adapter=None) -> tuple[bool, dict[str, bool], lis
 
     all_ok = all(checks.values())
     return all_ok, checks, reasons
+
 
 evaluate_core_readiness = evaluate_mr_core_readiness
 
@@ -582,7 +734,7 @@ def mark_runtime_ready(
     _allow_test_write: bool = False,
 ) -> dict[str, Any]:
     """Gateway-owned transition of runtime readiness to READY or DEGRADED.
-    
+
     GATEWAY OWNED: Reads current epoch from disk. Only the gateway process
     owning the current epoch (or tests with _allow_test_write=True) may persist ready state.
     """
@@ -591,7 +743,9 @@ def mark_runtime_ready(
     file_pid = current.get("gateway_pid")
 
     # If epoch does not belong to cur_pid, reject write from foreign process
-    if not _allow_test_write and (file_pid is None or file_pid != cur_pid):
+    if not _allow_test_write and (
+        file_pid is None or file_pid != cur_pid or not _owns_readiness_epoch(current)
+    ):
         _logger.debug(
             "mark_runtime_ready called from PID %s but epoch belongs to PID %s; write ignored",
             cur_pid,
@@ -610,7 +764,7 @@ def mark_runtime_ready(
 
     if core_ok:
         if current.get("runtime_ready_at") is None:
-            ready_dt = force_ready_at or datetime.now(timezone.utc)
+            ready_dt = force_ready_at or datetime.now(UTC)
             current["runtime_ready_at"] = ready_dt.isoformat()
         current["bundle_state"] = "READY" if ow_up else "DEGRADED"
     else:
@@ -619,6 +773,7 @@ def mark_runtime_ready(
 
     save_readiness(current)
     return current
+
 
 evaluate_and_update_readiness = mark_runtime_ready
 
@@ -654,7 +809,7 @@ def _bundle_reconciliation_loop(
     """Continuously reconcile OW health from the Gateway-owned process."""
     while not stop_event.is_set():
         current = load_readiness()
-        if current.get("gateway_pid") != os.getpid():
+        if current.get("gateway_pid") != os.getpid() or not _owns_readiness_epoch(current):
             return
         try:
             reconcile_bundle_readiness(adapter=adapter, ow_port=ow_port)
@@ -713,14 +868,20 @@ def stop_bundle_readiness_reconciler() -> None:
 
 
 def on_gateway_process_startup() -> dict[str, Any]:
-    """Gateway boot hook: establish process epoch (NOT_READY) then evaluate readiness."""
+    """Gateway boot hook: establish epoch and keep bundle health current."""
     cur_pid, cur_started = get_gateway_process_identity()
     epoch_rec = begin_runtime_epoch(cur_pid, cur_started)
     try:
-        return mark_runtime_ready()
+        current = mark_runtime_ready()
     except Exception as exc:
         _logger.warning("on_gateway_process_startup mark_runtime_ready failed: %s", exc)
-        return epoch_rec
+        current = epoch_rec
+    try:
+        # OW may start after the gateway, before the first conversation.
+        start_bundle_readiness_reconciler(adapter=None)
+    except Exception as exc:
+        _logger.warning("on_gateway_process_startup reconciler failed: %s", exc)
+    return current
 
 
 def check_ingress_admission(
@@ -730,8 +891,17 @@ def check_ingress_admission(
     """Pre-turn gating executed strictly before adapter.begin_turn()."""
     if profile != "xiyue":
         return IngressVerdict(admitted=True, status="READY", reason="non_xiyue_profile")
+    if not _env_enabled("MR_ENABLED"):
+        return IngressVerdict(admitted=True, status="DISABLED", reason="mr_disabled")
 
     ready_data = load_readiness()
+    if not _owns_readiness_epoch(ready_data):
+        return IngressVerdict(
+            admitted=False,
+            status="NOT_READY",
+            reason="readiness_epoch_mismatch",
+            error_message="Mind Runtime is temporarily unavailable. (MR_NOT_READY)",
+        )
     if not ready_data.get("core_ready", False):
         return IngressVerdict(
             admitted=False,
@@ -779,6 +949,8 @@ def begin_turn_clean(
     """
     verdict = check_ingress_admission(profile=profile, source_occurred_at=occurred_at)
     if not verdict.admitted:
+        return None, verdict
+    if verdict.status == "DISABLED":
         return None, verdict
 
     adapter = get_mr_adapter()
@@ -831,7 +1003,7 @@ def begin_turn_clean(
                         interaction_id=f"ingress-{session_id}-{message_id}",
                         stage="USER_INGRESS",
                         status="REJECTED",
-                        occurred_at=occurred_at or datetime.now(timezone.utc),
+                        occurred_at=occurred_at or datetime.now(UTC),
                         payload={
                             "message": clean_msg,
                             "channel": channel,
@@ -855,12 +1027,14 @@ def begin_turn_clean(
         journal = get_trace_journal()
         if journal is not None:
             try:
-                interaction_id = getattr(handle, "interaction_id", f"ingress-{session_id}-{message_id}")
+                interaction_id = getattr(
+                    handle, "interaction_id", f"ingress-{session_id}-{message_id}"
+                )
                 journal.record(
                     interaction_id=interaction_id,
                     stage="USER_INGRESS",
                     status="ADMITTED",
-                    occurred_at=occurred_at or datetime.now(timezone.utc),
+                    occurred_at=occurred_at or datetime.now(UTC),
                     payload={
                         "message": clean_msg,
                         "channel": channel,
@@ -883,7 +1057,7 @@ def begin_turn_clean(
                     interaction_id=f"ingress-{session_id}-{message_id}",
                     stage="USER_INGRESS",
                     status="REJECTED",
-                    occurred_at=occurred_at or datetime.now(timezone.utc),
+                    occurred_at=occurred_at or datetime.now(UTC),
                     payload={
                         "message": clean_msg,
                         "channel": channel,
@@ -917,7 +1091,9 @@ def on_turn_commit(
     try:
         interaction_id = getattr(handle, "interaction_id", str(handle))
         session_db = getattr(agent, "_session_db", None) if agent is not None else None
-        last_row_id = getattr(session_db, "_mr_current_assistant_msg_id", None) if session_db else None
+        last_row_id = (
+            getattr(session_db, "_mr_current_assistant_msg_id", None) if session_db else None
+        )
 
         if last_row_id is not None:
             durable_msg_id = f"hermes-msg:{last_row_id}"
@@ -928,11 +1104,11 @@ def on_turn_commit(
             interaction_id=interaction_id,
             stage="ASSISTANT_RESPONSE",
             status="COMMITTED",
-            occurred_at=datetime.now(timezone.utc),
+            occurred_at=datetime.now(UTC),
             payload={
                 "text": final_response,
                 "durable_message_id": durable_msg_id,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
             },
             source_refs=((durable_msg_id,) if durable_msg_id != "UNAVAILABLE" else ()),
         )
@@ -954,7 +1130,7 @@ def on_turn_abort(
             interaction_id=interaction_id,
             stage="TURN_ABORT",
             status="ABORTED",
-            occurred_at=datetime.now(timezone.utc),
+            occurred_at=datetime.now(UTC),
             payload={"reason": reason},
             source_refs=(),
         )

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import os
 import threading
-import traceback
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from dataclasses import replace as _replace
 from datetime import datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
+from typing import Any
 
 from mind_runtime.contracts import (
     ActionDecision,
@@ -23,7 +24,10 @@ from mind_runtime.contracts import (
     EmotionalTransitionInput,
     EmotionalTransitionResult,
     Evidence,
+    ExpressionContextKind,
     ExpressionDisposition,
+    ExpressionGuardInput,
+    ExpressionGuardResult,
     ExpressionOutcome,
     Intent,
     IntentEngineInput,
@@ -38,12 +42,22 @@ from mind_runtime.contracts import (
     ScopeDomain,
     Situation,
     StateTransition,
+    SurfaceProjectionPort,
     SyncFields,
     TurnCheckpoint,
     TurnProjection,
     TurnStage,
 )
+from mind_runtime.contracts.late_projection import (
+    ApplicationReceipt,
+    ApplicationStatus,
+    ProjectionStatus,
+    application_identity,
+    digest,
+)
+from mind_runtime.contracts.surface import SurfaceProjectionResult
 from mind_runtime.contracts.telemetry import TelemetrySinkProtocol, TelemetryStage
+from mind_runtime.delivery import DeliveryRequest
 from mind_runtime.dynamics.persona import PersonaProfile
 from mind_runtime.emotional_transition.effects import EventEffectRule
 from mind_runtime.emotional_transition.factory import (
@@ -56,7 +70,11 @@ from mind_runtime.emotional_transition.semantic import (
 )
 from mind_runtime.expression.context import DecisionContextCompiler, DecisionContextCompilerInput
 from mind_runtime.expression.history import NullPreviousExpressionPort
-from mind_runtime.facts.ports import FactAdmissionDisposition, FactIngestPort
+from mind_runtime.facts.ports import (
+    FactAdmissionDisposition,
+    FactIngestPort,
+    RealityAdmissionPort,
+)
 from mind_runtime.facts.service import FactIngestService
 from mind_runtime.homeostasis.contracts import HomeostasisDecision
 from mind_runtime.intents.lifecycle import IntentLifecycleService
@@ -66,6 +84,7 @@ from mind_runtime.memory.pending import (
     PendingWorkingEvidence,
     PendingWorkingOverlay,
 )
+from mind_runtime.memory.threading import ThreadUpdatePort
 from mind_runtime.pipeline.checkpoints import (
     CheckpointStore,
     RecoveryDecision,
@@ -97,6 +116,11 @@ from mind_runtime.pipeline.stubs import (
 )
 from mind_runtime.pipeline.trace import TraceRecorder
 from mind_runtime.providers.clock import Clock
+from mind_runtime.reality import RealityInputService
+from mind_runtime.reality.eligibility import (
+    StateEligibility,
+    evaluate_state_eligibility,
+)
 from mind_runtime.runtime_admission import AdmissionLease, RuntimeTurnAdmission
 from mind_runtime.situation.builder import SituationBuilder
 from mind_runtime.slow_plasticity.writer import SlowPlasticityWriter
@@ -110,8 +134,13 @@ from mind_runtime.state.persistence import (
     canonical_state_rows_equal,
 )
 from mind_runtime.state.ports import ResolverEffectiveStatePort
-from mind_runtime.state.reconciler import FactualReconciler, interpret_observation
+from mind_runtime.state.reconciler import (
+    FactualReconciler,
+    has_legal_terminal_target,
+    interpret_observation,
+)
 from mind_runtime.state.resolver import EffectiveStateResolver
+from mind_runtime.surface import project_surface_for_cognition
 
 
 class ShadowModeDisabled(RuntimeError):
@@ -149,12 +178,23 @@ class StaleProjectionError(RuntimeError):
 
 
 class CanonicalPersistenceError(RuntimeError):
-    """An authority-bearing canonical write failed durably (MR-RUNTIME-05 §9).
+    """An authority-bearing canonical write failed before durable commit.
 
-    The admission fails loudly instead of continuing silently: no commit
-    marker, no in-memory canonical advance, no receipt success. The turn
-    stays open for the caller's abort/recovery path.
+    No authoritative commit marker may exist for this failure class. The turn
+    remains abortable because durable canonical admission did not complete.
     """
+
+
+class PostCommitPublicationError(RuntimeError):
+    """Durable commit succeeded, but post-commit in-memory publication failed.
+
+    This is not a failed admission. Callers must preserve COMMITTED authority
+    and may surface a degraded/recovery warning, but must never abort the turn.
+    """
+
+    def __init__(self, message: str, *, canonical_reloaded: bool) -> None:
+        super().__init__(message)
+        self.canonical_reloaded = canonical_reloaded
 
 
 def _current_states(states: tuple[RuntimeState, ...]) -> tuple[RuntimeState, ...]:
@@ -189,9 +229,13 @@ class _Turn:
     decision_context: DecisionContext | None
     expression_outcome: ExpressionOutcome | None
     action_receipt: ActionReceipt | None
+    reality_eligibilities: dict[str, StateEligibility] = field(default_factory=dict)
+    surface: SurfaceProjectionResult | None = None
+    surface_handoff_request_id: str | None = None
+    surface_guard_accepted: bool = False
 
 
-def _mr_thread_trace(phase: str, orchestrator, interaction_id: str = "") -> None:
+def _mr_thread_trace(phase: str, orchestrator: TurnOrchestrator, interaction_id: str = "") -> None:
     """MR THREAD TRACE — temporary diagnostic, IDs only, no behavior change."""
     import logging
 
@@ -216,6 +260,10 @@ def _mr_thread_trace(phase: str, orchestrator, interaction_id: str = "") -> None
 
 class TurnOrchestrator:
     """Wires the full Product Slice lifecycle with injectable typed ports."""
+
+    _REALITY_TERMINAL_SUFFIXES = frozenset({"cancelled", "completed", "resolved"})
+    surface_projection_port: SurfaceProjectionPort | None = None
+    proactive_context_preparer: object = None
 
     def __init__(
         self,
@@ -248,17 +296,25 @@ class TurnOrchestrator:
         effect_rules: tuple[EventEffectRule, ...] = (),
         semantic_provider: SemanticCandidateProvider | None = None,
         shadow_enabled: bool | None = None,
-        external_memory_authority: ExternalMemoryAuthority | None = None,
-        external_memory_reference_store: MemoryReferenceStore | None = None,
+        external_memory_authority: object | None = None,
+        external_memory_reference_store: object | None = None,
         pending_overlay: PendingWorkingOverlay | None = None,
+        reality_input: RealityInputService | None = None,
+        reality_admission: RealityAdmissionPort | None = None,
         slow_plasticity_writer: SlowPlasticityWriter | None = None,
         telemetry_sink: TelemetrySinkProtocol | None = None,
         turn_admission: RuntimeTurnAdmission | None = None,
+        surface_projection_port: SurfaceProjectionPort | None = None,
+        surface_delivery_backend: Any = None,
+        thread_updates: ThreadUpdatePort | None = None,
     ) -> None:
+        self.surface_projection_port = surface_projection_port
+        self._surface_delivery_backend = surface_delivery_backend
         self._clock = clock
         self._runtime_id = runtime_id
         self._trace = trace
         self._telemetry_sink = telemetry_sink
+        self._thread_updates = thread_updates
         # The D3 factual plane is the only ingest path: no direct Observation
         # construction may bypass authority/ownership/idempotency/provenance.
         self.fact_ingest = fact_ingest or FactIngestService(clock=clock)
@@ -266,6 +322,16 @@ class TurnOrchestrator:
         # When provided, ingest(..., defer_admission=True) routes evidence here
         # instead of directly to fact_ingest.admit().
         self._pending_overlay = pending_overlay
+        # Optional raw-text Reality/Input seam.  When present it produces
+        # typed proposals and delegates their admission back to the factual
+        # plane; it never owns canonical state or cognitive projections.
+        self._reality_input = reality_input
+        if reality_admission is not None:
+            self._reality_admission: RealityAdmissionPort | None = reality_admission
+        elif isinstance(self.fact_ingest, RealityAdmissionPort):
+            self._reality_admission = self.fact_ingest
+        else:
+            self._reality_admission = None
         self._persona = persona
         # D4.7: the default effective state comes from the authoritative
         # EffectiveStateResolver — raw status filtering by consumers is
@@ -273,7 +339,7 @@ class TurnOrchestrator:
         if effective_state is None:
             registry = definitions or StateDefinitionRegistry()
             effective_state = ResolverEffectiveStatePort(
-                resolver=EffectiveStateResolver(definitions=registry)
+                resolver=EffectiveStateResolver(definitions=registry), runtime_id=self._runtime_id
             )
         self.effective_state = effective_state
         self._definitions = definitions or StateDefinitionRegistry()
@@ -412,8 +478,8 @@ class TurnOrchestrator:
         # Forward-compatibility slot: retained so that a future ADR can re-open
         # this seam and restore external memory wiring without constructor
         # signature churn. Both default to None.
-        self._em_authority: ExternalMemoryAuthority | None = external_memory_authority
-        self._em_reference_store: MemoryReferenceStore | None = external_memory_reference_store
+        self._em_authority: object | None = external_memory_authority
+        self._em_reference_store: object | None = external_memory_reference_store
 
     @property
     def shadow_enabled(self) -> bool:
@@ -457,6 +523,112 @@ class TurnOrchestrator:
         if self._turn is None:
             return None
         return self._turn.action_receipt
+
+    def surface_handoff_request(self) -> DeliveryRequest | None:
+        """Read the committed C7 request for the active SURFACE_V1 turn."""
+        turn = self._require_turn()
+        request_id = turn.surface_handoff_request_id
+        if request_id is None or self._surface_delivery_backend is None:
+            return None
+        from mind_runtime.delivery.surface_handoff import recover_admitted_surface_handoff
+
+        return recover_admitted_surface_handoff(
+            self._surface_delivery_backend, request_id,
+            origin_runtime_id=self._runtime_id, scope=turn.interaction.scope,
+        )
+
+    def guard_surface_provider_prose(self, prose: str) -> ExpressionGuardResult:
+        """Guard Body prose after durable handoff and before external delivery."""
+        from mind_runtime.delivery.state import DeliveryLifecycleState
+
+        turn = self._require_turn()
+        turn.surface_guard_accepted = False
+        request = self.surface_handoff_request()
+        if request is None or turn.decision_context is None or not isinstance(prose, str):
+            raise ValueError("SURFACE_GUARD_UNAVAILABLE")
+        context = turn.decision_context
+        result = self.expression_guard.guard(ExpressionGuardInput(
+            draft_id=f"draft-{context.context_id}",
+            decision_context=context, expression=prose, attempt=context.attempt,
+        ))
+        if (
+            result.scope != context.scope
+            or result.origin_runtime_id != context.origin_runtime_id
+            or result.expression != prose
+        ):
+            raise ValueError("SURFACE_GUARD_LINEAGE_MISMATCH")
+        row = self._surface_delivery_backend.get_durable_request(request.request_id)
+        if row.lifecycle_state is DeliveryLifecycleState.PENDING:
+            self._surface_delivery_backend.set_lifecycle_state(
+                request.request_id, DeliveryLifecycleState.IN_FLIGHT, at=self._clock.now()
+            )
+        elif row.lifecycle_state is not DeliveryLifecycleState.IN_FLIGHT:
+            raise ValueError("SURFACE_GUARD_REQUEST_NOT_IN_FLIGHT")
+        attempt = self._surface_delivery_backend.increment_attempt(
+            request.request_id, at=self._clock.now()
+        )
+        handoff = request.surface_handoff
+        if handoff is None:
+            raise ValueError("SURFACE_HANDOFF_REPLAY_UNAVAILABLE")
+        self._surface_delivery_backend.record_attempt(
+            attempt_id=f"{handoff.logical_attempt_id}-physical-{attempt}",
+            request_id=request.request_id,
+            attempt=attempt, started_at=self._clock.now(), ended_at=self._clock.now(),
+            outcome=(DeliveryLifecycleState.IN_FLIGHT
+                     if result.disposition is ExpressionDisposition.ACCEPT
+                     else DeliveryLifecycleState.REJECTED),
+            provider_receipt_ref=None,
+            reason_codes=("guard_accept",) if result.disposition is ExpressionDisposition.ACCEPT
+            else tuple(result.violations),
+        )
+        turn.surface_guard_accepted = result.disposition is ExpressionDisposition.ACCEPT
+        return result
+
+    def acknowledge_surface_delivery(self) -> None:
+        """Record operational acknowledgement; never create experiential evidence."""
+        from mind_runtime.contracts import DeliveryReceipt
+        from mind_runtime.delivery.state import DeliveryLifecycleState
+
+        turn = self._require_turn()
+        request = self.surface_handoff_request()
+        if request is None:
+            return
+        if not turn.surface_guard_accepted:
+            raise ValueError("SURFACE_GUARD_NOT_ACCEPTED")
+        row = self._surface_delivery_backend.get_durable_request(request.request_id)
+        if row.lifecycle_state is DeliveryLifecycleState.ACCEPTED:
+            return
+        if row.lifecycle_state is not DeliveryLifecycleState.IN_FLIGHT:
+            raise ValueError("SURFACE_DELIVERY_NOT_IN_FLIGHT")
+        now = self._clock.now()
+        receipt_id = f"delivery-receipt-{request.request_id}"
+        receipt = DeliveryReceipt(
+            receipt_id=receipt_id, scope=request.scope,
+            origin_runtime_id=request.origin_runtime_id, message_id=request.message_id,
+            delivery_status=DeliveryStatus.SENT, delivered_at=now,
+            sync=SyncFields(request.scope, request.origin_runtime_id, receipt_id, 1,
+                            f"idem-{receipt_id}"),
+        )
+        self._surface_delivery_backend.record_receipt(
+            receipt, request_id=request.request_id, provider_receipt_ref=None,
+            provider_message_ref=None, attempt=row.attempt_count,
+        )
+        self._surface_delivery_backend.set_lifecycle_state(
+            request.request_id, DeliveryLifecycleState.ACCEPTED, at=now
+        )
+        action_receipt_id = f"receipt-{turn.interaction.interaction_id}"
+        if turn.intent is None:
+            raise ValueError("SURFACE_HANDOFF_INTENT_MISSING")
+        turn.action_receipt = ActionReceipt(
+            receipt_id=action_receipt_id, scope=turn.interaction.scope,
+            origin_runtime_id=self._runtime_id,
+            action_intent_id=turn.intent.intent_id,
+            delivery_status=DeliveryStatus.SENT, outcome=None, received_at=now,
+            sync=SyncFields(turn.interaction.scope, self._runtime_id,
+                            action_receipt_id, 1, f"idem-{action_receipt_id}"),
+        )
+        if self._receipts is not None:
+            self._receipts.record(turn.action_receipt)
 
     @property
     def projected(self) -> ProjectedMindState | None:
@@ -520,6 +692,18 @@ class TurnOrchestrator:
         if self._turn is None:
             raise RuntimeError("begin_turn must be called first")
         return self._turn
+
+    def _has_exact_reality_terminal_target(self, observation: Observation) -> bool:
+        """Check only the concrete dimension named by a terminal Observation."""
+        dimension, separator, suffix = observation.key.rpartition(".")
+        if not separator or suffix not in self._REALITY_TERMINAL_SUFFIXES:
+            return False
+        return any(
+            state.scope == observation.scope
+            and state.dimension == dimension
+            and has_legal_terminal_target(state, suffix)
+            for state in self._canonical.values()
+        )
 
     def _derive_slow_scope(self, turn: _Turn) -> Scope:
         """Derive the scope for slow-state writes.
@@ -784,10 +968,84 @@ class TurnOrchestrator:
         )
         observation = result.observation
         if result.disposition is FactAdmissionDisposition.REPLAY:
-            # The audit Interaction is retained and the turn continues, but
-            # no Observation, evidence ref, or overlay entry enters this
-            # turn: injected-Clock recovery, Intent lifecycle, Policy, and
-            # other no-new-fact behavior still execute in run().
+            reality_store = getattr(self._reality_admission, "observations", None) or getattr(
+                self.fact_ingest, "observations", None
+            )
+            reality_records = (
+                reality_store.all() if reality_store is not None else ()
+            )
+            known_reality = tuple(
+                item
+                for item in reality_records
+                if item.id.startswith("reality-observation-")
+                and evidence.id in item.evidence_refs
+            )
+            def _is_reality_item_satisfied(item: Observation) -> bool:
+                dimension = item.key.rpartition(".")[0]
+                eligibility = evaluate_state_eligibility(
+                    item,
+                    admission_anchor=item.observed_at,
+                    has_exact_target=self._has_exact_reality_terminal_target(item),
+                    is_valid_definition=True,
+                )
+                turn.reality_eligibilities[item.id] = eligibility
+                if eligibility is StateEligibility.OBSERVATION_ONLY:
+                    return True
+                return any(
+                    state.scope == item.scope
+                    and state.dimension == dimension
+                    and evidence.id in state.evidence_refs
+                    for state in self._canonical.values()
+                )
+
+            reality_is_current = known_reality and all(
+                _is_reality_item_satisfied(item) for item in known_reality
+            )
+            if self._reality_input is not None and not reality_is_current:
+                # A crash can leave the typed Observation durable while the
+                # canonical state write has not happened yet. Recover only
+                # typed observations whose dimension is still absent;
+                # ordinary replays remain non-causal.
+                replay_reality = known_reality
+                if not replay_reality:
+                    replay_reality = self._reality_input.extract_and_admit(
+                        evidence,
+                        reality_admission=self._reality_admission,
+                        fact_ingest=self.fact_ingest,
+                        interaction_id=turn.interaction.interaction_id,
+                        writing_runtime=self._runtime_id,
+                        writing_persona_id=self._writing_persona_id_for(evidence),
+                        include_replays=True,
+                    )
+                for replay_observation in replay_reality:
+                    dimension = replay_observation.key.rpartition(".")[0]
+                    eligibility = evaluate_state_eligibility(
+                        replay_observation,
+                        admission_anchor=replay_observation.observed_at,
+                        has_exact_target=self._has_exact_reality_terminal_target(
+                            replay_observation
+                        ),
+                        is_valid_definition=True,
+                    )
+                    turn.reality_eligibilities[replay_observation.id] = eligibility
+                    if eligibility in (
+                        StateEligibility.ELIGIBLE_CURRENT,
+                        StateEligibility.ELIGIBLE_TERMINAL,
+                    ):
+                        if not any(
+                            state.scope == replay_observation.scope
+                            and state.dimension == dimension
+                            and evidence.id in state.evidence_refs
+                            for state in self._canonical.values()
+                        ):
+                            turn.observations = turn.observations + (replay_observation,)
+                            turn.evidence_refs = turn.evidence_refs + (evidence.id,)
+                            self.factual_overlay[replay_observation.key] = replay_observation.value
+            # The audit Interaction is retained and ordinary replays add no
+            # new base Observation or causal input; the narrow crash-window
+            # recovery above may restore missing typed reality only. Injected-
+            # Clock recovery, Intent lifecycle, Policy, and other no-new-fact
+            # behavior still execute in run().
             self.state = TurnState.INGESTING
             self._trace.record(
                 turn.interaction.interaction_id,
@@ -800,6 +1058,31 @@ class TurnOrchestrator:
         turn.observations = turn.observations + (observation,)
         turn.evidence_refs = turn.evidence_refs + (evidence.id,)
         self.factual_overlay[f"{evidence.source_type}.observed"] = evidence.payload
+        if self._reality_input is not None:
+            reality_observations = self._reality_input.extract_and_admit(
+                evidence,
+                reality_admission=self._reality_admission,
+                fact_ingest=self.fact_ingest,
+                interaction_id=turn.interaction.interaction_id,
+                writing_runtime=self._runtime_id,
+                writing_persona_id=self._writing_persona_id_for(evidence),
+            )
+            for reality_observation in reality_observations:
+                eligibility = evaluate_state_eligibility(
+                    reality_observation,
+                    admission_anchor=reality_observation.observed_at,
+                    has_exact_target=self._has_exact_reality_terminal_target(
+                        reality_observation
+                    ),
+                    is_valid_definition=True,
+                )
+                turn.reality_eligibilities[reality_observation.id] = eligibility
+                if eligibility in (
+                    StateEligibility.ELIGIBLE_CURRENT,
+                    StateEligibility.ELIGIBLE_TERMINAL,
+                ):
+                    turn.observations = turn.observations + (reality_observation,)
+                    self.factual_overlay[reality_observation.key] = reality_observation.value
         self.state = TurnState.INGESTING
         self._trace.record(
             turn.interaction.interaction_id,
@@ -861,6 +1144,10 @@ class TurnOrchestrator:
             scope=turn.interaction.scope,
             clock=now,
         )
+        if self._persona is not None:
+            if situation.persona_id not in (None, self._persona.persona_id):
+                raise ValueError("Situation Persona conflicts with turn Persona")
+            situation = _replace(situation, persona_id=self._persona.persona_id)
         historical_context = self.historical_context.read(
             interaction_id=turn.interaction.interaction_id,
             context=situation,
@@ -935,20 +1222,34 @@ class TurnOrchestrator:
         else:
             transition_result = self.emotional_transition.transition(transition_input)
             turn.slow_decisions = ()
+        projected = transition_result.projected
+        turn.transition_result = transition_result
+        turn.projected = projected
+        surface_result = project_surface_for_cognition(
+            surface_port=self.surface_projection_port,
+            persona=self._persona,
+            projected=projected,
+            runtime_id=self._runtime_id,
+            scope=projected.scope,
+            interaction_or_tick_ref=f"interaction:{turn.interaction.interaction_id}",
+        )
+        turn.surface = surface_result
         intent_result = self.intent_engine.evaluate(
             IntentEngineInput(
                 interaction_id=turn.interaction.interaction_id,
                 scope=turn.interaction.scope,
                 origin_runtime_id=self._runtime_id,
                 context=situation,
-                projected=transition_result.projected,
+                projected=projected,
                 accepted_events=transition_result.accepted_events,
                 clock=now,
+                surface=surface_result,
+                persona_version=self._persona.version if self._persona is not None else None,
+                persona_content_digest=(
+                    self._persona.persona_content_digest if self._persona is not None else None
+                ),
             )
         )
-        projected = transition_result.projected
-        turn.transition_result = transition_result
-        turn.projected = projected
         for candidate in intent_result.candidates:
             if candidate.scope != turn.interaction.scope:
                 raise ValueError("candidate Intent scope must match interaction scope")
@@ -1076,6 +1377,9 @@ class TurnOrchestrator:
         # config has zero agent.slow.* definitions).
         slow_scope = self._derive_slow_scope(turn)
         slow_state_records = self._read_slow_state_records(slow_scope)
+        compiler_mode = "LEGACY"
+        if hasattr(self.decision_context_compiler, "_config"):
+            compiler_mode = getattr(self.decision_context_compiler._config, "mode", "LEGACY")
         compiler_input = DecisionContextCompilerInput(
             interaction_id=turn.interaction.interaction_id,
             scope=turn.interaction.scope,
@@ -1092,6 +1396,13 @@ class TurnOrchestrator:
             rewrite_reason_codes=(),
             slow_state_records=slow_state_records,
             state_definitions=self._definitions,
+            accepted_appraisals=transition_result.accepted_appraisals,
+            surface=getattr(turn, "surface", None),
+            persona_version=self._persona.version if self._persona is not None else None,
+            persona_content_digest=(
+                self._persona.persona_content_digest if self._persona is not None else None
+            ),
+            mode=compiler_mode,
         )
         context, compile_trace = self.decision_context_compiler.compile(compiler_input)
         turn.decision_context = context
@@ -1107,6 +1418,74 @@ class TurnOrchestrator:
             ref=compile_trace.trace_id,
             at=now,
         )
+
+        if compiler_mode == "SURFACE_V1":
+            import hashlib
+
+            from mind_runtime.delivery import DeliveryRequest, SurfaceHandoffProvenance
+            from mind_runtime.delivery.state import DeliveryLifecycleState
+            from mind_runtime.expression.expression_map import (
+                CANDIDATE_MAP_DIGEST,
+                CANDIDATE_MAP_ID,
+                CANDIDATE_MAP_VERSION,
+            )
+
+            if self._surface_delivery_backend is None or surface_result is None:
+                raise ValueError("SURFACE_V1 requires durable C7 handoff and Surface")
+            if not surface_result.is_available:
+                raise ValueError("SURFACE_V1 cannot hand off unavailable Surface")
+            rendered = self.context_renderer.render(context)
+            guidance = tuple(sorted(
+                (item.key, item.value) for item in context.expression_context
+                if item.kind is ExpressionContextKind.SURFACE_GUIDANCE
+            ))
+            controls = surface_result.controls
+            if controls is None:
+                raise ValueError("SURFACE_V1 available projection has no controls")
+            handoff_id = f"surface-handoff-{turn.interaction.interaction_id}"
+            provenance = SurfaceHandoffProvenance(
+                context_id=context.context_id,
+                intent_id=intent.intent_id,
+                action_type=permission.action_type,
+                policy_id=selected_policy_result.policy_id,
+                policy_constraints=tuple(permission.constraints),
+                controls_id=controls["controls_id"],
+                recipe_ref=(
+                    f"{controls['recipe_id']}:{controls['recipe_version']}:{controls['recipe_digest']}"
+                ),
+                expression_map_ref=(
+                    f"{CANDIDATE_MAP_ID}:{CANDIDATE_MAP_VERSION}:{CANDIDATE_MAP_DIGEST}"
+                ),
+                qualitative_guidance=guidance,
+                intent_surface_use_ref=(
+                    intent.surface_use.trace_id if intent.surface_use is not None else "none"
+                ),
+                render_id=rendered.render_id,
+                logical_attempt_id=f"provider-attempt-{handoff_id}",
+                envelope_digest=hashlib.sha256(rendered.text.encode("utf-8")).hexdigest(),
+            )
+            request = DeliveryRequest(
+                request_id=handoff_id,
+                message_id=handoff_id,
+                scope=turn.interaction.scope,
+                origin_runtime_id=self._runtime_id,
+                channel="body_provider_context",
+                target="body",
+                action_type=permission.action_type,
+                payload_bytes=rendered.text.encode("utf-8"),
+                created_at=now,
+                sync=SyncFields(
+                    turn.interaction.scope, self._runtime_id, handoff_id, 1,
+                    f"idem-{handoff_id}",
+                ),
+                surface_handoff=provenance,
+            )
+            self._surface_delivery_backend.record_request(
+                request, lifecycle_state=DeliveryLifecycleState.PENDING
+            )
+            turn.surface_handoff_request_id = handoff_id
+            self.state = TurnState.DISPATCHING
+            return
 
         self.state = TurnState.DISPATCHING
         try:
@@ -1164,6 +1543,140 @@ class TurnOrchestrator:
             at=self._clock.now(),
         )
 
+    def stage_body_semantic_ir(
+        self,
+        *,
+        interaction_id: str,
+        impulses: Sequence[Any],
+        longitudinal_proposals: Sequence[Any],
+        evidence_id: str,
+        now: datetime | None = None,
+    ) -> tuple[tuple[tuple[str, float], ...], bool]:
+        """Stage Body-owned `<mr_ir>` proposals INSIDE the active turn lease.
+
+        Must be called after `begin_turn` / `run` and BEFORE `commit_turn` so
+        that:
+        1. `TurnOrchestrator.commit_turn()` remains the single canonical writer
+           for `agent.affect.*` within the namespace admission lease (MR-RUNTIME-05).
+        2. Longitudinal proposals are evaluated by the real configured
+           HomeostasisGate (`decide()`), never fabricated as `SLOW_ACCEPT`, and
+           persisted atomically via `commit_turn()`'s `SlowPlasticityWriter` tx.
+        """
+        turn = self._require_turn()
+        if self.state in {TurnState.COMMITTED, TurnState.ABORTED}:
+            raise RuntimeError(
+                f"cannot stage Body semantic IR after turn reached {self.state.value}"
+            )
+        if turn.interaction.interaction_id != interaction_id:
+            raise RuntimeError(
+                f"interaction_id mismatch: active={turn.interaction.interaction_id} "
+                f"staged={interaction_id}"
+            )
+        if self._turn_admission is not None and self._admission_lease is None:
+            raise RuntimeError("cannot stage Body semantic IR outside admission lease")
+
+        ts = now or self._clock.now()
+        deltas: list[tuple[str, float]] = []
+
+        if impulses and self._persona is not None and turn.projection is not None:
+            from mind_runtime.dynamics.engine import DynamicsEngine
+
+            engine = DynamicsEngine(persona=self._persona)
+            baseline = {d.dimension: d.initial_value for d in self._persona.dimensions}
+            projected_states = list(turn.projection.projected_mind_state.projected_states)
+            idx_by_dim: dict[str, int] = {}
+            current: dict[str, float] = dict(baseline)
+            for idx, st in enumerate(projected_states):
+                if st.dimension in baseline:
+                    idx_by_dim[st.dimension] = idx
+                    if isinstance(st.value, (int, float)) and not isinstance(st.value, bool):
+                        current[st.dimension] = float(st.value)
+
+            step_result = engine.step(
+                current=current,
+                elapsed=timedelta(0),
+                impulses=tuple(impulses),
+            )
+            updated_by_dim: dict[str, RuntimeState] = {}
+            for dim, new_val in dict(step_result.proposed).items():
+                old_val = current.get(dim, 0.0)
+                delta = round(new_val - old_val, 4)
+                if abs(delta) <= 1e-6:
+                    continue
+                deltas.append((dim, delta))
+                if dim in idx_by_dim:
+                    old_state = projected_states[idx_by_dim[dim]]
+                    merged_refs = (
+                        old_state.evidence_refs
+                        if evidence_id in old_state.evidence_refs
+                        else (*old_state.evidence_refs, evidence_id)
+                    )
+                    updated_state = _replace(
+                        old_state,
+                        value=round(new_val, 6),
+                        evidence_refs=merged_refs,
+                        last_observed_at=ts,
+                        updated_at=ts,
+                    )
+                    projected_states[idx_by_dim[dim]] = updated_state
+                    updated_by_dim[dim] = updated_state
+
+            if updated_by_dim:
+                new_intents = tuple(
+                    _replace(intent, proposed_after=updated_by_dim[intent.proposed_after.dimension])
+                    if intent.proposed_after.dimension in updated_by_dim
+                    else intent
+                    for intent in turn.projection.transition_intents
+                )
+                new_mind_state = _replace(
+                    turn.projection.projected_mind_state,
+                    projected_states=tuple(projected_states),
+                )
+                turn.projection = _replace(
+                    turn.projection,
+                    projected_mind_state=new_mind_state,
+                    transition_intents=new_intents,
+                )
+
+        slow_accepted = False
+        if longitudinal_proposals:
+            gate = getattr(self.emotional_transition, "_homeostasis_gate", None) or getattr(
+                self.emotional_transition, "homeostasis_gate", None
+            )
+            if gate is not None and hasattr(gate, "decide"):
+                from mind_runtime.homeostasis.contracts import CandidateStateDelta
+
+                slow_scope = self._derive_slow_scope(turn)
+                prior_by_dim: dict[str, float] = {}
+                for st in self._canonical.values():
+                    if st.scope == slow_scope and isinstance(st.value, (int, float)):
+                        if not isinstance(st.value, bool):
+                            prior_by_dim[st.dimension] = float(st.value)
+
+                new_decisions: list[HomeostasisDecision] = list(turn.slow_decisions)
+                for idx, prop in enumerate(longitudinal_proposals):
+                    salience = 0.85 if ":high:" in prop.reason else 0.70
+                    candidate = CandidateStateDelta(
+                        target_dimension=prop.dimension,
+                        proposed_value=prop.proposed_value,
+                        scope=slow_scope,
+                        evidence_refs=(prop.evidence_id,),
+                        salience=salience,
+                        confidence=0.90,
+                        source_event_ref=f"semantic_ir:{prop.evidence_id}:long{idx}",
+                        observed_at=ts,
+                    )
+                    decision = gate.decide(
+                        candidate,
+                        prior_value=prior_by_dim.get(prop.dimension),
+                    )
+                    new_decisions.append(decision)
+                    if decision.decision.value == "slow_accept":
+                        slow_accepted = True
+                turn.slow_decisions = tuple(new_decisions)
+
+        return tuple(deltas), slow_accepted
+
     def commit_turn(self) -> None:
         try:
             self._commit_turn_admitted()
@@ -1173,6 +1686,129 @@ class TurnOrchestrator:
             # admission must never wedge the namespace (the host adapter
             # aborts the turn; abort's release is idempotent).
             self._release_admission_lease()
+
+    def _prepare_appraisal_receipts(
+        self, turn: _Turn, slow_plans: tuple[Any, ...]
+    ) -> tuple[ApplicationReceipt, ...]:
+        transition = turn.transition_result
+        if transition is None or not transition.accepted_appraisals:
+            return ()
+        journal = getattr(self.emotional_transition, "projection_journal", None)
+        if journal is None:
+            raise CanonicalPersistenceError("accepted appraisal has no derived journal")
+        receipts: list[ApplicationReceipt] = []
+        for acceptance, projection_ref in zip(
+            transition.accepted_appraisals, transition.projection_refs, strict=True
+        ):
+            if (
+                not acceptance.valid_lineage()
+                or acceptance.interaction_id != turn.interaction.interaction_id
+                or acceptance.candidate.scope != turn.interaction.scope
+                or acceptance.candidate.origin_runtime_id != self._runtime_id
+                or acceptance.projection_scope != transition.projected.scope
+            ):
+                raise CanonicalPersistenceError("cross-interaction appraisal application rejected")
+            projection = journal.get_projection(projection_ref)
+            if (
+                projection is None
+                or journal.get_acceptance(acceptance.acceptance_id) != acceptance
+                or projection.source_appraisal_ref != acceptance.appraisal.appraisal_id
+                or projection.source_candidate_ref != acceptance.candidate.candidate_id
+            ):
+                raise CanonicalPersistenceError(
+                    "projection or accepted source is not journal-resolvable"
+                )
+            if projection.status is not ProjectionStatus.MAPPED:
+                continue
+            projector = getattr(self.emotional_transition, "_projector", None)
+            if projector is None:
+                raise CanonicalPersistenceError("one AppraisalProjector is required")
+            projector.validate_materialized_result(projection, acceptance=acceptance)
+            authorized_effects = tuple(
+                effect for effect in projection.effects
+                if effect.operation == "delta"
+                or any(
+                    decision.candidate.source_event_ref == effect.source_ref
+                    and decision.candidate.target_dimension == effect.dimension
+                    and decision.decision.value == "slow_accept"
+                    for decision in turn.slow_decisions
+                )
+            )
+            accepted_slow = tuple(
+                decision for decision in turn.slow_decisions
+                if decision.decision.value == "slow_accept"
+                and any(
+                    effect.operation == "proposed_value"
+                    and decision.candidate.source_event_ref == effect.source_ref
+                    and decision.candidate.target_dimension == effect.dimension
+                    for effect in projection.effects
+                )
+            )
+            if accepted_slow:
+                if (
+                    self._slow_writer is None
+                    or getattr(self._slow_writer, "_backend", None) is not self._state_backend
+                    or any(
+                        not any(
+                            plan.target_dimension == decision.candidate.target_dimension
+                            and row["source_event_ref"] == decision.candidate.source_event_ref
+                            for plan in slow_plans for row in plan.new_rows
+                        )
+                        for decision in accepted_slow
+                    )
+                ):
+                    raise CanonicalPersistenceError(
+                        "accepted appraisal Slow effect has no shared canonical flush plan"
+                    )
+            if not authorized_effects:
+                continue
+            if not isinstance(self._state_backend, SqliteStateBackend) or not (
+                isinstance(self.commit_marker_store, SqliteCommitMarkerStore)
+                and self.commit_marker_store._conn is self._state_backend.connection
+            ):
+                raise CanonicalPersistenceError(
+                    "appraisal application requires shared canonical transaction and marker"
+                )
+            group_id = "group-" + digest((projection.admission_mode, authorized_effects))
+            receipts.append(
+                ApplicationReceipt(
+                    application_id=application_identity(
+                        self._runtime_id, acceptance.acceptance_id,
+                        group_id, turn.interaction.interaction_id,
+                    ),
+                    projection_id=projection.projection_id,
+                    acceptance_id=acceptance.acceptance_id,
+                    interaction_id=turn.interaction.interaction_id,
+                    effect_group_id=group_id,
+                    runtime_id=self._runtime_id,
+                    scope=transition.projected.scope,
+                    status=ApplicationStatus.EVALUATED,
+                    commit_ref=None,
+                    transition_refs=(),
+                )
+            )
+        return tuple(receipts)
+
+    def _publish_committed_states(
+        self, projected_states: tuple[RuntimeState, ...], slow_plans: tuple[Any, ...]
+    ) -> None:
+        for projected_state in projected_states:
+            for old_id in [
+                state_id for state_id, current in self._canonical.items()
+                if current.scope == projected_state.scope
+                and current.dimension == projected_state.dimension
+            ]:
+                del self._canonical[old_id]
+            self._canonical[projected_state.state_id] = projected_state
+        if slow_plans and hasattr(self._slow_writer, "apply_flush_plan"):
+            slow_states = self._slow_writer.apply_flush_plan(slow_plans)
+            for state in slow_states:
+                for old_id in [
+                    state_id for state_id, current in self._canonical.items()
+                    if current.scope == state.scope and current.dimension == state.dimension
+                ]:
+                    del self._canonical[old_id]
+                self._canonical[state.state_id] = state
 
     def _commit_turn_admitted(self) -> None:
         turn = self._require_turn()
@@ -1223,6 +1859,7 @@ class TurnOrchestrator:
             slow_plans: tuple[Any, ...] = ()
             accepted: list[Any] = []
             routable: list[Any] = []
+            appraisal_receipts: tuple[ApplicationReceipt, ...] = ()
 
             try:
                 # 1. Stage slow transient inputs
@@ -1252,13 +1889,24 @@ class TurnOrchestrator:
                         else:
                             slow_plans = ()
 
+                appraisal_receipts = self._prepare_appraisal_receipts(turn, slow_plans)
+
                 # 2. Atomic durable transaction
                 tx_context = (
                     self._state_backend.transaction()
-                    if self._state_backend is not None and hasattr(self._state_backend, "transaction")
+                    if (
+                        self._state_backend is not None
+                        and hasattr(self._state_backend, "transaction")
+                    )
                     else nullcontext()
                 )
                 with tx_context:
+                    if appraisal_receipts:
+                        assert isinstance(self._state_backend, SqliteStateBackend)
+                        for receipt in appraisal_receipts:
+                            self._state_backend.stage_application_receipt(
+                                _replace(receipt, status=ApplicationStatus.PENDING)
+                            )
                     if self._state_backend is not None:
                         for projected_state in projected_states:
                             self._persist_state_idempotent(projected_state)
@@ -1308,38 +1956,88 @@ class TurnOrchestrator:
                                 "was not recorded (storage failure); refusing to "
                                 "report a successful admission (MR-RUNTIME-05 §10)"
                             )
+                    if appraisal_receipts:
+                        assert isinstance(self._state_backend, SqliteStateBackend)
+                        committed_refs = tuple(state.state_id for state in projected_states)
+                        committed_refs += tuple(plan.state.state_id for plan in slow_plans)
+                        for receipt in appraisal_receipts:
+                            self._state_backend.commit_application_receipt(
+                                _replace(
+                                    receipt,
+                                    status=ApplicationStatus.COMMITTED,
+                                    commit_ref=f"commit:{turn.interaction.interaction_id}",
+                                    transition_refs=committed_refs,
+                                )
+                            )
 
             except BaseException as exc:
+                for receipt in appraisal_receipts:
+                    aborted = _replace(receipt, status=ApplicationStatus.ABORTED)
+                    self._trace.record(
+                        turn.interaction.interaction_id,
+                        "application_aborted",
+                        ref=aborted.application_id,
+                        at=self._clock.now(),
+                    )
                 if self._slow_writer is not None and slow_scope is not None:
                     if hasattr(self._slow_writer, "discard_pending"):
                         self._slow_writer.discard_pending(slow_scope)
                 if not isinstance(exc, CanonicalPersistenceError):
-                    raise CanonicalPersistenceError(
-                        f"atomic cognitive admission failed for {turn.interaction.interaction_id}: {exc}"
-                    ) from exc
+                    msg = (
+                        f"atomic cognitive admission failed for "
+                        f"{turn.interaction.interaction_id}: {exc}"
+                    )
+                    raise CanonicalPersistenceError(msg) from exc
                 raise
 
-            # 3. Post-commit memory advance (ONLY reached if transaction committed!)
-            for projected_state in projected_states:
-                for old_id in [
-                    state_id
-                    for state_id, current in self._canonical.items()
-                    if current.scope == projected_state.scope
-                    and current.dimension == projected_state.dimension
-                ]:
-                    del self._canonical[old_id]
-                self._canonical[projected_state.state_id] = projected_state
-
-            if slow_plans and hasattr(self._slow_writer, "apply_flush_plan"):
-                slow_states = self._slow_writer.apply_flush_plan(slow_plans)
-                for s in slow_states:
-                    for old_id in [
-                        state_id
-                        for state_id, current in self._canonical.items()
-                        if current.scope == s.scope and current.dimension == s.dimension
-                    ]:
-                        del self._canonical[old_id]
-                    self._canonical[s.state_id] = s
+            # 3. Publish only after COMMIT. Once the durable transaction above
+            # exits successfully, COMMITTED is an irreversible authority fact.
+            # A publication/reload problem is a degraded post-commit condition,
+            # never an abortable persistence failure.
+            canonical_before_publish = dict(self._canonical)
+            try:
+                self._publish_committed_states(projected_states, slow_plans)
+            except Exception as publish_exc:
+                if self._state_backend is None:
+                    self._canonical = canonical_before_publish
+                    raise CanonicalPersistenceError(
+                        "in-memory canonical publication failed before "
+                        "durable admission completed"
+                    ) from publish_exc
+                self.state = TurnState.COMMITTED
+                canonical_reloaded = False
+                cause: Exception = publish_exc
+                try:
+                    self._refresh_canonical_from_backend()
+                    canonical_reloaded = True
+                except Exception as reload_exc:
+                    cause = reload_exc
+                self._drop_checkpoint(turn.interaction.interaction_id)
+                self._trace.record(
+                    turn.interaction.interaction_id,
+                    "post_commit_publication_failed",
+                    outcome=(
+                        "reloaded_from_canonical"
+                        if canonical_reloaded
+                        else "durable_commit_requires_recovery"
+                    ),
+                    at=self._clock.now(),
+                )
+                self._trace.record(
+                    turn.interaction.interaction_id,
+                    "commit",
+                    outcome="durable_post_commit_warning",
+                    at=self._clock.now(),
+                )
+                raise PostCommitPublicationError(
+                    f"post-commit publication failed for {turn.interaction.interaction_id}; "
+                    + (
+                        "canonical state reloaded from durable commit"
+                        if canonical_reloaded
+                        else "durable commit exists but canonical reload also failed"
+                    ),
+                    canonical_reloaded=canonical_reloaded,
+                ) from cause
 
             # Telemetry (best-effort, fail-open)
             if self._telemetry_sink is not None:
@@ -1420,6 +2118,30 @@ class TurnOrchestrator:
                 )
             except Exception:
                 pass
+        if self._thread_updates is not None and turn.transition_result is not None:
+            try:
+                updated_threads = self._thread_updates.apply(
+                    scope=turn.interaction.scope,
+                    accepted_events=turn.transition_result.accepted_events,
+                    at=self._clock.now(),
+                )
+                if updated_threads:
+                    self._trace.record(
+                        turn.interaction.interaction_id,
+                        "memory.thread_update",
+                        ref=updated_threads[-1].thread_id,
+                        outcome=f"{len(updated_threads)}_thread_updates",
+                        at=self._clock.now(),
+                    )
+            except Exception as exc:
+                # Thread state is derived product state. A failure here must
+                # never roll back an already committed canonical turn.
+                self._trace.record(
+                    turn.interaction.interaction_id,
+                    "memory.thread_update_failed",
+                    outcome=type(exc).__name__,
+                    at=self._clock.now(),
+                )
         self._trace.record(
             turn.interaction.interaction_id,
             "commit",
@@ -1436,6 +2158,12 @@ class TurnOrchestrator:
 
     def _abort_turn_admitted(self) -> None:
         turn = self._require_turn()
+        if self.state is TurnState.COMMITTED:
+            raise RuntimeError(
+                "cannot abort a durably committed turn"
+            )
+        if self.state is TurnState.ABORTED:
+            return
         _mr_thread_trace("ORCH_ABORT_ENTRY", self, turn.interaction.interaction_id)
         # D5.3 UnitOfWork abort: the projection is discarded; ingested facts
         # stay committed (G13b). The turn's derived state never touched

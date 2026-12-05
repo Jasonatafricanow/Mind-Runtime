@@ -12,13 +12,14 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 from mind_runtime.validation.digest import canonical_json_bytes
 
-REPO = Path("C:/projects/Mind Runtime")
+REPO = Path(__file__).resolve().parents[2]
 MANIFEST = REPO / "certification" / "d11s" / "inputs" / "runtime-config.json"
 SEAM = REPO / "xiyue" / "mr_seam.py"
 
@@ -26,6 +27,7 @@ SEAM = REPO / "xiyue" / "mr_seam.py"
 def _load_seam():
     spec = importlib.util.spec_from_file_location("mr_seam", str(SEAM))
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -68,6 +70,7 @@ def test_semantic_provider_rejects_invalid_mode() -> None:
 
 
 def test_mode_enabled_missing_provider_selection_fails_closed(monkeypatch) -> None:
+    monkeypatch.setenv("MR_BODY_SEMANTIC_IR_ENABLED", "false")
     monkeypatch.delenv("MR_SEMANTIC_PROVIDER", raising=False)
     monkeypatch.delenv("GLM_API_KEY", raising=False)
     seam = _load_seam()
@@ -76,6 +79,7 @@ def test_mode_enabled_missing_provider_selection_fails_closed(monkeypatch) -> No
 
 
 def test_mode_enabled_missing_provider_credential_fails_closed(monkeypatch) -> None:
+    monkeypatch.setenv("MR_BODY_SEMANTIC_IR_ENABLED", "false")
     monkeypatch.setenv("MR_SEMANTIC_PROVIDER", "glm")
     monkeypatch.delenv("GLM_API_KEY", raising=False)
     seam = _load_seam()
@@ -84,6 +88,7 @@ def test_mode_enabled_missing_provider_credential_fails_closed(monkeypatch) -> N
 
 
 def test_mode_enabled_constructs_provider(monkeypatch) -> None:
+    monkeypatch.setenv("MR_BODY_SEMANTIC_IR_ENABLED", "false")
     monkeypatch.setenv("MR_SEMANTIC_PROVIDER", "glm")
     monkeypatch.setenv("GLM_API_KEY", "test-key")
     seam = _load_seam()

@@ -1,6 +1,9 @@
 """Pure configuration-owned Intent scoring with inspectable contributions."""
 
-from dataclasses import dataclass
+import hashlib
+import json
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from math import isfinite
@@ -43,6 +46,8 @@ class IntentRule:
     due_at_attribute: str | None
     expires_after: timedelta | None
     reconsideration_policy: ReconsiderationPolicy
+    surface_control_weights: tuple[tuple[str, float], ...] = ()
+    minimum_initiative: float | None = None
 
     def __post_init__(self) -> None:
         require_non_empty(self.rule_id, "rule_id")
@@ -71,6 +76,44 @@ class IntentRule:
             raise ValueError("expires_after must be positive")
         if not isinstance(self.reconsideration_policy, ReconsiderationPolicy):
             raise ValueError("reconsideration_policy must be a ReconsiderationPolicy")
+        seen_controls: set[str] = set()
+        for control, weight in self.surface_control_weights:
+            require_non_empty(control, "surface_control_weights controls")
+            _require_number(weight, "surface control weight")
+            if control in seen_controls:
+                raise ValueError("surface_control_weights controls must be unique")
+            seen_controls.add(control)
+        if self.minimum_initiative is not None:
+            minimum_initiative = _require_number(
+                self.minimum_initiative, "minimum_initiative"
+            )
+            if not 0 < minimum_initiative <= 1:
+                raise ValueError("minimum_initiative must be in (0, 1]")
+            expected_root = {
+                "spontaneous_share": "agent.affect.sharing_urge",
+                "proactive_inquiry": "agent.affect.curiosity",
+            }.get(self.kind)
+            if expected_root is None:
+                raise ValueError(
+                    "minimum_initiative is only valid for spontaneous proactive motives"
+                )
+            if (
+                self.dimension_weights != ((expected_root, 1.0),)
+                or self.surface_control_weights
+                or self.event_kind is not None
+                or self.event_bonus != 0
+                or self.due_at_attribute is not None
+            ):
+                raise ValueError(
+                    "minimum_initiative requires one dedicated proactive root "
+                    "and no additive Surface/event path"
+                )
+        if self.surface_control_weights:
+            from mind_runtime.intents.surface_validator import (
+                validate_intent_rule_surface_overlap,
+            )
+
+            validate_intent_rule_surface_overlap(self)
 
 
 class DeterministicIntentEngine:
@@ -89,6 +132,20 @@ class DeterministicIntentEngine:
             kinds.add(rule.kind)
         self._rules = rules
         self._runtime_id = runtime_id
+        def _rule_wire(rule: IntentRule) -> dict[str, object]:
+            data = asdict(rule)
+            if rule.minimum_initiative is None:
+                data.pop("minimum_initiative")
+            return data
+
+        rules_wire = json.dumps(
+            [_rule_wire(rule) for rule in rules],
+            sort_keys=True,
+            default=str,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+        self._ruleset_ref = "ruleset:" + hashlib.sha256(rules_wire).hexdigest()
 
     def evaluate(self, engine_input: IntentEngineInput) -> IntentEngineResult:
         if engine_input.origin_runtime_id != self._runtime_id:
@@ -113,6 +170,150 @@ class DeterministicIntentEngine:
         projected_values: dict[str, object],
     ) -> tuple[Intent | None, IntentScoreTrace]:
         intent_id = f"intent-{engine_input.interaction_id}-{rule.rule_id}"
+        trace_id = f"intent-score-{engine_input.interaction_id}-{rule.rule_id}"
+
+        surface_controls_ref: str | None = None
+        surface_dependency_digest: str | None = None
+        overlap_validation_ref: str | None = None
+        surface_recipe_ref: str | None = None
+
+        is_surface_aware = len(rule.surface_control_weights) > 0
+        if is_surface_aware:
+            surface = engine_input.surface
+            if surface is None or surface.status != "AVAILABLE" or surface.controls is None:
+                trace = IntentScoreTrace(
+                    trace_id=trace_id,
+                    scope=engine_input.scope,
+                    rule_id=rule.rule_id,
+                    intent_id=intent_id,
+                    contributions=(
+                        IntentScoreContribution("base", rule.rule_id, float(rule.base_strength)),
+                    ),
+                    unclamped_score=float(rule.base_strength),
+                    final_strength=0.0,
+                    admitted=False,
+                    reason_codes=("surface_unavailable",),
+                    created_at=engine_input.clock,
+                )
+                return None, trace
+
+            from mind_runtime.surface.lineage import validate_projected_surface
+
+            reference = (
+                f"tick:{engine_input.interaction_id}"
+                if engine_input.interaction_id.startswith("cognitive-tick-")
+                else f"interaction:{engine_input.interaction_id}"
+            )
+            if not validate_projected_surface(
+                surface,
+                projected=engine_input.projected,
+                runtime_id=self._runtime_id,
+                interaction_or_tick_ref=reference,
+                persona_id=engine_input.projected.scope.persona_id,
+                persona_version=engine_input.persona_version,
+                persona_content_digest=engine_input.persona_content_digest,
+            ):
+                trace = IntentScoreTrace(
+                    trace_id=trace_id,
+                    scope=engine_input.scope,
+                    rule_id=rule.rule_id,
+                    intent_id=intent_id,
+                    contributions=(
+                        IntentScoreContribution("base", rule.rule_id, float(rule.base_strength)),
+                    ),
+                    unclamped_score=float(rule.base_strength),
+                    final_strength=0.0,
+                    admitted=False,
+                    reason_codes=("surface_stale_or_mismatch",),
+                    created_at=engine_input.clock,
+                )
+                return None, trace
+
+            controls = surface.controls
+            if controls.get("runtime_id") != self._runtime_id:
+                trace = IntentScoreTrace(
+                    trace_id=trace_id,
+                    scope=engine_input.scope,
+                    rule_id=rule.rule_id,
+                    intent_id=intent_id,
+                    contributions=(
+                        IntentScoreContribution("base", rule.rule_id, float(rule.base_strength)),
+                    ),
+                    unclamped_score=float(rule.base_strength),
+                    final_strength=0.0,
+                    admitted=False,
+                    reason_codes=("surface_stale_or_mismatch",),
+                    created_at=engine_input.clock,
+                )
+                return None, trace
+
+            if controls.get("source_projection_id") != engine_input.projected.projection_id:
+                trace = IntentScoreTrace(
+                    trace_id=trace_id,
+                    scope=engine_input.scope,
+                    rule_id=rule.rule_id,
+                    intent_id=intent_id,
+                    contributions=(
+                        IntentScoreContribution("base", rule.rule_id, float(rule.base_strength)),
+                    ),
+                    unclamped_score=float(rule.base_strength),
+                    final_strength=0.0,
+                    admitted=False,
+                    reason_codes=("surface_stale_or_mismatch",),
+                    created_at=engine_input.clock,
+                )
+                return None, trace
+
+            if controls.get("source_phase") != "projected":
+                trace = IntentScoreTrace(
+                    trace_id=trace_id,
+                    scope=engine_input.scope,
+                    rule_id=rule.rule_id,
+                    intent_id=intent_id,
+                    contributions=(
+                        IntentScoreContribution("base", rule.rule_id, float(rule.base_strength)),
+                    ),
+                    unclamped_score=float(rule.base_strength),
+                    final_strength=0.0,
+                    admitted=False,
+                    reason_codes=("surface_stale_or_mismatch",),
+                    created_at=engine_input.clock,
+                )
+                return None, trace
+
+            projected_states_by_dim = {
+                s.dimension: s for s in engine_input.projected.projected_states
+            }
+            state_mismatch = False
+            for s_info in controls.get("source_states", []):
+                d = s_info.get("dimension")
+                p_s = projected_states_by_dim.get(d)
+                if p_s is None or p_s.version != s_info.get("version"):
+                    state_mismatch = True
+                    break
+            if state_mismatch:
+                trace = IntentScoreTrace(
+                    trace_id=trace_id,
+                    scope=engine_input.scope,
+                    rule_id=rule.rule_id,
+                    intent_id=intent_id,
+                    contributions=(
+                        IntentScoreContribution("base", rule.rule_id, float(rule.base_strength)),
+                    ),
+                    unclamped_score=float(rule.base_strength),
+                    final_strength=0.0,
+                    admitted=False,
+                    reason_codes=("surface_stale_or_mismatch",),
+                    created_at=engine_input.clock,
+                )
+                return None, trace
+
+            surface_controls_ref = str(controls.get("controls_id", ""))
+            surface_dependency_digest = str(controls.get("dependency_digest", ""))
+            from mind_runtime.intents.surface_validator import overlap_validation_reference
+
+            overlap_validation_ref = overlap_validation_reference(rule)
+
         contributions = [IntentScoreContribution("base", rule.rule_id, float(rule.base_strength))]
         score = _decimal(float(rule.base_strength))
         for dimension, weight in rule.dimension_weights:
@@ -126,8 +327,38 @@ class DeterministicIntentEngine:
             contributions.append(IntentScoreContribution("dimension", dimension, amount))
             score += _decimal(amount)
 
+        if is_surface_aware:
+            controls_values = controls.get("values", {})
+            for control_name, weight in rule.surface_control_weights:
+                c_val = controls_values.get(control_name)
+                if (
+                    c_val is None
+                    or isinstance(c_val, bool)
+                    or not isinstance(c_val, (int, float))
+                    or not isfinite(c_val)
+                ):
+                    trace = IntentScoreTrace(
+                        trace_id=trace_id,
+                        scope=engine_input.scope,
+                        rule_id=rule.rule_id,
+                        intent_id=intent_id,
+                        contributions=tuple(contributions),
+                        unclamped_score=float(score),
+                        final_strength=0.0,
+                        admitted=False,
+                        reason_codes=("surface_invalid",),
+                        created_at=engine_input.clock,
+                        surface_controls_ref=surface_controls_ref,
+                        surface_dependency_digest=surface_dependency_digest,
+                        overlap_validation_ref=overlap_validation_ref,
+                    )
+                    return None, trace
+                amount = float(_decimal(float(c_val)) * _decimal(float(weight)))
+                contributions.append(IntentScoreContribution("surface", control_name, amount))
+                score += _decimal(amount)
+
         matched_event = self._first_event(rule, engine_input.accepted_events)
-        if matched_event is not None:
+        if matched_event is not None and rule.event_bonus != 0:
             contributions.append(
                 IntentScoreContribution(
                     "event", matched_event.candidate_id, float(rule.event_bonus)
@@ -158,8 +389,61 @@ class DeterministicIntentEngine:
             reason_codes = ("below_minimum_strength",)
         else:
             reason_codes = ("threshold_met",)
+
+        minimum_initiative = rule.minimum_initiative
+        if admitted and minimum_initiative is not None:
+            surface = engine_input.surface
+            if surface is None or surface.status != "AVAILABLE" or surface.controls is None:
+                admitted = False
+                reason_codes = ("surface_unavailable",)
+            else:
+                from mind_runtime.surface.lineage import validate_projected_surface
+
+                reference = (
+                    f"tick:{engine_input.interaction_id}"
+                    if engine_input.interaction_id.startswith("cognitive-tick-")
+                    else f"interaction:{engine_input.interaction_id}"
+                )
+                if not validate_projected_surface(
+                    surface,
+                    projected=engine_input.projected,
+                    runtime_id=self._runtime_id,
+                    interaction_or_tick_ref=reference,
+                    persona_id=engine_input.projected.scope.persona_id,
+                    persona_version=engine_input.persona_version,
+                    persona_content_digest=engine_input.persona_content_digest,
+                ):
+                    admitted = False
+                    reason_codes = ("surface_stale_or_mismatch",)
+                else:
+                    controls = surface.controls
+                    values = controls.get("values")
+                    initiative = (
+                        values.get("initiative") if isinstance(values, Mapping) else None
+                    )
+                    if (
+                        isinstance(initiative, bool)
+                        or not isinstance(initiative, (int, float))
+                        or not isfinite(initiative)
+                        or not 0 <= initiative <= 1
+                    ):
+                        admitted = False
+                        reason_codes = ("surface_invalid",)
+                    else:
+                        surface_controls_ref = str(controls.get("controls_id", ""))
+                        surface_dependency_digest = str(
+                            controls.get("dependency_digest", "")
+                        )
+                        surface_recipe_ref = (
+                            f"{controls.get('recipe_id')}:"
+                            f"{controls.get('recipe_version')}:"
+                            f"{controls.get('recipe_digest')}"
+                        )
+                        if initiative < minimum_initiative:
+                            admitted = False
+                            reason_codes = ("initiative_below_minimum",)
         trace = IntentScoreTrace(
-            trace_id=f"intent-score-{engine_input.interaction_id}-{rule.rule_id}",
+            trace_id=trace_id,
             scope=engine_input.scope,
             rule_id=rule.rule_id,
             intent_id=intent_id,
@@ -169,6 +453,22 @@ class DeterministicIntentEngine:
             admitted=admitted,
             reason_codes=reason_codes,
             created_at=engine_input.clock,
+            surface_controls_ref=surface_controls_ref,
+            surface_dependency_digest=surface_dependency_digest,
+            overlap_validation_ref=overlap_validation_ref,
+            surface_weights=rule.surface_control_weights if is_surface_aware else (),
+            surface_recipe_ref=(
+                surface_recipe_ref
+                if rule.minimum_initiative is not None
+                else (
+                    f"{controls.get('recipe_id')}:"
+                    f"{controls.get('recipe_version')}:"
+                    f"{controls.get('recipe_digest')}"
+                    if is_surface_aware
+                    else None
+                )
+            ),
+            ruleset_ref=self._ruleset_ref,
         )
         if not admitted:
             return None, trace
@@ -176,6 +476,8 @@ class DeterministicIntentEngine:
         cause_refs = [engine_input.context.situation_id]
         if matched_event is not None:
             cause_refs.append(matched_event.candidate_id)
+        if surface_controls_ref is not None:
+            cause_refs.append(surface_controls_ref)
         candidate = Intent(
             intent_id=intent_id,
             scope=engine_input.scope,
@@ -195,6 +497,9 @@ class DeterministicIntentEngine:
                 object_id=intent_id,
                 version=1,
                 idempotency_key=f"idem-{intent_id}-v1",
+            ),
+            surface_use=(
+                trace if is_surface_aware or rule.minimum_initiative is not None else None
             ),
         )
         return candidate, trace

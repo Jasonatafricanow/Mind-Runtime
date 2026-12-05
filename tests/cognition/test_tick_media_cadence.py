@@ -17,8 +17,13 @@ generic runtime default) disables the feature entirely; no runtime
 silently inherits one deployment's 1-per-3 rule (LR7a/b/c).
 """
 
+# Helpers are kept above the fixture imports to mirror the historical seam.
+# Ruff's E402 is irrelevant to this test-only organization.
+# ruff: noqa: E402
+
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypedDict
@@ -27,6 +32,7 @@ import pytest
 from tests.support.fake_clock import FakeClock
 
 from mind_runtime.cognition import build_cognitive_ticker
+from mind_runtime.cognition.express import ProactiveExpressionArtifact
 from mind_runtime.cognition.tick import (
     CognitiveTickConfig,
     CognitiveTicker,
@@ -38,6 +44,8 @@ from mind_runtime.contracts import (
     DeliveryStatus,
     Evidence,
     ExpressionDisposition,
+    HostStatus,
+    HostTurnStatus,
     IntentStatus,
     PolicyResources,
     PreviousExpression,
@@ -45,7 +53,121 @@ from mind_runtime.contracts import (
     Scope,
     ScopeDomain,
     SyncFields,
+    WakeSignal,
 )
+from mind_runtime.contracts.host import HostProactiveTurnResult
+
+
+@dataclass
+class _TestTurnResult:
+    result: HostProactiveTurnResult
+    proactive_expression: ProactiveExpressionArtifact | None
+
+    @property
+    def status(self) -> HostTurnStatus:
+        return self.result.status
+
+    @property
+    def outcome(self) -> HostStatus:
+        return self.result.outcome
+
+    @property
+    def bounded_context(self):
+        return self.result.bounded_context
+
+    @property
+    def debug_ref(self):
+        return self.result.debug_ref
+
+    @property
+    def decision_context_ref(self):
+        return self.result.decision_context_ref
+
+    @property
+    def expression_ref(self):
+        return self.result.expression_ref
+
+
+def _run_test_proactive_turn(stack: _Stack, wake: WakeSignal) -> _TestTurnResult:
+    adapter = stack["adapter"]
+    prep_result = adapter.begin_proactive_turn(wake)
+    if (
+        prep_result.status is not HostTurnStatus.PROCESSING
+        or prep_result.outcome is not HostStatus.OK
+    ):
+        return _TestTurnResult(prep_result, None)
+
+    preparer = stack["preparer"]
+    exec_ctx = adapter._pending_exec_contexts.get(wake.wake_id)
+    if preparer is None or exec_ctx is None:
+        return _TestTurnResult(prep_result, None)
+
+    now = wake.woken_at
+    tick_ctx = adapter._pending_wake_contexts.get(wake.wake_id) or {}
+    if tick_ctx.get("transition_result") is None:
+        artifact = ProactiveExpressionArtifact(
+            interaction_id=wake.interaction_id,
+            intent_id=wake.intent_id,
+            action_type=wake.action_type,
+            context_id=exec_ctx.context.context_id,
+            skip_reason="no_transition",
+        )
+        fail_res = HostProactiveTurnResult(
+            wake_id=wake.wake_id,
+            interaction_id=wake.interaction_id,
+            status=HostTurnStatus.ABORTED,
+            outcome=HostStatus.FAILED,
+            decision_context_ref=exec_ctx.context.context_id,
+            expression_ref=None,
+            debug_ref=f"debug-{wake.interaction_id}",
+            bounded_context=prep_result.bounded_context,
+            reason_codes=("no_transition",),
+        )
+        return _TestTurnResult(fail_res, artifact)
+
+    try:
+        artifact = preparer.realize_after_wake(exec_ctx, now=now)
+    except Exception as exc:
+        artifact = ProactiveExpressionArtifact(
+            interaction_id=wake.interaction_id,
+            intent_id=wake.intent_id,
+            action_type=wake.action_type,
+            context_id=exec_ctx.context.context_id,
+            skip_reason="agent_failure",
+        )
+        fail_res = HostProactiveTurnResult(
+            wake_id=wake.wake_id,
+            interaction_id=wake.interaction_id,
+            status=HostTurnStatus.ABORTED,
+            outcome=HostStatus.FAILED,
+            decision_context_ref=exec_ctx.context.context_id,
+            expression_ref=None,
+            debug_ref=f"debug-{wake.interaction_id}",
+            bounded_context=prep_result.bounded_context,
+            reason_codes=("agent_failure", str(exc)),
+        )
+        return _TestTurnResult(fail_res, artifact)
+
+    if artifact.disposition is ExpressionDisposition.ACCEPT:
+        guard_res = adapter.guard_proactive_prose(wake.wake_id, artifact.would_send or "")
+        return _TestTurnResult(guard_res, artifact)
+    else:
+        fail_res = HostProactiveTurnResult(
+            wake_id=wake.wake_id,
+            interaction_id=wake.interaction_id,
+            status=HostTurnStatus.ABORTED,
+            outcome=HostStatus.FAILED,
+            decision_context_ref=artifact.context_id,
+            expression_ref=None,
+            debug_ref=f"debug-{wake.interaction_id}",
+            bounded_context=prep_result.bounded_context,
+            disposition=artifact.disposition,
+            would_send=artifact.would_send,
+            reason_codes=(artifact.skip_reason,) if artifact.skip_reason else (),
+        )
+        return _TestTurnResult(fail_res, artifact)
+
+
 from mind_runtime.dynamics.persona import PersonaProfile
 from mind_runtime.expression import (
     AffectBand,
@@ -62,6 +184,7 @@ from mind_runtime.expression import (
 from mind_runtime.expression.history import NullPreviousExpressionPort
 from mind_runtime.facts.persistence import SqliteFactBackend
 from mind_runtime.facts.service import FactIngestService
+from mind_runtime.host import MindRuntimeHostAdapter
 from mind_runtime.intents.engine import DeterministicIntentEngine, IntentRule
 from mind_runtime.intents.lifecycle import IntentLifecycleService
 from mind_runtime.intents.persistence import SqliteIntentBackend
@@ -243,24 +366,32 @@ def make_stack(
             config=ProactiveExpressionConfig(proactive_action_types=("proactive_message",)),
             runtime_id=runtime_id,
         )
+    policy = DeterministicActionPolicy(
+        ActionPolicyConfig(
+            rules=policy_rules,
+            proactive_cooldown=timedelta(minutes=30),
+        ),
+        runtime_id,
+    )
+    lifecycle = IntentLifecycleService(intent_backend)
     ticker = build_cognitive_ticker(
         orchestrator=orchestrator,
         persona=persona,
         intent_engine=DeterministicIntentEngine(engine_rules, runtime_id),
-        action_policy=DeterministicActionPolicy(
-            ActionPolicyConfig(
-                rules=policy_rules,
-                proactive_cooldown=timedelta(minutes=30),
-            ),
-            runtime_id,
-        ),
+        action_policy=policy,
         policy_resources=PolicyResources(("proactive_message", "send_photo", "respond")),
-        intent_lifecycle=IntentLifecycleService(intent_backend),
+        intent_lifecycle=lifecycle,
         runtime_id=runtime_id,
         fact_reader=observation_fact_reader(orchestrator),
-        expression=expression,
         config=CognitiveTickConfig(photo_cadence_threshold=photo_cadence_threshold),
     )
+    orchestrator.cognitive_tick_components = {
+        "ticker": ticker,
+        "lifecycle": lifecycle,
+        "policy": policy,
+        "expression_preparer": expression,
+    }
+    adapter = MindRuntimeHostAdapter(orchestrator=orchestrator)
     return {
         "orchestrator": orchestrator,
         "ticker": ticker,
@@ -269,6 +400,8 @@ def make_stack(
         "intent_backend": intent_backend,
         "state_backend": state_backend,
         "scope": scope,
+        "preparer": expression,
+        "adapter": adapter,
     }
 
 
@@ -336,15 +469,6 @@ def tick_situation_facts(stack: _Stack, *, now: datetime = BASE) -> dict[str, st
 # ── LR1: counter below threshold -> not eligible ────────────────────────────
 
 
-def test_lr1_counter_below_threshold_not_eligible(tmp_path: Path) -> None:
-    stack = make_stack(tmp_path, photo_cadence_threshold=3)
-    seed_counter(stack, evidence_id="ev-cad", key=CADENCE_COUNTER, value="2")
-
-    facts = tick_situation_facts(stack)
-
-    assert facts[ELIGIBILITY_FACT] == "false"
-
-
 # ── LR2: threshold reached -> eligible, never a forced media action ─────────
 
 
@@ -357,9 +481,7 @@ def test_lr2_threshold_reached_eligible_but_no_forced_media(tmp_path: Path) -> N
         stack = make_stack(tmp_path / sub, media_rule=True, photo_cadence_threshold=3)
         seed_counter(stack, evidence_id="ev-cad", key=CADENCE_COUNTER, value=count)
         seed_affect(stack)
-        report = stack["ticker"].tick(
-            scope=stack["scope"], now=BASE + timedelta(hours=2)
-        )
+        report = stack["ticker"].tick(scope=stack["scope"], now=BASE + timedelta(hours=2))
         facts = tick_situation_facts(stack)
         current = stack["intent_backend"].current(stack["scope"])
         return {
@@ -382,22 +504,23 @@ def test_lr2_threshold_reached_eligible_but_no_forced_media(tmp_path: Path) -> N
 # ── LR3: missing counter -> fail-closed false, no fabricated facts ──────────
 
 
-def test_lr3_missing_counter_fails_closed_without_fabrication(tmp_path: Path) -> None:
+@pytest.mark.parametrize("counter_value", (None, "many"))
+def test_lr3_invalid_or_missing_counter_fails_closed(
+    tmp_path: Path,
+    counter_value: str | None,
+) -> None:
     stack = make_stack(tmp_path, photo_cadence_threshold=3)
+    if counter_value is not None:
+        seed_counter(
+            stack,
+            evidence_id="ev-cad",
+            key=CADENCE_COUNTER,
+            value=counter_value,
+        )
 
-    facts = tick_situation_facts(stack)
-    assert facts[ELIGIBILITY_FACT] == "false"
-    # The derivation admitted no Evidence: the factual plane stays empty.
-    assert list(stack["fact_service"].observations.all()) == []
-
-
-def test_lr3_garbage_counter_value_fails_closed(tmp_path: Path) -> None:
-    stack = make_stack(tmp_path, photo_cadence_threshold=3)
-    seed_counter(stack, evidence_id="ev-cad", key=CADENCE_COUNTER, value="many")
-
-    facts = tick_situation_facts(stack)
-
-    assert facts[ELIGIBILITY_FACT] == "false"
+    assert tick_situation_facts(stack)[ELIGIBILITY_FACT] == "false"
+    if counter_value is None:
+        assert list(stack["fact_service"].observations.all()) == []
 
 
 # ── LR4: daily cap exhausted + cadence eligible -> ActionPolicy still blocks ─
@@ -425,36 +548,25 @@ def test_lr4_daily_cap_beats_cadence_eligibility(tmp_path: Path) -> None:
 # ── LR5: eligibility reaches the provider-facing generation context ─────────
 
 
-def test_lr5_eligibility_reaches_generation_context(tmp_path: Path) -> None:
-    stack = make_stack(tmp_path, with_expression=True, photo_cadence_threshold=3)
-    seed_counter(stack, evidence_id="ev-cad", key=CADENCE_COUNTER, value="3")
-    seed_affect(stack)
-
-    report = stack["ticker"].tick(scope=stack["scope"], now=BASE + timedelta(hours=2))
-
-    artifact = report.proactive_expression
-    assert artifact is not None
-    assert artifact.disposition is ExpressionDisposition.ACCEPT
-    assert "media.photo_frequency_eligible: true" in stack["agent"].calls[0].text
-
-
-# ── LR6: raw counters never leak into the provider-facing context ────────────
-
-
-def test_lr6_raw_counters_do_not_leak_to_provider(tmp_path: Path) -> None:
+def test_lr5_eligibility_reaches_provider_without_raw_counters(
+    tmp_path: Path,
+) -> None:
     stack = make_stack(tmp_path, with_expression=True, photo_cadence_threshold=3)
     seed_counter(stack, evidence_id="ev-cad", key=CADENCE_COUNTER, value="3")
     seed_counter(stack, evidence_id="ev-photo", key=DAILY_PHOTO_COUNTER, value="2")
     seed_affect(stack)
 
     report = stack["ticker"].tick(scope=stack["scope"], now=BASE + timedelta(hours=2))
+    assert report.wake_signal is not None
+    turn_result = _run_test_proactive_turn(stack, report.wake_signal)
 
-    artifact = report.proactive_expression
+    artifact = turn_result.proactive_expression
     assert artifact is not None
-    text = stack["agent"].calls[0].text
     assert artifact.disposition is ExpressionDisposition.ACCEPT
-    assert CADENCE_COUNTER not in text
-    assert DAILY_PHOTO_COUNTER not in text
+    provider_text = stack["agent"].calls[0].text
+    assert "media.photo_frequency_eligible: true" in provider_text
+    assert CADENCE_COUNTER not in provider_text
+    assert DAILY_PHOTO_COUNTER not in provider_text
 
 
 # ── LR7a/b/c: the algorithm is generic; the numbers are configuration ────────
@@ -473,26 +585,25 @@ def test_lr7a_generic_runtime_without_config_never_activates_cadence(
     assert tick_situation_facts(stack)[ELIGIBILITY_FACT] == "false"
 
 
-def test_lr7b_configured_threshold_three(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("threshold", "below", "at"),
+    ((3, "2", "3"), (5, "3", "5")),
+)
+def test_lr7_configured_threshold_is_data_not_kernel_law(
+    tmp_path: Path,
+    threshold: int,
+    below: str,
+    at: str,
+) -> None:
     def run(sub: str, count: str) -> str:
-        (tmp_path / sub).mkdir()
-        stack = make_stack(tmp_path / sub, photo_cadence_threshold=3)
+        path = tmp_path / sub
+        path.mkdir()
+        stack = make_stack(path, photo_cadence_threshold=threshold)
         seed_counter(stack, evidence_id=f"ev-{sub}", key=CADENCE_COUNTER, value=count)
         return tick_situation_facts(stack)[ELIGIBILITY_FACT]
 
-    assert run("two", "2") == "false"
-    assert run("three", "3") == "true"
-
-
-def test_lr7c_configured_threshold_five(tmp_path: Path) -> None:
-    def run(sub: str, count: str) -> str:
-        (tmp_path / sub).mkdir()
-        stack = make_stack(tmp_path / sub, photo_cadence_threshold=5)
-        seed_counter(stack, evidence_id=f"ev-{sub}", key=CADENCE_COUNTER, value=count)
-        return tick_situation_facts(stack)[ELIGIBILITY_FACT]
-
-    assert run("three", "3") == "false"
-    assert run("five", "5") == "true"
+    assert run("below", below) == "false"
+    assert run("at", at) == "true"
 
 
 # ── LR8: C5C angle-guard behavior unchanged with the cadence fact present ────
@@ -522,8 +633,10 @@ def test_lr8_expression_guard_behavior_unchanged(tmp_path: Path) -> None:
     seed_affect(stack)
 
     report = stack["ticker"].tick(scope=stack["scope"], now=BASE + timedelta(hours=2))
+    assert report.wake_signal is not None
+    turn_result = _run_test_proactive_turn(stack, report.wake_signal)
 
-    artifact = report.proactive_expression
+    artifact = turn_result.proactive_expression
     assert artifact is not None
     # First draft collided with the prior opening -> REWRITE -> ACCEPT.
     assert artifact.disposition is ExpressionDisposition.ACCEPT

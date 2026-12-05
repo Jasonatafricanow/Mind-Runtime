@@ -170,8 +170,8 @@ def test_web_api_and_page_routes(tmp_path: Path):
     # 2. HTML page route
     r_page = client.get("/live-trace")
     assert r_page.status_code == 200
-    assert "MR Observation — Live Runtime Trace" in r_page.text
-    assert "GATEWAY MAY BE STALE — RESTART REQUIRED" in r_page.text
+    assert "MR 观察窗 — 实时链路" in r_page.text
+    assert "网关可能已过期 — 需要重启" in r_page.text
     assert "/api/live-trace" in r_page.text
     assert "setInterval(load, 1500)" in r_page.text
 
@@ -451,3 +451,20 @@ def test_ingress_strip_host_system_note_preserves_user_text():
     # 4. Non-string input: returns unchanged.
     assert _strip_host_system_note(None) is None
     assert _strip_host_system_note(42) == 42
+
+
+def test_observation_window_does_not_replace_process_sqlite_connect(tmp_path):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    original_connect = sqlite3.connect
+    build_ow_app_from_db_dir(tmp_path)
+    assert sqlite3.connect is original_connect
+    connection = sqlite3.connect(":memory:")
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(connection.execute, "SELECT 1")
+            with pytest.raises(sqlite3.ProgrammingError):
+                result.result()
+    finally:
+        connection.close()

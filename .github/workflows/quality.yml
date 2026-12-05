@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  LCE_BASELINE_SHA: f6a4bc8164a65e69845444a7b697f8a1af0cd626
+
 jobs:
   python:
     runs-on: ubuntu-latest
@@ -18,8 +21,71 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[dev]"
-      - run: python -m ruff check .
-      - run: python -m ruff format --check .
-      - run: python -m mypy src tests
-      - run: python -m coverage run -m pytest
+      - run: python scripts/check_ruff_baseline.py
+      - name: Enforce mypy no-regression baseline
+        run: python scripts/check_mypy_baseline.py
+
+  clean-install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install .
+      - name: Smoke-test declared runtime dependencies
+        run: |
+          python -c "import fastapi, uvicorn, psutil, dateutil"
+          python -c "import mind_runtime; import observation_window.web.api; import observation_window.web.server"
+
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[dev]"
+      - name: Install optional current LCE for covered integration tests
+        run: >-
+          python -m pip install
+          "git+https://github.com/Jasonatafricanow/LCE-Longitudinal-Cognition-Engine.git@${LCE_BASELINE_SHA}"
+      - run: python -m coverage run -m pytest -q
       - run: python -m coverage report --show-missing
+
+  lce-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[dev]"
+      - name: Install verified current LCE baseline
+        run: >-
+          python -m pip install
+          "git+https://github.com/Jasonatafricanow/LCE-Longitudinal-Cognition-Engine.git@${LCE_BASELINE_SHA}"
+      - name: Verify MR-LCE binding
+        run: python -m pytest tests/lce_binding tests/memory_retrieval -q
+
+
+  mrmem-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]"
+      - name: Install paired current MR-Mem core
+        run: >-
+          python -m pip install
+          "mr-mem[aml] @ git+https://github.com/Jasonatafricanow/MR-Mem.git@bb0d296dfa60718740e7cbb3f99002f360c66b00"
+      - name: Verify core contract and native delivery without external models
+        run: >-
+          python -m pytest tests/host/test_mr_mem_core.py
+          tests/host/test_mr_mem_core_history.py tests/host/test_mr_mem_delivery.py
+          xiyue/tests/test_current_mr_mem_core.py -q

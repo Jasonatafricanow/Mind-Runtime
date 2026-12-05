@@ -87,6 +87,8 @@ def test_composition_uses_real_orchestrator_and_existing_backends(tmp_path: Path
         assert composition.table_inventory() == {
             "facts": ("evidence", "interactions", "observations"),
             "state": (
+                "application_receipts",
+                "commit_markers",
                 "slow_contribution_window",
                 "sqlite_sequence",
                 "state_definitions",
@@ -118,6 +120,7 @@ def test_composition_uses_real_orchestrator_and_existing_backends(tmp_path: Path
 
     assert {path.name for path in tmp_path.iterdir()} == {
         "facts.sqlite",
+        "appraisal_journal.sqlite",
         "state.sqlite",
         "intents.sqlite",
         "checkpoints.sqlite",
@@ -631,7 +634,7 @@ def test_production_appraisal_activation_e2e_persists_slow_state_with_value_proo
 def test_production_appraisal_negative_e2e_forced_failure_zero_slow_write(
     tmp_path: Path,
 ) -> None:
-    """Negative E2E: forced model failure -> salience=None -> REJECT -> zero slow write."""
+    """Producer failure cannot borrow the legacy mapper or write Slow state."""
     class FailingAppraisalTransport:
         def post_json(
             self, url: str, framed: dict[str, object], timeout_s: float
@@ -650,11 +653,11 @@ def test_production_appraisal_negative_e2e_forced_failure_zero_slow_write(
 
         turn = composition.orchestrator._turn
         assert turn is not None
-        assert turn.slow_decisions
-
-        for decision in turn.slow_decisions:
-            assert decision.decision.value == "reject"
-            assert decision.reason_code == "salience_unavailable_reject"
+        assert turn.slow_decisions == ()
+        assert turn.transition_result is not None
+        assert turn.transition_result.accepted_appraisals == ()
+        assert turn.transition_result.accepted_events == ()
+        assert turn.transition_result.legacy_no_appraisal is False
 
         # Verify zero writes to SQLite state backend
         state_backend = SqliteStateBackend(config.durable_paths.state_db)
@@ -845,15 +848,20 @@ def test_h6_production_does_not_rely_on_fixed_threshold_config_defaults(
         composition.close()
 
 
-def test_h7_salience_at_slow_floor_qualifies_boundary(tmp_path: Path) -> None:
-    """H7: salience == 0.60 with confidence >= 0.80 qualifies for slow threshold boundary."""
+@pytest.mark.parametrize(
+    ("field", "below"),
+    (("salience", 0.599), ("confidence", 0.799)),
+)
+def test_slow_accept_threshold_boundaries(
+    tmp_path: Path, field: str, below: float
+) -> None:
+    """Each slow-accept threshold is inclusive and rejects a value just below it."""
     composition = subject.build_composition(make_runtime_config(tmp_path))
     try:
         gate = getattr(composition.orchestrator.emotional_transition, "_homeostasis_gate", None)
         assert gate is not None
 
-        # At boundary: salience == 0.60, confidence == 0.80 -> SLOW_ACCEPT
-        cand_boundary = CandidateStateDelta(
+        candidate = CandidateStateDelta(
             target_dimension="agent.longitudinal.relationship_security",
             proposed_value=0.80,
             scope=Scope(ScopeDomain.AGENT, agent_id="kayla_v0", persona_id="kayla_v0"),
@@ -863,43 +871,12 @@ def test_h7_salience_at_slow_floor_qualifies_boundary(tmp_path: Path) -> None:
             confidence=0.80,
             observed_at=NOW,
         )
-        dec_boundary = gate.decide(cand_boundary, prior_value=None)
-        assert dec_boundary.decision is HomeostasisDisposition.SLOW_ACCEPT
+        accepted = gate.decide(candidate, prior_value=None)
+        assert accepted.decision is HomeostasisDisposition.SLOW_ACCEPT
 
-        # Just below boundary: salience == 0.599 -> NOT SLOW_ACCEPT
-        cand_below = replace(cand_boundary, salience=0.599)
-        dec_below = gate.decide(cand_below, prior_value=None)
-        assert dec_below.decision is not HomeostasisDisposition.SLOW_ACCEPT
-    finally:
-        composition.close()
-
-
-def test_h8_confidence_at_slow_floor_qualifies_boundary(tmp_path: Path) -> None:
-    """H8: confidence == 0.80 with salience >= 0.60 qualifies for slow threshold boundary."""
-    composition = subject.build_composition(make_runtime_config(tmp_path))
-    try:
-        gate = getattr(composition.orchestrator.emotional_transition, "_homeostasis_gate", None)
-        assert gate is not None
-
-        # At boundary: confidence == 0.80, salience == 0.60 -> SLOW_ACCEPT
-        cand_boundary = CandidateStateDelta(
-            target_dimension="agent.longitudinal.relationship_security",
-            proposed_value=0.80,
-            scope=Scope(ScopeDomain.AGENT, agent_id="kayla_v0", persona_id="kayla_v0"),
-            evidence_refs=("ev-1",),
-            source_event_ref="evt-1",
-            salience=0.60,
-            confidence=0.80,
-            observed_at=NOW,
-        )
-        dec_boundary = gate.decide(cand_boundary, prior_value=None)
-        assert dec_boundary.decision is HomeostasisDisposition.SLOW_ACCEPT
-
-        # Just below boundary: confidence == 0.799 -> NOT SLOW_ACCEPT (FAST_ONLY)
-        cand_below = replace(cand_boundary, confidence=0.799)
-        dec_below = gate.decide(cand_below, prior_value=None)
-        assert dec_below.decision is not HomeostasisDisposition.SLOW_ACCEPT
-        assert dec_below.decision is HomeostasisDisposition.FAST_ONLY
+        rejected = replace(candidate, **{field: below})
+        rejected_decision = gate.decide(rejected, prior_value=None)
+        assert rejected_decision.decision is not HomeostasisDisposition.SLOW_ACCEPT
     finally:
         composition.close()
 

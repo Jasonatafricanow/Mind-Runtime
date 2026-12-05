@@ -38,18 +38,24 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 
+from mind_runtime.binding_registry import BindingRegistryReader
 from mind_runtime.cognition import (
+    TICK_INTERACTION_PREFIX,
+    CognitiveMode,
     CognitiveTickConfig,
     CognitiveTicker,
     CognitiveTickReport,
+    InspirationMaterialQueue,
 )
-from mind_runtime.contracts import Scope
+from mind_runtime.contracts import Scope, ScopeDomain
+from mind_runtime.contracts.surface import SurfaceProjectionPort
 from mind_runtime.contracts.telemetry import TelemetrySinkProtocol
 from mind_runtime.dynamics.engine import DynamicsEngine
 from mind_runtime.dynamics.persona import PersonaProfile
 from mind_runtime.dynamics.ports import EngineEmotionalTransitionPort
 from mind_runtime.emotional_transition.appraisal import SemanticAppraisalProducer
 from mind_runtime.emotional_transition.effects import EventEffectRule
+from mind_runtime.emotional_transition.projection_journal import ProjectionJournal
 from mind_runtime.emotional_transition.semantic import (
     SemanticCandidateProvider,
     SemanticRouter,
@@ -67,12 +73,14 @@ from mind_runtime.intents.policy import (
     DeterministicActionPolicy,
     IntentPolicyRule,
 )
+from mind_runtime.persona_publication import PersonaConfigPublicationRepository, PersonaRevisionRef
 from mind_runtime.pipeline.orchestrator import TurnOrchestrator
-from mind_runtime.pipeline.ports import HistoricalContextPort
+from mind_runtime.pipeline.ports import ExpressionGuardPort, HistoricalContextPort
 from mind_runtime.pipeline.trace import TraceRecorder
 from mind_runtime.providers.clock import Clock
+from mind_runtime.reality import RealityInputService, build_reality_input
 from mind_runtime.runtime_admission import NamespaceAdmissionAuthority
-from mind_runtime.runtime_binding import RuntimeBinding, resolve_storage_paths
+from mind_runtime.runtime_binding import RuntimeBinding, RuntimeEnvironment, resolve_storage_paths
 from mind_runtime.shadow.production_wiring import ProductionShadowTap, ShadowTapReport
 from mind_runtime.shadow.source_bridge import (
     SOURCE_NAME,
@@ -226,6 +234,8 @@ def build_runtime_stack(
     cognitive_tick_config: CognitiveTickConfig | None = None,
     memory_enabled: bool = False,
     memory_binding: RuntimeBinding | None = None,
+    lce_enabled: bool = False,
+    lce_inspiration_enabled: bool = False,
     historical_context: HistoricalContextPort | None = None,
     slow_plasticity_window_size: int | None = None,
     definitions: StateDefinitionRegistry | None = None,
@@ -235,6 +245,15 @@ def build_runtime_stack(
     appraisal_producer: SemanticAppraisalProducer | None = None,
     homeostasis_gate: HomeostasisGate | None = None,
     telemetry_sink: TelemetrySinkProtocol | None = None,
+    reality_input: RealityInputService | None = None,
+    persona_publication: PersonaConfigPublicationRepository | None = None,
+    persona_revision_ref: PersonaRevisionRef | None = None,
+    surface_binding_registry: BindingRegistryReader | None = None,
+    surface_binding_id: str | None = None,
+    surface_binding_environment: RuntimeEnvironment | None = None,
+    surface_projection_port: SurfaceProjectionPort | None = None,
+    delivery_db: str | Path | None = None,
+    expression_guard: ExpressionGuardPort | None = None,
 ) -> tuple[TurnOrchestrator, HermesProductionBridge]:
     """Assemble ONE durable production stack bound to SQLite backends.
 
@@ -249,21 +268,95 @@ def build_runtime_stack(
     ``build_cognitive_ticker`` can run on this stack without repurposing the
     orchestrator's stub turn ports.
     """
+    surface_mode = (
+        decision_context_config is not None and decision_context_config.mode == "SURFACE_V1"
+    )
+    if surface_mode:
+        if (
+            persona_publication is None
+            or surface_binding_registry is None
+            or surface_binding_id is None
+            or surface_binding_environment is None
+        ):
+            raise ValueError("SURFACE_V1 requires durable binding and published Persona authority")
+        bound_runtime = surface_binding_registry.resolve_binding(
+            surface_binding_id, environment=surface_binding_environment
+        )
+        if bound_runtime.runtime_id != origin_runtime_id:
+            raise ValueError("SURFACE_V1 runtime differs from durable binding")
+        pinned_ref = surface_binding_registry.resolve_persona_revision(
+            surface_binding_id, environment=surface_binding_environment
+        )
+        if pinned_ref.persona_id != bound_runtime.persona_id:
+            raise ValueError("SURFACE_V1 Persona differs from durable binding")
+        if persona_revision_ref is not None and persona_revision_ref != pinned_ref:
+            raise ValueError("SURFACE_V1 Persona reference differs from pinned revision")
+        persona_revision_ref = pinned_ref
+        resolved_persona = persona_publication.resolve(persona_revision_ref).profile
+        if persona is not None and persona != resolved_persona:
+            raise ValueError("SURFACE_V1 Persona differs from published revision")
+        persona = resolved_persona
+        if surface_projection_port is not None:
+            raise ValueError("production Surface projection is composed once by runtime root")
+        from mind_runtime.surface.projector import DeterministicSurfaceProjector
+
+        surface_projection_port = DeterministicSurfaceProjector()
+        if (
+            intent_rules is None
+            or intent_db is None
+            or action_policy_config is None
+            or policy_resources is None
+            or delivery_db is None
+            or expression_guard is None
+        ):
+            raise ValueError("SURFACE_V1 requires durable Intent, Policy, C7 handoff and Guard")
+    elif surface_projection_port is not None:
+        raise ValueError("Surface port requires SURFACE_V1 composition")
     if type(memory_enabled) is not bool:
         raise ValueError("memory_enabled must be bool")
+    if type(lce_enabled) is not bool:
+        raise ValueError("lce_enabled must be bool")
+    if type(lce_inspiration_enabled) is not bool:
+        raise ValueError("lce_inspiration_enabled must be bool")
+    if lce_inspiration_enabled and not (memory_enabled and lce_enabled):
+        raise ValueError(
+            "LCE inspiration requires both memory_enabled and lce_enabled"
+        )
+    thread_updates = None
     if memory_enabled:
-        from mind_runtime.memory.composition import build_bound_fact_service
+        from mind_runtime.memory.composition import (
+            build_bound_fact_service,
+            build_bound_thread_updates,
+        )
+
         if memory_binding is None:
             raise ValueError("enabled Memory requires a Runtime binding")
         paths = resolve_storage_paths(memory_binding)
-        if (Path(facts_db).resolve() != paths.facts_db.resolve()
-                or Path(state_db).resolve() != paths.state_db.resolve()
-                or origin_runtime_id != memory_binding.runtime_id):
+        if (
+            Path(facts_db).resolve() != paths.facts_db.resolve()
+            or Path(state_db).resolve() != paths.state_db.resolve()
+            or origin_runtime_id != memory_binding.runtime_id
+        ):
             raise ValueError("Memory binding must match the factual/state runtime namespace")
         fact_service = build_bound_fact_service(memory_binding, clock=clock, enabled=True)
+        thread_projection_compiler = None
+        if lce_enabled:
+            from mind_runtime.integrations.lce import LceThreadProjectionCompiler
+
+            thread_projection_compiler = LceThreadProjectionCompiler(
+                binding=memory_binding,
+                enabled=True,
+            )
+        thread_updates = build_bound_thread_updates(
+            memory_binding,
+            enabled=True,
+            projection_compiler=thread_projection_compiler,
+        )
     else:
         fact_service = FactIngestService(clock=clock, backend=SqliteFactBackend(facts_db))
     state_backend = SqliteStateBackend(state_db)
+    if appraisal_producer is not None:
+        state_backend.enable_application_receipts()
     marker_store = SqliteCommitMarkerStore(state_db, connection=state_backend.connection)
     if situation is None:
         bound_situation = SituationBuilder(runtime_id=origin_runtime_id)
@@ -291,12 +384,18 @@ def build_runtime_stack(
     if definitions is not None:
         for definition in definitions.all():
             state_backend.save_definition(definition)
+    projection_journal = (
+        ProjectionJournal(Path(state_db).with_name("appraisal_journal.sqlite"))
+        if appraisal_producer is not None
+        else None
+    )
     decision_context_compiler = None
     context_renderer = None
     if decision_context_config is not None:
         decision_context_compiler = DecisionContextCompiler(
             config=decision_context_config,
             definitions=definitions,
+            appraisal_journal=projection_journal,
         )
         context_renderer = DeterministicContextRenderer(decision_context_config)
     # Emotional-composition wiring: when a persona is supplied together with
@@ -306,9 +405,7 @@ def build_runtime_stack(
     # these authorities, keep the orchestrator's internal persona branch
     # (unchanged pre-composition behavior), which cannot reach the gate.
     emotional_transition = None
-    if persona is not None and (
-        appraisal_producer is not None or homeostasis_gate is not None
-    ):
+    if persona is not None and (appraisal_producer is not None or homeostasis_gate is not None):
         emotional_transition = EngineEmotionalTransitionPort(
             engine=DynamicsEngine(persona=persona),
             runtime_id=origin_runtime_id,
@@ -316,8 +413,32 @@ def build_runtime_stack(
             semantic_router=SemanticRouter(provider=semantic_provider),
             homeostasis_gate=homeostasis_gate,
             appraisal_producer=appraisal_producer,
+            projection_journal=projection_journal,
+            state_definitions=definitions,
             telemetry_sink=telemetry_sink,
         )
+    turn_intent_engine = None
+    turn_intent_lifecycle = None
+    turn_action_policy = None
+    turn_policy_resources = None
+    surface_delivery_backend = None
+    if surface_mode:
+        from mind_runtime.contracts import PolicyResources
+        from mind_runtime.delivery.persistence import SqliteDeliveryBackend
+
+        if (
+            intent_rules is None
+            or intent_db is None
+            or action_policy_config is None
+            or policy_resources is None
+            or delivery_db is None
+        ):
+            raise ValueError("SURFACE_V1 requires durable Intent, Policy and C7 handoff")
+        turn_intent_engine = DeterministicIntentEngine(intent_rules, origin_runtime_id)
+        turn_intent_lifecycle = IntentLifecycleService(SqliteIntentBackend(intent_db))
+        turn_action_policy = DeterministicActionPolicy(action_policy_config, origin_runtime_id)
+        turn_policy_resources = PolicyResources(tuple(policy_resources))
+        surface_delivery_backend = SqliteDeliveryBackend(delivery_db)
     orchestrator = TurnOrchestrator(
         clock=clock,
         trace=TraceRecorder(),
@@ -336,6 +457,15 @@ def build_runtime_stack(
         historical_context=historical_context,
         slow_plasticity_writer=slow_plasticity_writer,
         telemetry_sink=telemetry_sink,
+        reality_input=reality_input if reality_input is not None else build_reality_input(),
+        surface_projection_port=surface_projection_port,
+        surface_delivery_backend=surface_delivery_backend,
+        intent_engine=turn_intent_engine,
+        intent_lifecycle=turn_intent_lifecycle,
+        action_policy=turn_action_policy,
+        policy_resources=turn_policy_resources,
+        expression_guard=expression_guard,
+        thread_updates=thread_updates,
         # MR-RUNTIME-05: enroll the stack in the process-local, per-namespace
         # canonical admission authority — whole turns on this namespace are
         # serialized and each admitted turn refreshes from the durable base.
@@ -347,6 +477,31 @@ def build_runtime_stack(
         origin_runtime_id=origin_runtime_id,
         user_id=user_id,
     )
+
+    inspiration_worker = None
+    if lce_inspiration_enabled:
+        if memory_binding is None:
+            raise ValueError("LCE inspiration requires a Runtime binding")
+        if intent_rules is None:
+            raise ValueError("LCE inspiration requires proactive Intent rules")
+        from mind_runtime.integrations.lce_inspiration import (
+            LceInspirationBackgroundWorker,
+        )
+        from mind_runtime.integrations.lce_projection import (
+            open_lce_projection_binding,
+        )
+
+        projection_session = open_lce_projection_binding(
+            memory_binding,
+            Scope(domain=ScopeDomain.USER, user_id=user_id),
+            enabled=True,
+        )
+        if projection_session is None:
+            raise ValueError("LCE inspiration projection binding did not open")
+        inspiration_worker = LceInspirationBackgroundWorker(
+            projection_session
+        )
+
     if intent_rules is not None:
         orchestrator.cognitive_tick_components = build_cognitive_components(  # type: ignore[attr-defined]
             orchestrator=orchestrator,
@@ -356,6 +511,7 @@ def build_runtime_stack(
             policy_resources=policy_resources,
             intent_db=intent_db,
             cognitive_tick_config=cognitive_tick_config,
+            inspiration_worker=inspiration_worker,
         )
     return orchestrator, bridge
 
@@ -369,6 +525,7 @@ def build_cognitive_components(
     policy_resources: tuple[str, ...] | None,
     intent_db: str | Path | None,
     cognitive_tick_config: CognitiveTickConfig | None = None,
+    inspiration_worker: InspirationMaterialQueue | None = None,
 ) -> dict[str, object]:
     """Wire the real Intent/Policy authorities for the cognitive tick.
 
@@ -394,6 +551,15 @@ def build_cognitive_components(
         raise ValueError("cognitive tick requires a Persona-backed orchestrator")
     from mind_runtime.cognition import build_cognitive_ticker
 
+    inspiration_intent_kinds = tuple(
+        rule.kind
+        for rule in intent_rules
+        if rule.minimum_initiative is not None
+    )
+    if inspiration_worker is not None and not inspiration_intent_kinds:
+        raise ValueError(
+            "LCE inspiration requires at least one initiative-gated proactive Intent rule"
+        )
     ticker = build_cognitive_ticker(
         orchestrator=orchestrator,
         persona=persona,
@@ -403,15 +569,53 @@ def build_cognitive_components(
         intent_lifecycle=lifecycle,
         runtime_id=origin_runtime_id,
         config=cognitive_tick_config,
+        inspiration_queue=inspiration_worker,
+        inspiration_intent_kinds=inspiration_intent_kinds,
     )
-    return {
+    context_preparer = None
+    compiler = getattr(orchestrator, "decision_context_compiler", None)
+    if compiler is not None:
+        from mind_runtime.cognition.express import (
+            ProactiveContextPreparer,
+            ProactiveExpressionConfig,
+        )
+        from mind_runtime.expression.history import NullPreviousExpressionPort
+
+        proactive_actions = tuple(
+            dict.fromkeys(
+                rule.action_type
+                for rule in action_policy_config.rules
+                if getattr(rule, "proactive", False)
+            )
+        )
+        if not proactive_actions:
+            proactive_actions = ("proactive_message",)
+
+        context_preparer = ProactiveContextPreparer(
+            orchestrator=orchestrator,
+            compiler=compiler,
+            previous_expression=NullPreviousExpressionPort(),
+            config=ProactiveExpressionConfig(proactive_action_types=proactive_actions),
+            runtime_id=origin_runtime_id,
+        )
+        orchestrator.proactive_context_preparer = context_preparer
+
+    result: dict[str, object] = {
         "ticker": ticker,
         "lifecycle": lifecycle,
         "intent_backend": intent_backend,
+        "backend": intent_backend,
         "engine": engine,
         "policy": policy,
         "resources": resources,
     }
+    if context_preparer is not None:
+        result["context_preparer"] = context_preparer
+        result["expression_preparer"] = context_preparer
+    if inspiration_worker is not None:
+        result["inspiration_worker"] = inspiration_worker
+        result["inspiration_intent_kinds"] = inspiration_intent_kinds
+    return result
 
 
 def run_cognitive_tick(
@@ -419,6 +623,7 @@ def run_cognitive_tick(
     *,
     scope: Scope,
     now: datetime,
+    background_mode: CognitiveMode = CognitiveMode.DAYDREAM,
 ) -> CognitiveTickReport:
     """Run one host-level cognitive tick on a wired production stack."""
 
@@ -431,6 +636,36 @@ def run_cognitive_tick(
     ticker = components["ticker"]
     if not isinstance(ticker, CognitiveTicker):
         raise TypeError("wired ticker must be a CognitiveTicker")
+    if background_mode not in {CognitiveMode.DAYDREAM, CognitiveMode.DREAM}:
+        raise ValueError("background_mode must be DAYDREAM or DREAM")
+    worker = components.get("inspiration_worker")
+    if worker is not None and hasattr(worker, "refresh"):
+        try:
+            background_report = worker.refresh(
+                mode=background_mode,
+                now=now,
+            )
+            components["last_background_inspiration_report"] = background_report
+            orchestrator.trace.record(
+                f"{TICK_INTERACTION_PREFIX}{now.isoformat()}",
+                "background_lce_inspiration",
+                outcome=(
+                    f"mode={background_mode.value};"
+                    f"new={background_report.new_memory_ids};"
+                    f"discovered={background_report.discovered_materials};"
+                    f"pending={background_report.pending_materials}"
+                ),
+                at=now,
+            )
+        except Exception as exc:
+            # Background derived cognition is fail-soft. It never blocks the
+            # existing proactive ticker or factual Memory authority.
+            orchestrator.trace.record(
+                f"{TICK_INTERACTION_PREFIX}{now.isoformat()}",
+                "background_lce_inspiration_failed",
+                outcome=type(exc).__name__,
+                at=now,
+            )
     result = ticker.tick(scope=scope, now=now)
     assert isinstance(result, CognitiveTickReport)
     return result
@@ -691,8 +926,7 @@ def main(argv: list[str] | None = None) -> int:
         "--persona-json",
         default=None,
         help=(
-            "C5B: persona profile path for the cognitive tick "
-            "(required when the tick gate is ON)."
+            "C5B: persona profile path for the cognitive tick (required when the tick gate is ON)."
         ),
     )
     parser.add_argument(
@@ -704,8 +938,8 @@ def main(argv: list[str] | None = None) -> int:
         "--intent-rules-json",
         default=None,
         help=(
-            "C5B: path to a JSON file {\"rules\": [...], \"policy\": {...}, "
-            "\"resources\": [...]} configuring the tick's real Intent/Policy "
+            'C5B: path to a JSON file {"rules": [...], "policy": {...}, '
+            '"resources": [...]} configuring the tick\'s real Intent/Policy '
             "authorities (STEP 3: Kayla numbers live here, never in kernel)."
         ),
     )
@@ -713,8 +947,8 @@ def main(argv: list[str] | None = None) -> int:
         "--runtime-behavior-json",
         default=None,
         help=(
-            "C6B: path to a runtime behavior JSON file {\"proactive\": "
-            "{\"photo_cadence_threshold\": N}} configuring deployment-specific "
+            'C6B: path to a runtime behavior JSON file {"proactive": '
+            '{"photo_cadence_threshold": N}} configuring deployment-specific '
             "proactive behavior (e.g. cadence threshold). Defaults to the "
             "repo's configs/runtime/kayla.json when the tick gate is ON; "
             "not required unless the tick gate is ON."
@@ -849,6 +1083,7 @@ def tick_config_rules(args: argparse.Namespace) -> tuple[IntentRule, ...]:
                 reconsideration_policy=ReconsiderationPolicy(
                     entry.get("reconsideration_policy", "never")
                 ),
+                minimum_initiative=entry.get("minimum_initiative"),
             )
         )
     return tuple(rules)
@@ -871,9 +1106,7 @@ def tick_config_policy(args: argparse.Namespace) -> ActionPolicyConfig:
                 intent_kind=entry["intent_kind"],
                 action_type=entry["action_type"],
                 proactive=entry.get("proactive", False),
-                interrupts_active_conversation=entry.get(
-                    "interrupts_active_conversation", False
-                ),
+                interrupts_active_conversation=entry.get("interrupts_active_conversation", False),
                 media_counter_fact=entry.get("media_counter_fact"),
                 media_limit=entry.get("media_limit"),
                 required_resource=entry.get("required_resource"),
