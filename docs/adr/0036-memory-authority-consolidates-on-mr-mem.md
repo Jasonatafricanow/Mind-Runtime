@@ -160,25 +160,26 @@ and the MR-Mem CI pin are named.
 
 ## Amendment (2026-12-05)
 
-The accepted version archived standalone LCE. The owner disagreed: LCE is a research repository, kept as a
-base library with MR's implementation of guarding model memory against self-contamination, to lower the
-barrier for other developers to reproduce it. Decision 2, step 5, the consequences and the lesson were
-changed accordingly. The rest of the decision (storage on MR-Mem, governance in Mind-Runtime, one seam,
-Mind-Runtime no longer binding standalone LCE at runtime) is unchanged.
+Amended on the day of acceptance to clarify three points. The rest of the decision (storage on MR-Mem,
+governance in Mind-Runtime, one seam, Mind-Runtime no longer binding standalone LCE at runtime) is
+unchanged.
 
-The owner also clarified that keeping Mind-Runtime's original memory store was a deliberate staging
-choice, not a design mistake: MR-Mem is still being iterated on, and wiring it back was deferred until it
-settles. The context and lesson now describe that staged plan.
-
-A second clarification followed: Mind-Runtime is the out-of-the-box product and MR-Mem is its optional
-memory module that also works standalone. Decision 1 and 3, step P and the consequences now say MR-Mem
-ships in-process with the default install, that both transports share one contract, and that Mind-Runtime
-runs with memory off when the module is absent.
+1. **Standalone LCE stays an active research and reproduction library**, not an archive: it keeps the
+   self-contained implementation of guarding model memory against self-contamination, so other
+   developers can reproduce it. Decision 2, step 5, the consequences and the lesson reflect this.
+2. **Keeping Mind-Runtime's original memory store was a deliberate staging choice.** MR-Mem is still
+   being iterated on, so wiring it back was deferred until it settles. The context and lesson describe
+   that staged plan.
+3. **Mind-Runtime is the out-of-the-box product; MR-Mem is its optional memory module that also works
+   standalone.** MR-Mem ships in-process with the default install, both transports share one contract,
+   and Mind-Runtime runs with memory off when the module is absent (Decisions 1 and 3, step P, the
+   consequences).
 
 ## Lesson recorded
 
 Extracting a module and wiring it back later is a sound plan for a solo developer, as long as the
 wiring step is written down with its gates, so the waiting period has an end. Keeping cross-repo
 contracts in sync is the price of that waiting period, and it grows with every month of drift. Split
-runtime boundaries by data authority, and retire the original once the extracted module is wired in. A research library that outside developers can reproduce from is a consumer in its own right
+runtime boundaries by data authority, and retire the original once the extracted module is wired in.
+A research library that outside developers can reproduce from is a consumer in its own right
 and may stay a separate repository, as long as the production path does not depend on it.
