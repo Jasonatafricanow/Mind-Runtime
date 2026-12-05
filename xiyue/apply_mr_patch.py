@@ -32,11 +32,13 @@ COMMIT_MARKER = "Xiyue MR seam: commit/abort (HI-2)"
 
 
 def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8", newline="")
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        return fh.read()
 
 
 def _write(path: Path, content: str) -> None:
-    path.write_text(content, encoding="utf-8", newline="")
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        fh.write(content)
 
 
 def _literal(value: Path) -> str:
@@ -69,6 +71,31 @@ def _rewrite_current(source: str, repo_root: Path, hermes_site_packages: Path) -
         r"r'C:\projects\mind-runtime-main-merge\xiyue'",
         _literal(repo_root / "xiyue"),
     )
+    if "process_body_response" not in source:
+        line_ending = "\r\n" if "\r\n" in source else "\n"
+        insert_block = (
+            "                            if _mr_seam is not None and "
+            f'hasattr(_mr_seam, "process_body_response"):{line_ending}'
+            "                                final_response, _ = "
+            f"_mr_seam.process_body_response({line_ending}"
+            f"                                    _active_adapter,{line_ending}"
+            f"                                    _mr_handle,{line_ending}"
+            f"                                    final_response,{line_ending}"
+            f"                                ){line_ending}"
+        )
+        for commit_stmt in (
+            f"                            _active_adapter.commit_turn(_mr_handle){line_ending}",
+            f"                            if _active_adapter.commit_turn(_mr_handle):{line_ending}",
+        ):
+            anchor = f"                        if final_response:{line_ending}{commit_stmt}"
+            if source.count(anchor) == 1:
+                source = source.replace(
+                    anchor,
+                    f"                        if final_response:{line_ending}"
+                    f"{insert_block}{commit_stmt}",
+                    1,
+                )
+                break
     return source
 
 

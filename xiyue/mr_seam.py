@@ -41,6 +41,16 @@ def _env_enabled(name: str) -> bool:
     return raw is not None and raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def body_semantic_ir_enabled() -> bool:
+    """Opt-in flag for ADR-0034 Body-owned `<mr_ir>` semantic IR channel.
+
+    Defaults to False so existing patched Hermes gateways without the
+    `process_body_response` strip hook never emit raw `<mr_ir>` JSON to users.
+    Set `MR_BODY_SEMANTIC_IR_ENABLED=true` once the host strips `<mr_ir>`.
+    """
+    return _env_enabled("MR_BODY_SEMANTIC_IR_ENABLED")
+
+
 def get_readiness_file_path() -> Path:
     override = os.environ.get("MR_READINESS_PATH")
     if override:
@@ -178,38 +188,46 @@ def _load_production_composition() -> dict[str, object]:
         )
     decoded = decode_runtime_manifest(load_runtime_config_manifest(Path(config_path)))
 
-    # Semantic provider activation (AUTHORITY 2026-09-05):
-    #   mode=disabled -> provider absent by design (None).
-    #   mode=enabled  -> production host MUST construct the existing provider
-    #                    via create_semantic_provider(); missing/invalid
-    #                    backend selection or credential FAILS CLOSED at
-    #                    composition (never silently degrade to provider=None).
-    if decoded.semantic_provider.mode == "enabled":
-        semantic_provider = create_semantic_provider()
-        if semantic_provider is None:
-            raise RuntimeError(
-                "semantic_provider.mode=enabled but no SemanticCandidateProvider "
-                "could be constructed — set MR_SEMANTIC_PROVIDER (e.g. glm) and the "
-                "required backend credential (e.g. GLM_API_KEY)"
-            )
-    else:
+    # ADR-0034 Body-owned online semantics: when MR_BODY_SEMANTIC_IR_ENABLED=true,
+    # Body LLM emits the trailing `<mr_ir>` proposal in its single inference pass,
+    # so MR constructs neither an online GLM semantic provider nor a second
+    # DeepSeek appraisal model call on `begin_turn`.
+    if body_semantic_ir_enabled():
         semantic_provider = None
-
-    # Appraisal producer (same model-backed authority as core composition).
-    strategy = decoded.appraisal_producer_strategy
-    if strategy.strategy == "model_backed":
-        appraisal_model = ModelBackedSemanticAppraisalModel(
-            endpoint_url=strategy.endpoint_url,
-            model=strategy.model,
-            api_key_env=strategy.api_key_env,
-            timeout_s=strategy.timeout_s,
-            allowed_hosts=strategy.allowed_hosts,
-        )
-    elif strategy.strategy == "configured":
-        appraisal_model = ConfiguredSemanticAppraisalModel()
+        appraisal_producer = None
     else:
-        raise ValueError(f"unsupported appraisal strategy: {strategy.strategy}")
-    appraisal_producer = SemanticAppraisalProducer(model=appraisal_model)
+        # Semantic provider activation (AUTHORITY 2026-09-05):
+        #   mode=disabled -> provider absent by design (None).
+        #   mode=enabled  -> production host MUST construct the existing provider
+        #                    via create_semantic_provider(); missing/invalid
+        #                    backend selection or credential FAILS CLOSED at
+        #                    composition (never silently degrade to provider=None).
+        if decoded.semantic_provider.mode == "enabled":
+            semantic_provider = create_semantic_provider()
+            if semantic_provider is None:
+                raise RuntimeError(
+                    "semantic_provider.mode=enabled but no SemanticCandidateProvider "
+                    "could be constructed — set MR_SEMANTIC_PROVIDER (e.g. glm) and the "
+                    "required backend credential (e.g. GLM_API_KEY)"
+                )
+        else:
+            semantic_provider = None
+
+        # Appraisal producer (same model-backed authority as core composition).
+        strategy = decoded.appraisal_producer_strategy
+        if strategy.strategy == "model_backed":
+            appraisal_model = ModelBackedSemanticAppraisalModel(
+                endpoint_url=strategy.endpoint_url,
+                model=strategy.model,
+                api_key_env=strategy.api_key_env,
+                timeout_s=strategy.timeout_s,
+                allowed_hosts=strategy.allowed_hosts,
+            )
+        elif strategy.strategy == "configured":
+            appraisal_model = ConfiguredSemanticAppraisalModel()
+        else:
+            raise ValueError(f"unsupported appraisal strategy: {strategy.strategy}")
+        appraisal_producer = SemanticAppraisalProducer(model=appraisal_model)
 
     # Homeostasis gate with config-owned thresholds (NOT the default 0.85).
     homeostasis_gate = SalienceThresholdPolicy(
@@ -287,11 +305,12 @@ def get_mr_adapter():
                     # Native Delta admission owns the online memory path in composition.
                     # Keep the legacy Raw -> extractor -> pair-adapter pipeline disconnected.
                     memory_enabled = False
+                dc_config = composition["decision_context_config"]
                 adapter = default_adapter(
                     mr_mem=mr_mem,
                     persona=composition["persona"],
                     situation=composition["situation"],
-                    decision_context_config=composition["decision_context_config"],
+                    decision_context_config=dc_config,
                     effect_rules=composition["effect_rules"],
                     definitions=composition["definitions"],
                     appraisal_producer=composition["appraisal_producer"],
@@ -333,14 +352,85 @@ def get_mr_adapter():
 
 
 def render_bounded(bounded) -> str | None:
-    """Render a HostDecisionContext to a prompt block (fail-soft)."""
+    """Render a HostDecisionContext to a prompt block (fail-soft).
+
+    When `MR_BODY_SEMANTIC_IR_ENABLED=true`, appends the compact ADR-0034
+    `<mr_ir>` trailer instruction for Body LLM.
+    """
     try:
         from mind_runtime.host.xiyue_adapter import render_bounded_context
 
-        return render_bounded_context(bounded)
+        rendered = render_bounded_context(bounded)
+        if body_semantic_ir_enabled():
+            from mind_runtime.semantic_ir.parser import BODY_IR_INSTRUCTION
+
+            if rendered:
+                return f"{rendered}\n\n{BODY_IR_INSTRUCTION}"
+            return BODY_IR_INSTRUCTION
+        return rendered
     except Exception as exc:  # noqa: BLE001
         _logger.warning("render_bounded failed: %s", exc)
         return None
+
+
+def process_body_response(
+    adapter: Any,
+    handle: Any,
+    raw_body_response: str,
+) -> tuple[str, Any | None]:
+    """Strip `<mr_ir>` from Body output and apply deterministic MR state update.
+
+    Returns `(clean_prose, BodyIRApplicationResult | None)`. Fail-soft: never
+    raises and never leaks raw `<mr_ir>` tags to the user.
+    """
+    if not body_semantic_ir_enabled() or not isinstance(raw_body_response, str):
+        return raw_body_response, None
+    try:
+        if adapter is not None and hasattr(adapter, "apply_body_semantic_ir"):
+            result = adapter.apply_body_semantic_ir(handle, raw_body_response)
+            _record_body_ir_telemetry(handle, result)
+            return result.prose, result
+        from mind_runtime.semantic_ir.parser import extract_body_ir
+
+        extracted = extract_body_ir(raw_body_response)
+        return extracted.prose, None
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("process_body_response failed (fail-soft): %s", exc)
+        try:
+            from mind_runtime.semantic_ir.parser import extract_body_ir
+
+            return extract_body_ir(raw_body_response).prose, None
+        except Exception:  # noqa: BLE001
+            return raw_body_response, None
+
+
+def _record_body_ir_telemetry(handle: Any, result: Any) -> None:
+    """Record Body `<mr_ir>` outcome into TransientTraceJournal (fail-open)."""
+    journal = get_trace_journal()
+    if journal is None or handle is None:
+        return
+    try:
+        interaction_id = getattr(handle, "interaction_id", str(handle))
+        status = "STAGED" if getattr(result, "applied", False) else "NOOP"
+        if getattr(result, "parse_error", None):
+            status = "DEGRADED"
+        journal.record(
+            interaction_id=interaction_id,
+            stage="SEMANTIC_EXECUTION",
+            status=status,
+            occurred_at=datetime.now(UTC),
+            payload={
+                "mode": "body_semantic_ir",
+                "staged": bool(getattr(result, "applied", False)),
+                "affect_deltas": dict(getattr(result, "affect_deltas", ())),
+                "durable_unit_count": len(getattr(result, "durable_units", ())),
+                "dropped_ungrounded": int(getattr(result, "dropped_ungrounded", 0)),
+                "parse_error": getattr(result, "parse_error", None),
+            },
+            source_refs=(),
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ---------------------------------------------------------------------------

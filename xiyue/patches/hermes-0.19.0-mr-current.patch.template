@@ -86,7 +86,7 @@ __PATCH_CONTEXT_BLANK_1__
              finally:
                  unregister_gateway_notify(_approval_session_key)
                  # Cancel any pending clarify entries so blocked agent
-@@ -20963,6 +21031,29 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+@@ -20963,6 +21031,41 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 __PATCH_CONTEXT_BLANK_13__
              # Return final response, or a message if something went wrong
              final_response = result.get("final_response")
@@ -96,13 +96,25 @@ __PATCH_CONTEXT_BLANK_13__
 +                    _active_adapter = _mr_seam.get_mr_adapter() if _mr_seam else None
 +                    if _active_adapter is not None:
 +                        if final_response:
-+                            _active_adapter.commit_turn(_mr_handle)
-+                            if _mr_seam is not None and hasattr(_mr_seam, "on_turn_commit"):
-+                                _mr_seam.on_turn_commit(
-+                                    handle=_mr_handle,
-+                                    agent=agent,
-+                                    final_response=final_response,
++                            if _mr_seam is not None and hasattr(_mr_seam, "process_body_response"):
++                                final_response, _ = _mr_seam.process_body_response(
++                                    _active_adapter,
++                                    _mr_handle,
++                                    final_response,
 +                                )
++                            if _active_adapter.commit_turn(_mr_handle):
++                                if _mr_seam is not None and hasattr(_mr_seam, "on_turn_commit"):
++                                    _mr_seam.on_turn_commit(
++                                        handle=_mr_handle,
++                                        agent=agent,
++                                        final_response=final_response,
++                                    )
++                            else:
++                                if _mr_seam is not None and hasattr(_mr_seam, "on_turn_abort"):
++                                    _mr_seam.on_turn_abort(
++                                        handle=_mr_handle,
++                                        reason="commit_failed",
++                                    )
 +                        else:
 +                            _active_adapter.abort_turn(_mr_handle, reason="empty_response")
 +                            if _mr_seam is not None and hasattr(_mr_seam, "on_turn_abort"):
@@ -116,7 +128,7 @@ __PATCH_CONTEXT_BLANK_13__
 __PATCH_CONTEXT_BLANK_1__
              # Extract actual token counts from the agent instance used for this run
              _last_prompt_toks = 0
-@@ -22817,6 +22908,10 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool =
+@@ -22817,6 +22920,10 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool =
      atexit.register(remove_pid_file)
      atexit.register(release_gateway_runtime_lock)
 __PATCH_CONTEXT_BLANK_1__
