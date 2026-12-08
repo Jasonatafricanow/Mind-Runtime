@@ -33,13 +33,15 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from mind_runtime.binding_registry import BindingRegistry
@@ -61,9 +63,13 @@ from mind_runtime.expression.guards import (
     DeterministicExpressionGuardChain,
     ExpressionGuardConfig,
 )
+from mind_runtime.facts.persistence import SqliteFactBackend
 from mind_runtime.homeostasis.policy import (
     FixedSalienceThresholdConfig,
     SalienceThresholdPolicy,
+)
+from mind_runtime.host.interaction_quantification import (
+    compute_outer_interaction_quantification,
 )
 from mind_runtime.host.runtime_adapter import MindRuntimeHostAdapter
 from mind_runtime.host.xiyue_adapter import (
@@ -76,12 +82,37 @@ from mind_runtime.integrations.mr_mem_core_history import MrMemCoreHistory
 from mind_runtime.intents.engine import IntentRule
 from mind_runtime.intents.policy import ActionPolicyConfig, IntentPolicyRule
 from mind_runtime.persona_publication import PersonaConfigPublicationRepository
+from mind_runtime.pipeline.orchestrator import TurnOrchestrator
 from mind_runtime.runtime_binding import RuntimeBinding, RuntimeEnvironment
 from mind_runtime.semantic_ir.consumer import BodySemanticIRConsumer
 from mind_runtime.semantic_ir.parser import BODY_IR_INSTRUCTION, extract_body_ir
 from mind_runtime.shadow.runtime_loop import build_runtime_stack
 from mind_runtime.state.definitions import StateDefinitionRegistry
+from mind_runtime.state.persistence import (
+    SqliteCommitMarkerStore,
+    SqliteStateBackend,
+)
 from mind_runtime.surface.recipe import ALL_DECLARED_DYNAMICS_ROOTS
+from observation_window.binding import (
+    AssistantMessageSource,
+    CausalTraceStore,
+    ObservationContext,
+    RuntimeStatusProjection,
+    StateSurface,
+    TelemetrySource,
+)
+from observation_window.live_trace import OWLiveTraceSource
+from observation_window.transient_trace_journal import TransientTraceJournal
+from observation_window.web import LiveTraceCache
+from observation_window.web.api import (
+    build_router,
+    register_scoped_binding_error_handler,
+)
+from observation_window.web.wiring import (
+    OrchestratorLiveTraceSink,
+    build_dashboard_data_sources,
+    wire_live_trace_after_turn,
+)
 
 _logger = logging.getLogger("mind_runtime.host.http_server")
 _AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -191,14 +222,19 @@ def _default_decision_context_config(
     *, allow_mr_mem_projection: bool = False
 ) -> DecisionContextConfig:
     return DecisionContextConfig(
-        allowed_situation_facts=(),
+        allowed_situation_facts=(
+            "time.daypart",
+            "conversation_mode",
+            "recent_interaction_recency",
+            "schedule_norm_relevance",
+        ),
         affect_rules=_default_affect_rules(),
         persona_style_constraints=(("language", "zh-CN"), ("channel", "chat")),
         allowed_history_kinds=(
             ("memory.mr_mem_projection",) if allow_mr_mem_projection else ()
         ),
         max_history_items=4,
-        max_prior_expression_chars=32,
+        max_prior_expression_chars=240,
         max_item_chars=240,
         max_items=16,
         max_render_chars=2048,
@@ -407,6 +443,33 @@ class _UtcClock:
         return datetime.now(UTC)
 
 
+class _Closeable(Protocol):
+    def close(self) -> None: ...
+
+
+class _HttpAgentStatusProvider:
+    """Readiness projection for an active multi-agent HTTP slot."""
+
+    def projection(self) -> RuntimeStatusProjection:
+        return RuntimeStatusProjection(
+            status="READY",
+            summary_code="CORE_READY",
+            observed_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+
+
+@dataclass(frozen=True)
+class _SlotBundle:
+    adapter: XiyueMRAdapter
+    storage_dir: Path
+    persona_id: str
+    orchestrator: TurnOrchestrator
+    fact_backend: SqliteFactBackend
+    ow_sink: OrchestratorLiveTraceSink
+    ow_app: FastAPI
+    closeables: tuple[_Closeable, ...]
+
+
 def validate_agent_id(agent_id: str) -> str:
     """Validate and normalize an agent identifier (safe for filesystem paths)."""
     cleaned = agent_id.strip().lower()
@@ -417,13 +480,89 @@ def validate_agent_id(agent_id: str) -> str:
     return cleaned
 
 
+def _rewrite_ow_html(html: str, prefix: str) -> str:
+    """Adapt root-relative OW static/navigation/API links for mounted ``/ow/{agent_id}``."""
+    fetch_shim = (
+        "<script>"
+        "(function(){"
+        f"var p={json.dumps(prefix)};"
+        "var f=window.fetch;"
+        "if(typeof f==='function'){"
+        "window.fetch=function(u,o){"
+        "if(typeof u==='string'&&u.startsWith('/api/')){u=p+u;}"
+        "return f.call(this,u,o);"
+        "};}"
+        "})();"
+        "</script>"
+    )
+    rewritten = html.replace('href="/', f'href="{prefix}/').replace(
+        'src="/static/', f'src="{prefix}/static/'
+    )
+    if "<head>" in rewritten:
+        return rewritten.replace("<head>", f"<head>\n{fetch_shim}", 1)
+    return fetch_shim + rewritten
+
+
+async def _forward_to_ow_app(
+    ow_app: FastAPI,
+    request: Request,
+    subpath: str,
+    agent_id: str,
+) -> Response:
+    """Forward a read-only GET request into a slot's isolated OW sub-app."""
+    target_path = "/" + subpath.lstrip("/") if subpath else "/"
+    prefix = f"/ow/{agent_id}"
+    sub_scope = dict(request.scope)
+    sub_scope["path"] = target_path
+    sub_scope["raw_path"] = target_path.encode("utf-8")
+    sub_scope["root_path"] = f"{request.scope.get('root_path', '')}{prefix}"
+    for key in ("endpoint", "route", "path_params", "router"):
+        sub_scope.pop(key, None)
+
+    status_code = 500
+    raw_headers: list[tuple[bytes, bytes]] = []
+    body_chunks: list[bytes] = []
+
+    async def _receive() -> MutableMapping[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def _send(message: MutableMapping[str, Any]) -> None:
+        nonlocal status_code, raw_headers
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])
+            raw_headers = list(message.get("headers", ()))
+        elif message["type"] == "http.response.body":
+            chunk = message.get("body", b"")
+            if chunk:
+                body_chunks.append(bytes(chunk))
+
+    await ow_app(sub_scope, _receive, _send)
+    body = b"".join(body_chunks)
+
+    content_type = ""
+    for raw_key, raw_value in raw_headers:
+        if raw_key.decode("latin-1").lower() == "content-type":
+            content_type = raw_value.decode("latin-1").lower()
+            break
+    if content_type.startswith("text/html"):
+        body = _rewrite_ow_html(body.decode("utf-8"), prefix).encode("utf-8")
+
+    resp = Response(content=body, status_code=status_code)
+    for raw_key, raw_value in raw_headers:
+        key_str = raw_key.decode("latin-1")
+        if key_str.lower() == "content-length":
+            continue
+        resp.headers.append(key_str, raw_value.decode("latin-1"))
+    return resp
+
+
 class _AgentSlot:
     """Single-thread affinity wrapper for one agent's MR adapter + SQLite handles."""
 
     def __init__(
         self,
         agent_id: str,
-        builder: Callable[[], tuple[XiyueMRAdapter, Path, str]],
+        builder: Callable[[], _SlotBundle],
         *,
         turn_ttl_s: float = 120.0,
     ) -> None:
@@ -432,7 +571,15 @@ class _AgentSlot:
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix=f"mr-agent-{agent_id}"
         )
-        self.adapter, self.storage_dir, self.persona_id = self._executor.submit(builder).result()
+        bundle = self._executor.submit(builder).result()
+        self.adapter = bundle.adapter
+        self.storage_dir = bundle.storage_dir
+        self.persona_id = bundle.persona_id
+        self.orchestrator = bundle.orchestrator
+        self.fact_backend = bundle.fact_backend
+        self.ow_sink = bundle.ow_sink
+        self.ow_app = bundle.ow_app
+        self._closeables = bundle.closeables
         self.active_handle: MrTurnHandle | None = None
         self.active_expires_at: float = 0.0
 
@@ -460,15 +607,20 @@ class _AgentSlot:
         return stale.interaction_id
 
     def close(self) -> None:
-        def _abort_if_active() -> None:
+        def _abort_and_close() -> None:
             if self.active_handle is not None:
                 handle = self.active_handle
                 self.active_handle = None
                 self.active_expires_at = 0.0
                 self.adapter.abort_turn(handle, reason="server_shutdown")
+            for resource in self._closeables:
+                try:
+                    resource.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
         try:
-            self._executor.submit(_abort_if_active).result(timeout=5.0)
+            self._executor.submit(_abort_and_close).result(timeout=5.0)
         except Exception:  # noqa: BLE001
             pass
         self._executor.shutdown(wait=False)
@@ -545,6 +697,25 @@ class MultiAgentRuntimePool:
         with self._lock:
             return tuple(sorted(self._slots.keys()))
 
+    def available_agent_ids(self) -> tuple[str, ...]:
+        """Return active slots plus persisted agent directories under storage_root."""
+        discovered = set(self.agent_ids())
+        if self._storage_root.is_dir():
+            for child in self._storage_root.iterdir():
+                if not child.is_dir():
+                    continue
+                try:
+                    aid = validate_agent_id(child.name)
+                except ValueError:
+                    continue
+                if self._allowed_agents is not None and aid not in self._allowed_agents:
+                    continue
+                if (child / "cognition_state.sqlite").is_file() or (
+                    child / "facts.sqlite"
+                ).is_file():
+                    discovered.add(aid)
+        return tuple(sorted(discovered))
+
     def agent_status(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             return {
@@ -572,13 +743,15 @@ class MultiAgentRuntimePool:
         base = kayla_v0_profile()
         return PersonaProfile(persona_id=f"{agent_id}_v0", dimensions=base.dimensions)
 
-    def _build_adapter(self, agent_id: str) -> tuple[XiyueMRAdapter, Path, str]:
+    def _build_adapter(self, agent_id: str) -> _SlotBundle:
         agent_dir = self._storage_root / agent_id
         agent_dir.mkdir(parents=True, exist_ok=True)
         facts_db = agent_dir / "facts.sqlite"
         state_db = agent_dir / "cognition_state.sqlite"
         intent_db = agent_dir / "intents.sqlite"
         delivery_db = agent_dir / "delivery.sqlite"
+        trace_db = agent_dir / "observation_trace.sqlite"
+        telemetry_sink = TransientTraceJournal(trace_db)
 
         persona = self._persona_for(agent_id)
         scoped_user_id = f"{self._default_user_id}:{agent_id}"
@@ -626,6 +799,7 @@ class MultiAgentRuntimePool:
             definitions=self._definitions,
             decision_context_config=dc_cfg,
             homeostasis_gate=homeostasis_gate,
+            telemetry_sink=telemetry_sink,
             historical_context=history,
             slow_plasticity_window_size=self._slow_window,
             intent_rules=_default_intent_rules(),
@@ -650,7 +824,56 @@ class MultiAgentRuntimePool:
             semantic_ir_consumer=consumer,
             always_enabled=True,
         )
-        return adapter, agent_dir, published_persona.persona_id
+
+        ow_state_be = SqliteStateBackend(state_db, check_same_thread=False)
+        ow_fact_be = SqliteFactBackend(facts_db, check_same_thread=False)
+        ow_cm_be = SqliteCommitMarkerStore(state_db, check_same_thread=False)
+        ow_cache = LiveTraceCache(maxlen=200)
+        ow_live_source = OWLiveTraceSource()
+        ow_sink = OrchestratorLiveTraceSink(cache=ow_cache, live_source=ow_live_source)
+        ow_sources = build_dashboard_data_sources(
+            state_backend=ow_state_be,
+            fact_backend=ow_fact_be,
+            commit_markers=ow_cm_be,
+            sink=ow_sink,
+            cache=ow_cache,
+        )
+        ow_surface = StateSurface(
+            fast_dimensions=tuple(
+                dict.fromkeys(d.dimension for d in published_persona.dimensions)
+            ),
+            slow_dimensions=(),
+        )
+        ow_context = ObservationContext(
+            binding_scope_key=f"http:{agent_id}",
+            state_surface=ow_surface,
+            telemetry_source=TelemetrySource(db_path=trace_db),
+            assistant_message_source=AssistantMessageSource(db_path=None),
+            runtime_status_provider=_HttpAgentStatusProvider(),
+            facts_db=facts_db,
+            state_db=state_db,
+            causal_trace_store=CausalTraceStore(),
+        )
+        ow_app = FastAPI(
+            title=f"Mind-Runtime Observation Window ({agent_id})",
+            docs_url=None,
+            redoc_url=None,
+            openapi_url=None,
+        )
+        register_scoped_binding_error_handler(ow_app)
+        ow_app.include_router(build_router(ow_sources, ow_context))
+        ow_app.state.observation_context = ow_context
+
+        return _SlotBundle(
+            adapter=adapter,
+            storage_dir=agent_dir,
+            persona_id=published_persona.persona_id,
+            orchestrator=orchestrator,
+            fact_backend=ow_fact_be,
+            ow_sink=ow_sink,
+            ow_app=ow_app,
+            closeables=(ow_cm_be, ow_state_be, ow_fact_be),
+        )
 
 
 class BeginTurnPayload(BaseModel):
@@ -659,6 +882,7 @@ class BeginTurnPayload(BaseModel):
     channel: str = Field(default="default", min_length=1)
     session_id: str = Field(default="default")
     message_id: str = Field(default="")
+    occurred_at: datetime | None = None
 
 
 class CommitTurnPayload(BaseModel):
@@ -713,6 +937,15 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _check_auth(authorization)
+        if payload.occurred_at is not None:
+            if payload.occurred_at.tzinfo is None or payload.occurred_at.utcoffset() is None:
+                raise HTTPException(
+                    status_code=400, detail="occurred_at must include timezone info"
+                )
+            effective_occurred_at = payload.occurred_at.astimezone(UTC)
+        else:
+            effective_occurred_at = datetime.now(UTC)
+
         slot = _resolve_slot(payload.agent_id)
         effective_message_id = payload.message_id.strip() or f"srv-{uuid.uuid4().hex[:12]}"
 
@@ -725,7 +958,7 @@ def create_app(
                 channel=payload.channel,
                 session_id=payload.session_id,
                 message_id=effective_message_id,
-                occurred_at=datetime.now(UTC),
+                occurred_at=effective_occurred_at,
             )
             if h is not None:
                 slot.active_handle = h
@@ -793,6 +1026,18 @@ def create_app(
             )
             slot.adapter.guard_turn_prose(handle, ir_result.prose)
             committed = slot.adapter.commit_turn(handle)
+            if committed:
+                try:
+                    wire_live_trace_after_turn(
+                        slot.orchestrator, slot.ow_sink, handle.interaction_id
+                    )
+                except Exception as exc:  # noqa: BLE001 — fail-open OW observer
+                    _logger.warning(
+                        "OW live trace wiring failed (fail-open) agent=%s interaction=%s: %s",
+                        slot.agent_id,
+                        handle.interaction_id,
+                        exc,
+                    )
             return {
                 "ok": committed,
                 "agent_id": validate_agent_id(payload.agent_id),
@@ -837,6 +1082,70 @@ def create_app(
             return slot.adapter.abort_turn(handle, reason=payload.reason)
 
         return {"ok": slot.run(_do_abort)}
+
+    @app.get("/v1/agents/{agent_id}/interaction-quantification")
+    def get_interaction_quantification(
+        agent_id: str,
+        window_days: int = Query(default=7, ge=1, le=90),
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization)
+        slot = _resolve_slot(agent_id)
+        snapshot = slot.run(
+            lambda: compute_outer_interaction_quantification(
+                slot.fact_backend,
+                scope_id=slot.agent_id,
+                now=datetime.now(UTC),
+                window_days=window_days,
+            )
+        )
+        return {
+            "scope_id": snapshot.scope_id,
+            "interaction_count": snapshot.interaction_count,
+            "recent_activity_score": snapshot.recent_activity_score,
+            "dimensions": dict(snapshot.dimensions),
+            "observed_at": snapshot.observed_at,
+        }
+
+    @app.get("/ow")
+    def ow_index(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _check_auth(authorization)
+        active = set(pool.agent_ids())
+        return {
+            "read_only": True,
+            "agents": [
+                {
+                    "agent_id": aid,
+                    "active": aid in active,
+                    "panel_url": f"/ow/{aid}/",
+                    "overview_url": f"/ow/{aid}/api/overview",
+                    "states_url": f"/ow/{aid}/api/states",
+                    "turns_url": f"/ow/{aid}/api/turns",
+                }
+                for aid in pool.available_agent_ids()
+            ],
+        }
+
+    @app.get("/ow/{agent_id}")
+    async def ow_agent_root(
+        agent_id: str,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> Response:
+        _check_auth(authorization)
+        slot = _resolve_slot(agent_id)
+        return await _forward_to_ow_app(slot.ow_app, request, "", slot.agent_id)
+
+    @app.get("/ow/{agent_id}/{subpath:path}")
+    async def ow_agent_subpath(
+        agent_id: str,
+        subpath: str,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> Response:
+        _check_auth(authorization)
+        slot = _resolve_slot(agent_id)
+        return await _forward_to_ow_app(slot.ow_app, request, subpath, slot.agent_id)
 
     return app
 

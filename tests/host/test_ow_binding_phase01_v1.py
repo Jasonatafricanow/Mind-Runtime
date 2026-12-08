@@ -148,9 +148,7 @@ class TestStateSurfaceDescriptor:
             "agent.affect.excitement",
             "agent.affect.longing",
         )
-        assert surface.slow_dimensions == (
-            "agent.longitudinal.relationship_security",
-        )
+        assert surface.slow_dimensions == ()
         payload = surface.to_payload()
         assert payload["fast_dimensions"][0] == "agent.affect.irritation"
         # Descriptor carries canonical keys only — no localized strings.
