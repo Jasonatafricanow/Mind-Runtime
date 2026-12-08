@@ -113,7 +113,10 @@ from mind_runtime.contracts.scope import (
     WritePolicy,
 )
 from mind_runtime.contracts.situation import Situation
-from mind_runtime.contracts.slow_state import SlowStateProjection
+from mind_runtime.contracts.slow_state import (
+    OuterInteractionQuantification,
+    SlowStateProjection,
+)
 from mind_runtime.contracts.state import RuntimeState, StateDefinition, StateDomain, StateValueType
 from mind_runtime.contracts.surface import (
     DEFERRED_CONTROLS,
@@ -198,6 +201,7 @@ __all__ = [
     "WakeSignal",
     "Observation",
     "ObservationModality",
+    "OuterInteractionQuantification",
     "Ownership",
     "PatternMatchSummary",
     "PatternQuery",
