@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -707,4 +709,72 @@ def test_situation_closure_quantification_and_ow_live_isolation(tmp_path: Path) 
         assert client.get("/ow/kayla/api/turns").json()["turns"] == []
         assert client.get("/ow/kayla/api/states").json()["states"] == []
     finally:
+        pool.close()
+
+
+def test_cross_process_agent_directory_lock_returns_503_until_released(
+    tmp_path: Path,
+) -> None:
+    """Cross-process OS lock blocks same agent_id with 503 while leaving others 200."""
+    storage_root = tmp_path / "agents"
+    locked_dir = storage_root / "xiyue"
+    src_root = Path(__file__).resolve().parents[2] / "src"
+    env = dict(os.environ)
+    existing_py_path = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{src_root}{os.pathsep}{existing_py_path}" if existing_py_path else str(src_root)
+    )
+    holder_script = (
+        "import sys; "
+        "from mind_runtime.host.process_lock import AgentDirectoryLock; "
+        "lock = AgentDirectoryLock(sys.argv[1]); "
+        "print('LOCKED', flush=True); "
+        "sys.stdin.readline(); "
+        "lock.close(); "
+        "print('UNLOCKED', flush=True)"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder_script, str(locked_dir)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    pool = MultiAgentRuntimePool(storage_root=storage_root, default_user_id="user")
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        ready = proc.stdout.readline().strip()
+        assert ready == "LOCKED", proc.stderr.read() if proc.stderr is not None else ""
+
+        client = TestClient(create_app(pool))
+
+        blocked = client.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "hello while locked"},
+        )
+        assert blocked.status_code == 503
+        assert blocked.json()["detail"] == "agent_storage_locked_by_another_process"
+
+        other = client.post(
+            "/v1/turns/begin",
+            json={"agent_id": "other_agent", "message": "hello other"},
+        )
+        assert other.status_code == 200
+
+        proc.stdin.write("release\n")
+        proc.stdin.flush()
+        assert proc.stdout.readline().strip() == "UNLOCKED"
+        assert proc.wait(timeout=10) == 0
+        assert (locked_dir / ".host-slot.lock").is_file()
+
+        recovered = client.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "hello after release"},
+        )
+        assert recovered.status_code == 200
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
         pool.close()
