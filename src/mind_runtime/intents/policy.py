@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from mind_runtime.contracts import (
     ActionDecision,
@@ -49,10 +50,35 @@ class ActionPolicyConfig:
 
     rules: tuple[IntentPolicyRule, ...]
     proactive_cooldown: timedelta
+    quiet_hours_local: tuple[int, int] | None = None
+    timezone_name: str = "UTC"
+    max_unanswered_proactive: int | None = None
+    max_proactive_per_day: int | None = None
 
     def __post_init__(self) -> None:
         if self.proactive_cooldown < timedelta(0):
             raise ValueError("proactive_cooldown cannot be negative")
+        require_non_empty(self.timezone_name, "timezone_name")
+        ZoneInfo(self.timezone_name)
+        if self.quiet_hours_local is not None:
+            if len(self.quiet_hours_local) != 2:
+                raise ValueError("quiet_hours_local must be a (start_hour, end_hour) pair")
+            start_h, end_h = self.quiet_hours_local
+            if (
+                isinstance(start_h, bool)
+                or isinstance(end_h, bool)
+                or not isinstance(start_h, int)
+                or not isinstance(end_h, int)
+                or not (0 <= start_h <= 23 and 0 <= end_h <= 23)
+                or start_h == end_h
+            ):
+                raise ValueError("quiet_hours_local hours must be distinct ints in 0..23")
+        for field_name in ("max_unanswered_proactive", "max_proactive_per_day"):
+            limit = getattr(self, field_name)
+            if limit is not None and (
+                isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+            ):
+                raise ValueError(f"{field_name} must be a positive integer or None")
         seen: set[str] = set()
         for rule in self.rules:
             if rule.intent_kind in seen:
@@ -144,6 +170,14 @@ class DeterministicActionPolicy:
                 rule.action_type,
                 cooldown,
             )
+        proactive_guard = self._proactive_guard_reason(rule, facts, policy_input.clock)
+        if proactive_guard is not None:
+            return self._result(
+                policy_input,
+                ActionDecision.DEFER,
+                rule.action_type,
+                proactive_guard,
+            )
         media = self._media_reason(rule, facts)
         if media is not None:
             return self._result(
@@ -185,6 +219,41 @@ class DeterministicActionPolicy:
             return "malformed_last_proactive_at"
         if clock < last + self._config.proactive_cooldown:
             return "proactive_cooldown"
+        return None
+
+    def _proactive_guard_reason(
+        self, rule: IntentPolicyRule, facts: dict[str, str], clock: datetime
+    ) -> str | None:
+        if not rule.proactive:
+            return None
+        if self._config.quiet_hours_local is not None:
+            start_h, end_h = self._config.quiet_hours_local
+            local_hour = clock.astimezone(ZoneInfo(self._config.timezone_name)).hour
+            in_quiet = (
+                start_h <= local_hour < end_h
+                if start_h < end_h
+                else (local_hour >= start_h or local_hour < end_h)
+            )
+            if in_quiet:
+                return "quiet_hours"
+        if (
+            self._config.max_unanswered_proactive is not None
+            and "counter.unanswered_proactive_count" in facts
+        ):
+            raw = facts["counter.unanswered_proactive_count"]
+            if not raw.isdigit():
+                return "malformed_unanswered_proactive_count"
+            if int(raw) >= self._config.max_unanswered_proactive:
+                return "awaiting_user_reply"
+        if (
+            self._config.max_proactive_per_day is not None
+            and "counter.proactive_sent_today" in facts
+        ):
+            raw = facts["counter.proactive_sent_today"]
+            if not raw.isdigit():
+                return "malformed_proactive_sent_today"
+            if int(raw) >= self._config.max_proactive_per_day:
+                return "daily_proactive_limit"
         return None
 
     @staticmethod

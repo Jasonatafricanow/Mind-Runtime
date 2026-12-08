@@ -6,7 +6,7 @@ import json
 import os
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -618,7 +618,9 @@ def test_situation_closure_quantification_and_ow_live_isolation(tmp_path: Path) 
 
         # Aware occurred_at with microseconds returns 200 (no 503 float isolation false positive)
         # and injects the 4 qualitative situation facts into prompt_block.
-        now_with_us = datetime.now(UTC).replace(microsecond=654321).isoformat()
+        now_with_us = (datetime.now(UTC) - timedelta(seconds=1)).replace(
+            microsecond=654321
+        ).isoformat()
         b1 = client.post(
             "/v1/turns/begin",
             json={
