@@ -25,6 +25,7 @@ Isolation & safety guarantees:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import json
 import logging
@@ -38,7 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import Response
@@ -79,10 +80,15 @@ from mind_runtime.host.xiyue_adapter import (
 )
 from mind_runtime.integrations.mr_mem_core import MrMemClient
 from mind_runtime.integrations.mr_mem_core_history import MrMemCoreHistory
+from mind_runtime.integrations.mr_mem_host_seam import (
+    MrMemInProcessBinding,
+    is_mr_mem_available,
+)
 from mind_runtime.intents.engine import IntentRule
 from mind_runtime.intents.policy import ActionPolicyConfig, IntentPolicyRule
 from mind_runtime.persona_publication import PersonaConfigPublicationRepository
 from mind_runtime.pipeline.orchestrator import TurnOrchestrator
+from mind_runtime.pipeline.ports import HistoricalContextPort
 from mind_runtime.runtime_binding import RuntimeBinding, RuntimeEnvironment
 from mind_runtime.semantic_ir.consumer import BodySemanticIRConsumer
 from mind_runtime.semantic_ir.parser import BODY_IR_INSTRUCTION, extract_body_ir
@@ -117,6 +123,8 @@ from observation_window.web.wiring import (
 _logger = logging.getLogger("mind_runtime.host.http_server")
 _AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _T = TypeVar("_T")
+_STATIC_INSTRUCTION_SHA256 = hashlib.sha256(BODY_IR_INSTRUCTION.encode("utf-8")).hexdigest()[:16]
+MemoryMode = Literal["in_process", "http", "disabled"]
 
 
 def xiyue_v0_profile() -> PersonaProfile:
@@ -406,7 +414,7 @@ def _ensure_surface_persona_binding(
         },
     }
     publication = PersonaConfigPublicationRepository(agent_dir / "published")
-    binding_id = f"http-{agent_id}"
+    binding_id = f"http-{agent_id.replace('_', '-')}"[:64]
     env = RuntimeEnvironment.PRODUCTION
     registry_dir = agent_dir / "registry"
     registry = BindingRegistry(registry_dir)
@@ -467,6 +475,7 @@ class _SlotBundle:
     fact_backend: SqliteFactBackend
     ow_sink: OrchestratorLiveTraceSink
     ow_app: FastAPI
+    mr_mem_binding: MrMemInProcessBinding | None
     closeables: tuple[_Closeable, ...]
 
 
@@ -579,6 +588,7 @@ class _AgentSlot:
         self.fact_backend = bundle.fact_backend
         self.ow_sink = bundle.ow_sink
         self.ow_app = bundle.ow_app
+        self.mr_mem_binding = bundle.mr_mem_binding
         self._closeables = bundle.closeables
         self.active_handle: MrTurnHandle | None = None
         self.active_expires_at: float = 0.0
@@ -637,6 +647,7 @@ class MultiAgentRuntimePool:
         persona_by_agent: Mapping[str, PersonaProfile] | None = None,
         mr_mem_url: str | None = None,
         mr_mem_token_env: str | None = None,
+        mr_mem_in_process: bool | None = None,
         decision_context_config: DecisionContextConfig | None = None,
         definitions: StateDefinitionRegistry | None = None,
         slow_plasticity_window_size: int | None = None,
@@ -652,15 +663,19 @@ class MultiAgentRuntimePool:
         }
         self._mr_mem_url = mr_mem_url.strip() if mr_mem_url else None
         self._mr_mem_token_env = mr_mem_token_env
+        self._memory_mode: MemoryMode = self._resolve_memory_mode(
+            mr_mem_url=self._mr_mem_url,
+            mr_mem_in_process=mr_mem_in_process,
+        )
         self._dc_config = decision_context_config
         if (
-            self._mr_mem_url is not None
+            self._memory_mode != "disabled"
             and self._dc_config is not None
             and "memory.mr_mem_projection" not in self._dc_config.allowed_history_kinds
         ):
             raise ValueError(
                 "DecisionContextConfig must explicitly allow 'memory.mr_mem_projection' "
-                "when mr_mem_url is configured (fail-closed)"
+                "when MR-Mem is enabled (fail-closed)"
             )
         self._definitions = definitions or _default_state_definitions()
         self._slow_window = slow_plasticity_window_size
@@ -692,6 +707,35 @@ class MultiAgentRuntimePool:
                 )
                 self._slots[aid] = slot
             return slot
+
+    @staticmethod
+    def _resolve_memory_mode(
+        *,
+        mr_mem_url: str | None,
+        mr_mem_in_process: bool | None,
+    ) -> MemoryMode:
+        if mr_mem_url is not None:
+            return "http"
+        requested = mr_mem_in_process
+        if requested is None:
+            raw_env = os.environ.get("MR_MEM_IN_PROCESS", "").strip().lower()
+            if raw_env in {"0", "false", "no", "off"}:
+                requested = False
+            elif raw_env in {"1", "true", "yes", "on"}:
+                requested = True
+        if requested is False:
+            return "disabled"
+        if is_mr_mem_available():
+            return "in_process"
+        if requested is True:
+            raise RuntimeError(
+                "mr_mem_in_process=True requires mr_mem.integrations.host_seam to be installed"
+            )
+        return "disabled"
+
+    @property
+    def memory_mode(self) -> MemoryMode:
+        return self._memory_mode
 
     def agent_ids(self) -> tuple[str, ...]:
         with self._lock:
@@ -756,31 +800,6 @@ class MultiAgentRuntimePool:
         persona = self._persona_for(agent_id)
         scoped_user_id = f"{self._default_user_id}:{agent_id}"
 
-        mr_mem: MrMemClient | None = None
-        history = None
-        if self._mr_mem_url:
-            mr_mem = MrMemClient(
-                self._mr_mem_url,
-                user_id=scoped_user_id,
-                token_env=self._mr_mem_token_env,
-            )
-            history = MrMemCoreHistory(mr_mem)
-            dc_cfg = self._dc_config or _default_decision_context_config(
-                allow_mr_mem_projection=True
-            )
-        else:
-            dc_cfg = self._dc_config or _default_decision_context_config(
-                allow_mr_mem_projection=False
-            )
-
-        homeostasis_gate = SalienceThresholdPolicy(
-            config=FixedSalienceThresholdConfig(
-                salience_floor_fast_apply=0.7,
-                salience_floor_slow_accept=0.6,
-                confidence_floor_slow=0.8,
-            )
-        )
-
         publication, binding_registry, binding_id, binding_env, published_persona = (
             _ensure_surface_persona_binding(
                 agent_dir=agent_dir,
@@ -789,30 +808,74 @@ class MultiAgentRuntimePool:
             )
         )
 
-        orchestrator, _bridge = build_runtime_stack(
-            clock=_UtcClock(),
-            facts_db=facts_db,
-            state_db=state_db,
-            origin_runtime_id=agent_id,
-            user_id=scoped_user_id,
-            persona=published_persona,
-            definitions=self._definitions,
-            decision_context_config=dc_cfg,
-            homeostasis_gate=homeostasis_gate,
-            telemetry_sink=telemetry_sink,
-            historical_context=history,
-            slow_plasticity_window_size=self._slow_window,
-            intent_rules=_default_intent_rules(),
-            action_policy_config=_default_action_policy_config(),
-            policy_resources=("text_message",),
-            intent_db=intent_db,
-            delivery_db=delivery_db,
-            expression_guard=_default_expression_guard(),
-            persona_publication=publication,
-            surface_binding_registry=binding_registry,
-            surface_binding_id=binding_id,
-            surface_binding_environment=binding_env,
-        )
+        ow_fact_be = SqliteFactBackend(facts_db, check_same_thread=False)
+        mr_mem: MrMemClient | None = None
+        mr_mem_binding: MrMemInProcessBinding | None = None
+        history: HistoricalContextPort | None = None
+        try:
+            if self._memory_mode == "http" and self._mr_mem_url:
+                mr_mem = MrMemClient(
+                    self._mr_mem_url,
+                    user_id=scoped_user_id,
+                    token_env=self._mr_mem_token_env,
+                )
+                history = MrMemCoreHistory(mr_mem)
+                dc_cfg = self._dc_config or _default_decision_context_config(
+                    allow_mr_mem_projection=True
+                )
+            elif self._memory_mode == "in_process":
+                mr_mem_binding = MrMemInProcessBinding(
+                    db_path=agent_dir / "mr_mem.sqlite",
+                    fact_backend=ow_fact_be,
+                    agent_id=agent_id,
+                    user_id=scoped_user_id,
+                )
+                history = mr_mem_binding.history_provider()
+                dc_cfg = self._dc_config or _default_decision_context_config(
+                    allow_mr_mem_projection=True
+                )
+            else:
+                dc_cfg = self._dc_config or _default_decision_context_config(
+                    allow_mr_mem_projection=False
+                )
+
+            homeostasis_gate = SalienceThresholdPolicy(
+                config=FixedSalienceThresholdConfig(
+                    salience_floor_fast_apply=0.7,
+                    salience_floor_slow_accept=0.6,
+                    confidence_floor_slow=0.8,
+                )
+            )
+
+            orchestrator, _bridge = build_runtime_stack(
+                clock=_UtcClock(),
+                facts_db=facts_db,
+                state_db=state_db,
+                origin_runtime_id=agent_id,
+                user_id=scoped_user_id,
+                persona=published_persona,
+                definitions=self._definitions,
+                decision_context_config=dc_cfg,
+                homeostasis_gate=homeostasis_gate,
+                telemetry_sink=telemetry_sink,
+                historical_context=history,
+                slow_plasticity_window_size=self._slow_window,
+                intent_rules=_default_intent_rules(),
+                action_policy_config=_default_action_policy_config(),
+                policy_resources=("text_message",),
+                intent_db=intent_db,
+                delivery_db=delivery_db,
+                expression_guard=_default_expression_guard(),
+                persona_publication=publication,
+                surface_binding_registry=binding_registry,
+                surface_binding_id=binding_id,
+                surface_binding_environment=binding_env,
+            )
+        except Exception:
+            if mr_mem_binding is not None:
+                mr_mem_binding.close()
+            ow_fact_be.close()
+            raise
         consumer = BodySemanticIRConsumer(orchestrator=orchestrator)
         port = MindRuntimeHostAdapter(orchestrator=orchestrator)
         adapter = XiyueMRAdapter(
@@ -826,7 +889,6 @@ class MultiAgentRuntimePool:
         )
 
         ow_state_be = SqliteStateBackend(state_db, check_same_thread=False)
-        ow_fact_be = SqliteFactBackend(facts_db, check_same_thread=False)
         ow_cm_be = SqliteCommitMarkerStore(state_db, check_same_thread=False)
         ow_cache = LiveTraceCache(maxlen=200)
         ow_live_source = OWLiveTraceSource()
@@ -864,6 +926,11 @@ class MultiAgentRuntimePool:
         ow_app.include_router(build_router(ow_sources, ow_context))
         ow_app.state.observation_context = ow_context
 
+        closeables: tuple[_Closeable, ...] = (
+            (mr_mem_binding, ow_cm_be, ow_state_be, ow_fact_be)
+            if mr_mem_binding is not None
+            else (ow_cm_be, ow_state_be, ow_fact_be)
+        )
         return _SlotBundle(
             adapter=adapter,
             storage_dir=agent_dir,
@@ -872,7 +939,8 @@ class MultiAgentRuntimePool:
             fact_backend=ow_fact_be,
             ow_sink=ow_sink,
             ow_app=ow_app,
-            closeables=(ow_cm_be, ow_state_be, ow_fact_be),
+            mr_mem_binding=mr_mem_binding,
+            closeables=closeables,
         )
 
 
@@ -929,6 +997,18 @@ def create_app(
             "agents": list(pool.agent_ids()),
             "agent_status": pool.agent_status(),
             "body_semantic_ir": True,
+            "memory_mode": pool.memory_mode,
+        }
+
+    @app.get("/v1/prompt-contract")
+    def prompt_contract(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization)
+        return {
+            "schema_version": "semantic_ir_v1",
+            "static_system_instruction": BODY_IR_INSTRUCTION,
+            "static_instruction_sha256": _STATIC_INSTRUCTION_SHA256,
         }
 
     @app.post("/v1/turns/begin")
@@ -972,7 +1052,7 @@ def create_app(
         if handle is None:
             raise HTTPException(status_code=503, detail="begin_turn_failed")
 
-        rendered = render_bounded_context(handle.bounded_context)
+        rendered = render_bounded_context(handle.bounded_context) or ""
         prompt_block = (
             f"{rendered}\n\n{BODY_IR_INSTRUCTION}" if rendered else BODY_IR_INSTRUCTION
         )
@@ -982,6 +1062,9 @@ def create_app(
             "interaction_id": handle.interaction_id,
             "turn_id": handle.turn_id,
             "prompt_block": prompt_block,
+            "static_system_instruction": BODY_IR_INSTRUCTION,
+            "static_instruction_sha256": _STATIC_INSTRUCTION_SHA256,
+            "turn_context_block": rendered,
         }
 
     @app.post("/v1/turns/commit")
@@ -1003,6 +1086,7 @@ def create_app(
                     "applied": False,
                     "affect_deltas": {},
                     "durable_units": [],
+                    "memory_receipts": [],
                 }
             handle = slot.active_handle
             if handle is None or handle.interaction_id != payload.interaction_id:
@@ -1014,6 +1098,7 @@ def create_app(
                     "applied": False,
                     "affect_deltas": {},
                     "durable_units": [],
+                    "memory_receipts": [],
                 }
             slot.active_handle = None
             slot.active_expires_at = 0.0
@@ -1023,10 +1108,28 @@ def create_app(
             ir_result = slot.adapter.apply_body_semantic_ir(
                 handle,
                 payload.raw_body_response,
+                occurred_at=handle.occurred_at,
             )
-            slot.adapter.guard_turn_prose(handle, ir_result.prose)
+            guard_ok = slot.adapter.guard_turn_prose(handle, ir_result.prose)
             committed = slot.adapter.commit_turn(handle)
+            memory_receipts: list[dict[str, Any]] = []
             if committed:
+                if guard_ok and slot.mr_mem_binding is not None and ir_result.durable_units:
+                    try:
+                        memory_receipts = slot.mr_mem_binding.commit_durable_units(
+                            interaction_id=handle.interaction_id,
+                            session_id=handle.session_id,
+                            occurred_at=handle.occurred_at or datetime.now(UTC),
+                            durable_units=ir_result.durable_units,
+                        )
+                    except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
+                        _logger.warning(
+                            "MR-Mem in-process commit failed (fail-soft) agent=%s "
+                            "interaction=%s: %s",
+                            slot.agent_id,
+                            handle.interaction_id,
+                            exc,
+                        )
                 try:
                     wire_live_trace_after_turn(
                         slot.orchestrator, slot.ow_sink, handle.interaction_id
@@ -1056,6 +1159,7 @@ def create_app(
                     }
                     for u in ir_result.durable_units
                 ],
+                "memory_receipts": memory_receipts,
                 "dropped_ungrounded": ir_result.dropped_ungrounded,
                 "parse_error": ir_result.parse_error,
             }

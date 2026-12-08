@@ -144,6 +144,7 @@ class MrTurnHandle:
     channel: str
     bounded_context: object | None = None
     session_id: str = ""
+    occurred_at: datetime | None = None
 
 
 class XiyueMRAdapter:
@@ -196,11 +197,12 @@ class XiyueMRAdapter:
         _mr_thread_trace("BEGIN_TURN_ENTRY", self, interaction_id="")
         try:
             interaction_id = _interaction_id(channel, session_id, message_id)
+            effective_occurred_at = (occurred_at or datetime.now(UTC)).astimezone(UTC)
             request = HostTurnRequest(
                 interaction_id=interaction_id,
                 runtime_id=self._runtime_id,
                 scope=self._scope,
-                occurred_at=occurred_at or datetime.now(UTC),
+                occurred_at=effective_occurred_at,
                 user_message=message,
                 channel=channel,
                 session_id=session_id,
@@ -219,6 +221,7 @@ class XiyueMRAdapter:
                 channel=channel,
                 bounded_context=bounded,
                 session_id=session_id,
+                occurred_at=effective_occurred_at,
             )
         except Exception as exc:  # noqa: BLE001 — fail-soft boundary
             _logger.warning("MR begin_turn exception (fail-soft): %s", exc)

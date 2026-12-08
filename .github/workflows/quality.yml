@@ -83,9 +83,10 @@ jobs:
       - name: Install paired current MR-Mem core
         run: >-
           python -m pip install
-          "mr-mem[aml] @ git+https://github.com/Jasonatafricanow/MR-Mem.git@d28bcd2c0d7c674c94401829d0316d3786591663"
+          "mr-mem[aml] @ git+https://github.com/Jasonatafricanow/MR-Mem.git@0ba9c1c05bcf6fdc89cecce9baf0ce0d3a424518"
       - name: Verify core contract and native delivery without external models
         run: >-
           python -m pytest tests/host/test_mr_mem_core.py
           tests/host/test_mr_mem_core_history.py tests/host/test_mr_mem_delivery.py
+          tests/host/test_mr_mem_in_process_loop.py
           xiyue/tests/test_current_mr_mem_core.py -q
