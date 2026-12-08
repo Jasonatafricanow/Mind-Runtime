@@ -90,7 +90,6 @@ from mind_runtime.shadow.source_bridge import (
     SourceRecord,
 )
 from mind_runtime.situation.builder import SituationBuilder
-from mind_runtime.slow_plasticity.writer import SlowPlasticityWriter
 from mind_runtime.state.definitions import StateDefinitionRegistry
 from mind_runtime.state.persistence import (
     CommitMarkerStore,
@@ -367,16 +366,12 @@ def build_runtime_stack(
             conversation_idle_window=situation._idle_window,
             interaction_recent_window=situation._recent_window,
         )
-    # Reuse ONE state backend instance for both the orchestrator canonical
-    # state and the slow-plasticity writer, so slow-state commits are
-    # transactional with canonical state (ADR-0017 "one transaction").
+    # Online turns no longer mount the C10 SlowPlasticityWriter: slow numeric
+    # state is retained solely as an outer-layer shallow interaction readout
+    # (one-way for frontend / Habitat / observation_window) and must not be
+    # overwritten in-turn or fed back into online DecisionContext.
+    _ = slow_plasticity_window_size
     slow_plasticity_writer = None
-    if slow_plasticity_window_size is not None and slow_plasticity_window_size > 0:
-        slow_plasticity_writer = SlowPlasticityWriter(
-            backend=state_backend,
-            runtime_id=origin_runtime_id,
-            window_size=int(slow_plasticity_window_size),
-        )
     # C10/D4 authority: persist the manifest-bound state definitions so the
     # host runtime does not run on an empty registry. The certified registry
     # includes the agent.longitudinal.* accumulators (e.g.

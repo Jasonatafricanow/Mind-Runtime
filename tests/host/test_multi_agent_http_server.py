@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from datetime import UTC, datetime
@@ -17,6 +18,42 @@ from mind_runtime.contracts import RuntimeState, Scope, ScopeDomain, SyncFields
 from mind_runtime.expression.context import DecisionContextConfig
 from mind_runtime.host.http_server import MultiAgentRuntimePool, create_app
 from mind_runtime.state.persistence import SqliteStateBackend
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_home_and_mr_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Isolate tests from machine-local ~/.hermes bindings and MR_* env vars."""
+    from mind_runtime import binding_registry_composition, runtime_binding
+
+    isolated_home = tmp_path / "_isolated_home"
+    isolated_home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(isolated_home))
+    monkeypatch.setenv("USERPROFILE", str(isolated_home))
+    for key in list(os.environ):
+        if key.startswith("MR_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(
+        runtime_binding,
+        "DEFAULT_PRODUCTION_ROOT",
+        isolated_home / ".hermes" / "profiles" / "xiyue" / "runtime",
+    )
+    monkeypatch.setattr(
+        runtime_binding,
+        "DEFAULT_LAB_ROOT",
+        isolated_home / ".mind-runtime" / "lab",
+    )
+    monkeypatch.setattr(
+        binding_registry_composition,
+        "DEFAULT_PRODUCTION_REGISTRY_ROOT",
+        isolated_home / ".mind-runtime" / "registry",
+    )
+    monkeypatch.setattr(
+        binding_registry_composition,
+        "DEFAULT_LAB_REGISTRY_ROOT",
+        isolated_home / ".mind-runtime" / "lab" / "registry",
+    )
 
 
 def _wrap(prose: str, units: list[dict[str, object]]) -> str:
@@ -40,8 +77,9 @@ def _latest_states(db_path: Path) -> dict[str, tuple[int, object]]:
 class _FakeMrMemServer:
     """Minimal MR-Mem /search server returning a fixed fact for delivery verification."""
 
-    def __init__(self, fact: str) -> None:
+    def __init__(self, fact: str, *, mem_id: str = "mem-1") -> None:
         self.fact = fact
+        self.mem_id = mem_id
         self.searches: list[dict[str, Any]] = []
         parent = self
 
@@ -54,7 +92,7 @@ class _FakeMrMemServer:
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 if self.path == "/search":
                     parent.searches.append(body)
-                    resp = {"data": [{"id": "mem-1", "content": parent.fact}]}
+                    resp = {"data": [{"id": parent.mem_id, "content": parent.fact}]}
                     encoded = json.dumps(resp).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -262,6 +300,44 @@ def test_admitted_mr_mem_history_reaches_body_prompt_block(tmp_path: Path) -> No
     finally:
         pool_on.close()
         pool_off.close()
+        srv.close()
+
+
+def test_real_mr_mem_semantic_hash_id_and_natural_language_content_returns_200(
+    tmp_path: Path,
+) -> None:
+    """E2E HTTP regression: real MR-Mem semantic-<64hex> id + floats/words/timestamp returns 200."""
+    hex64 = "a" * 64
+    real_id = f"line:semantic-{hex64}"
+    content = (
+        "2026-12-08T09:30:00Z Total was 63.02 (fee 19.95) on Python 3.12; "
+        "user mentioned curiosity, initiative, and anger during the discussion."
+    )
+    srv = _FakeMrMemServer(content, mem_id=real_id)
+    pool = MultiAgentRuntimePool(
+        storage_root=tmp_path / "mrmem_real_hash",
+        default_user_id="user",
+        mr_mem_url=srv.url,
+    )
+    try:
+        client = TestClient(create_app(pool))
+        resp = client.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "Remember the 63.02 order and Python 3.12 note?",
+                "channel": "weixin",
+                "session_id": "s-mrmem-real",
+                "message_id": "m-real-1",
+            },
+        )
+        assert resp.status_code == 200
+        prompt_block = resp.json()["prompt_block"]
+        assert content in prompt_block
+        assert f"semantic-{hex64}" not in prompt_block
+        assert "history_1" in prompt_block
+    finally:
+        pool.close()
         srv.close()
 
 

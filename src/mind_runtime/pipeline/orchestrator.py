@@ -1372,12 +1372,9 @@ class TurnOrchestrator:
             scope=turn.interaction.scope,
             action_type=permission.action_type,
         )
-        # C10-C1: read authoritative slow-state from SQLite.  Scope is the
-        # AGENT scope (per ADR-0017 / _derive_slow_scope).  Empty tuple
-        # when no registered slow dimensions are present (production D11S
-        # config has zero agent.slow.* definitions).
-        slow_scope = self._derive_slow_scope(turn)
-        slow_state_records = self._read_slow_state_records(slow_scope)
+        # Slow numeric state is retained as a one-way outer-layer readout for
+        # frontend / Habitat / observation_window only and must not be queried
+        # or fed into online DecisionContext compilation.
         compiler_mode = "LEGACY"
         if hasattr(self.decision_context_compiler, "_config"):
             compiler_mode = getattr(self.decision_context_compiler._config, "mode", "LEGACY")
@@ -1395,7 +1392,7 @@ class TurnOrchestrator:
             prior_expression=previous,
             attempt=0,
             rewrite_reason_codes=(),
-            slow_state_records=slow_state_records,
+            slow_state_records=(),
             state_definitions=self._definitions,
             accepted_appraisals=transition_result.accepted_appraisals,
             surface=getattr(turn, "surface", None),

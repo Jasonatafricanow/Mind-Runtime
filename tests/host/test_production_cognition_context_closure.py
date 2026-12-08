@@ -102,21 +102,15 @@ def test_production_composition_consumes_persisted_slow_state_in_host_context(
         for item in context.expression_context
         if item.kind.value == "internal_state" and item.key.startswith("slow_")
     ]
-    assert len(slow_items) == 1
-    assert slow_items[0].key == "slow_agent.longitudinal.relationship_security"
-    assert slow_items[0].value == "0.8"
-    assert slow_items[0].source_refs == (
-        "slow",
-        "slow-relationship-security-v3",
-        "v3",
-    )
+    assert slow_items == []
+    assert context.slow_state_projection_refs == ()
 
     rendered = orchestrator.context_renderer.render(context)
-    assert "slow_agent.longitudinal.relationship_security: 0.8" in rendered.text
+    assert "slow_state" not in rendered.text
+    assert "relationship_security" not in rendered.text
     assert handle.bounded_context is not None
-    assert "slow_agent.longitudinal.relationship_security" in (
-        handle.bounded_context.emotional_state
-    )
+    assert "slow_state" not in handle.bounded_context.emotional_state
+    assert "relationship_security" not in handle.bounded_context.emotional_state
     assert adapter.abort_turn(handle)
 
     restarted_adapter = default_adapter(binding=binding, **composition)
@@ -132,8 +126,11 @@ def test_production_composition_consumes_persisted_slow_state_in_host_context(
     assert restarted_handle is not None
     restarted_context = restarted_orchestrator.decision_context
     assert restarted_context is not None
-    assert any(
-        item.key == "slow_agent.longitudinal.relationship_security"
-        and item.kind.value == "internal_state"
+    assert restarted_context.slow_state_projection_refs == ()
+    assert not any(
+        item.key.startswith("slow_") and item.kind.value == "internal_state"
         for item in restarted_context.expression_context
     )
+    restarted_rendered = restarted_orchestrator.context_renderer.render(restarted_context)
+    assert "slow_state" not in restarted_rendered.text
+    assert "relationship_security" not in restarted_rendered.text
