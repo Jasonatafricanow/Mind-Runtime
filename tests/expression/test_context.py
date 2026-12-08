@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -808,4 +809,103 @@ def test_legacy_and_surface_v1_render_exclude_slow_state_and_relationship_securi
     assert "slow_state" not in surface_rendered.text
     assert "relationship_security" not in surface_rendered.text
     assert "0.82" not in surface_rendered.text
+
+
+def test_outer_interaction_quantification_and_ow_read_compatibility(
+    tmp_path: Path,
+) -> None:
+    """OuterInteractionQuantification is immutable and OW slow-state readouts stay compatible."""
+    from mind_runtime.contracts import (
+        OuterInteractionQuantification,
+        RuntimeState,
+        Scope,
+        ScopeDomain,
+        SyncFields,
+    )
+    from mind_runtime.facts.persistence import SqliteFactBackend
+    from mind_runtime.host.runtime_adapter import _bounded_context
+    from mind_runtime.state.definitions import StateDefinitionRegistry
+    from mind_runtime.state.longitudinal import register_longitudinal_definition
+    from mind_runtime.state.persistence import SqliteStateBackend
+    from observation_window.query_service import ObservationQueryService
+    from observation_window.web.api import _group_latest_states
+
+    slow_dim = "agent.longitudinal.relationship_security"
+    agent_scope = Scope(domain=ScopeDomain.AGENT, agent_id="persona-1", persona_id="persona-1")
+    slow_record = RuntimeState(
+        state_id="slow-legacy-1",
+        scope=agent_scope,
+        dimension=slow_dim,
+        value=0.73,
+        status="active",
+        valid_from=NOW,
+        valid_until=None,
+        relevant_until=None,
+        last_observed_at=NOW,
+        evidence_refs=("ev-slow-1",),
+        transition_refs=(),
+        updated_at=NOW,
+        origin_runtime_id="runtime-1",
+        version=1,
+        sync=SyncFields(agent_scope, "runtime-1", "slow-legacy-1", 1, "idem-slow-1"),
+    )
+
+    state_db = tmp_path / "cognition_state.sqlite"
+    facts_db = tmp_path / "facts.sqlite"
+    registry = StateDefinitionRegistry()
+    register_longitudinal_definition(registry, key=slow_dim)
+    backend = SqliteStateBackend(state_db)
+    for defn in registry.all():
+        backend.save_definition(defn)
+    backend.save_state(slow_record)
+
+    # HostDecisionContext never embeds slow_state numeric strings.
+    legacy_input = replace(
+        make_compiler_input(),
+        slow_state_records=(slow_record,),
+        state_definitions=registry,
+        mode="LEGACY",
+    )
+    legacy_ctx, _ = make_compiler(mode="LEGACY").compile(legacy_input)
+
+    class _DummyOrch:
+        decision_context = legacy_ctx
+        decision_context_compiler = None
+        context_renderer = None
+
+    bounded = _bounded_context(_DummyOrch())  # type: ignore[arg-type]
+    assert bounded is not None
+    assert "slow_state:" not in bounded.emotional_state
+    assert "0.73" not in bounded.emotional_state
+
+    # Outer-layer read-only quantification contract is frozen/immutable.
+    snap = OuterInteractionQuantification(
+        scope_id="persona-1",
+        interaction_count=5,
+        recent_activity_score=0.6,
+        dimensions=((slow_dim, 0.73),),
+    )
+    assert snap.interaction_count == 5
+    with pytest.raises(AttributeError):
+        snap.interaction_count = 6  # type: ignore[misc]
+
+    # observation_window slow-state slots remain read-only compatible.
+    fact_backend = SqliteFactBackend(facts_db)
+    try:
+        query = ObservationQueryService(state_backend=backend, fact_backend=fact_backend)
+        raw_states = query.list_current_states()
+        grouped = {
+            s["dimension"]: s for s in _group_latest_states(raw_states, slow_dimensions=(slow_dim,))
+        }
+        assert grouped[slow_dim]["category"] == "slow"
+        assert grouped[slow_dim]["value"] == 0.73
+        empty_grouped = {
+            s["dimension"]: s for s in _group_latest_states([], slow_dimensions=(slow_dim,))
+        }
+        assert empty_grouped[slow_dim]["category"] == "slow"
+        assert empty_grouped[slow_dim]["status"] == "not established"
+        assert empty_grouped[slow_dim]["value"] is None
+    finally:
+        fact_backend.close()
+        backend.close()
 

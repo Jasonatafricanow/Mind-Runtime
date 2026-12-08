@@ -184,33 +184,6 @@ def _to_turn_status(state: TurnState) -> HostTurnStatus:
     return HostTurnStatus.FAILED
 
 
-def _step_slow_state_summary(dctx) -> str | None:
-    """Render the MR slow-state projection into a prompt-safe one-liner.
-
-    C2 forwarding (STEP 2-B): the MR DecisionContext.expression_context already
-    carries authoritative slow-state items (kind=INTERNAL_STATE, key prefix
-    ``slow_``), e.g. ``slow_agent.longitudinal.relationship_security = 0.8``.
-    We surface those verbatim (no numeric reinterpretation). Returns None when
-    no slow-state item is present.
-    """
-    try:
-        from mind_runtime.contracts.expression import ExpressionContextKind
-
-        items = dctx.expression_context or ()
-        slow = [
-            it
-            for it in items
-            if it.kind is ExpressionContextKind.INTERNAL_STATE and it.key.startswith("slow_")
-        ]
-        if not slow:
-            return None
-        parts = [f"{it.key} = {it.value}" for it in slow]
-        return "; ".join(parts)
-    except Exception as exc:  # noqa: BLE001 — fail-soft, never break the Host
-        _logger.warning("slow_state_summary failed: %s", exc)
-        return None
-
-
 def _bounded_context(orchestrator: TurnOrchestrator) -> HostDecisionContext | None:
     """Build a HostDecisionContext from the orchestrator's current state.
 
