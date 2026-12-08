@@ -38,6 +38,8 @@ jobs:
         run: |
           python -c "import fastapi, uvicorn, psutil, dateutil"
           python -c "import mind_runtime; import observation_window.web.api; import observation_window.web.server"
+          mind-runtime-server --help > /dev/null
+          mind-runtime-ow --help > /dev/null
 
   tests:
     runs-on: ubuntu-latest

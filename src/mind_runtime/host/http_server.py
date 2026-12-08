@@ -86,6 +86,10 @@ from mind_runtime.host.interaction_quantification import (
     compute_outer_interaction_quantification,
 )
 from mind_runtime.host.proactive_ledger import ProactiveDeliveryLedger
+from mind_runtime.host.process_lock import (
+    AgentDirectoryLock,
+    AgentDirectoryLockedError,
+)
 from mind_runtime.host.runtime_adapter import MindRuntimeHostAdapter
 from mind_runtime.host.xiyue_adapter import (
     MrTurnHandle,
@@ -866,7 +870,11 @@ class _AgentSlot:
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix=f"mr-agent-{agent_id}"
         )
-        bundle = self._executor.submit(builder).result()
+        try:
+            bundle = self._executor.submit(builder).result()
+        except Exception:
+            self._executor.shutdown(wait=False)
+            raise
         self.adapter = bundle.adapter
         self.storage_dir = bundle.storage_dir
         self.persona_id = bundle.persona_id
@@ -1086,45 +1094,50 @@ class MultiAgentRuntimePool:
     def _build_adapter(self, agent_id: str) -> _SlotBundle:
         agent_dir = self._storage_root / agent_id
         agent_dir.mkdir(parents=True, exist_ok=True)
-        facts_db = agent_dir / "facts.sqlite"
-        state_db = agent_dir / "cognition_state.sqlite"
-        intent_db = agent_dir / "intents.sqlite"
-        delivery_db = agent_dir / "delivery.sqlite"
-        trace_db = agent_dir / "observation_trace.sqlite"
-        telemetry_sink = TransientTraceJournal(trace_db)
+        dir_lock = AgentDirectoryLock(agent_dir)
+        ow_fact_be: SqliteFactBackend | None = None
+        proactive_ledger: ProactiveDeliveryLedger | None = None
+        mr_mem_binding: MrMemInProcessBinding | None = None
+        ow_state_be: SqliteStateBackend | None = None
+        ow_cm_be: SqliteCommitMarkerStore | None = None
+        try:
+            facts_db = agent_dir / "facts.sqlite"
+            state_db = agent_dir / "cognition_state.sqlite"
+            intent_db = agent_dir / "intents.sqlite"
+            delivery_db = agent_dir / "delivery.sqlite"
+            trace_db = agent_dir / "observation_trace.sqlite"
+            telemetry_sink = TransientTraceJournal(trace_db)
 
-        persona = self._persona_for(agent_id)
-        scoped_user_id = f"{self._default_user_id}:{agent_id}"
+            persona = self._persona_for(agent_id)
+            scoped_user_id = f"{self._default_user_id}:{agent_id}"
 
-        publication, binding_registry, binding_id, binding_env, published_persona = (
-            _ensure_surface_persona_binding(
-                agent_dir=agent_dir,
-                agent_id=agent_id,
-                persona=persona,
-            )
-        )
-
-        ow_fact_be = SqliteFactBackend(facts_db, check_same_thread=False)
-        proactive_ledger = ProactiveDeliveryLedger(delivery_db, check_same_thread=False)
-        slot_clock = _SlotClock()
-        user_scope = Scope(domain=ScopeDomain.USER, user_id=scoped_user_id)
-        effective_intent_rules = self._intent_rules or _default_intent_rules()
-        effective_policy_cfg = self._action_policy_config or _default_action_policy_config()
-        policy_resources = tuple(
-            dict.fromkeys(
-                (
-                    "text_message",
-                    "proactive_message",
-                    "proactive_question",
-                    "proactive_share",
-                    *(r.action_type for r in effective_policy_cfg.rules),
+            publication, binding_registry, binding_id, binding_env, published_persona = (
+                _ensure_surface_persona_binding(
+                    agent_dir=agent_dir,
+                    agent_id=agent_id,
+                    persona=persona,
                 )
             )
-        )
-        mr_mem: MrMemClient | None = None
-        mr_mem_binding: MrMemInProcessBinding | None = None
-        history: HistoricalContextPort | None = None
-        try:
+
+            ow_fact_be = SqliteFactBackend(facts_db, check_same_thread=False)
+            proactive_ledger = ProactiveDeliveryLedger(delivery_db, check_same_thread=False)
+            slot_clock = _SlotClock()
+            user_scope = Scope(domain=ScopeDomain.USER, user_id=scoped_user_id)
+            effective_intent_rules = self._intent_rules or _default_intent_rules()
+            effective_policy_cfg = self._action_policy_config or _default_action_policy_config()
+            policy_resources = tuple(
+                dict.fromkeys(
+                    (
+                        "text_message",
+                        "proactive_message",
+                        "proactive_question",
+                        "proactive_share",
+                        *(r.action_type for r in effective_policy_cfg.rules),
+                    )
+                )
+            )
+            mr_mem: MrMemClient | None = None
+            history: HistoricalContextPort | None = None
             if self._memory_mode == "http" and self._mr_mem_url:
                 mr_mem = MrMemClient(
                     self._mr_mem_url,
@@ -1183,122 +1196,140 @@ class MultiAgentRuntimePool:
                 surface_binding_id=binding_id,
                 surface_binding_environment=binding_env,
             )
-        except Exception:
-            if mr_mem_binding is not None:
-                mr_mem_binding.close()
-            proactive_ledger.close()
-            ow_fact_be.close()
-            raise
 
-        tick_components = getattr(orchestrator, "cognitive_tick_components", None)
-        assert isinstance(tick_components, dict)
-        ticker = tick_components["ticker"]
-        intent_lifecycle = tick_components["lifecycle"]
-        assert isinstance(ticker, CognitiveTicker)
-        assert isinstance(intent_lifecycle, IntentLifecycleService)
+            tick_components = getattr(orchestrator, "cognitive_tick_components", None)
+            assert isinstance(tick_components, dict)
+            ticker = tick_components["ticker"]
+            intent_lifecycle = tick_components["lifecycle"]
+            assert isinstance(ticker, CognitiveTicker)
+            assert isinstance(intent_lifecycle, IntentLifecycleService)
 
-        # Partition inbound turn rules vs autonomous proactive tick rules so
-        # inbound `respond` never shadows proactive wakes during ticks and
-        # proactive rules never hijack inbound user turns.
-        proactive_kinds = {r.intent_kind for r in effective_policy_cfg.rules if r.proactive}
-        proactive_rules = tuple(r for r in effective_intent_rules if r.kind in proactive_kinds)
-        turn_rules = tuple(r for r in effective_intent_rules if r.kind not in proactive_kinds)
-        if proactive_rules:
-            proactive_engine = DeterministicIntentEngine(proactive_rules, agent_id)
-            ticker._intent_engine = proactive_engine
-            tick_components["engine"] = proactive_engine
-        if turn_rules:
-            orchestrator.intent_engine = DeterministicIntentEngine(turn_rules, agent_id)
+            # Partition inbound turn rules vs autonomous proactive tick rules so
+            # inbound `respond` never shadows proactive wakes during ticks and
+            # proactive rules never hijack inbound user turns.
+            proactive_kinds = {r.intent_kind for r in effective_policy_cfg.rules if r.proactive}
+            proactive_rules = tuple(
+                r for r in effective_intent_rules if r.kind in proactive_kinds
+            )
+            turn_rules = tuple(r for r in effective_intent_rules if r.kind not in proactive_kinds)
+            if proactive_rules:
+                proactive_engine = DeterministicIntentEngine(proactive_rules, agent_id)
+                ticker._intent_engine = proactive_engine
+                tick_components["engine"] = proactive_engine
+            if turn_rules:
+                orchestrator.intent_engine = DeterministicIntentEngine(turn_rules, agent_id)
 
-        def _has_active_turn() -> bool:
-            slot_ref = self._slots.get(agent_id)
-            return slot_ref is not None and slot_ref.active_handle is not None
+            def _has_active_turn() -> bool:
+                slot_ref = self._slots.get(agent_id)
+                return slot_ref is not None and slot_ref.active_handle is not None
 
-        ticker._fact_reader = _CompositePolicyFactReader(
-            base_reader=observation_fact_reader(orchestrator),
-            ledger=proactive_ledger,
-            fact_backend=ow_fact_be,
-            is_active_turn=_has_active_turn,
-            clock=slot_clock,
-            timezone_name=effective_policy_cfg.timezone_name,
-        )
-        context_preparer = tick_components.get("context_preparer")
-        if context_preparer is not None and hasattr(context_preparer, "_previous_expression"):
-            context_preparer._previous_expression = _LedgerPreviousExpressionPort(
-                proactive_ledger, agent_id
+            ticker._fact_reader = _CompositePolicyFactReader(
+                base_reader=observation_fact_reader(orchestrator),
+                ledger=proactive_ledger,
+                fact_backend=ow_fact_be,
+                is_active_turn=_has_active_turn,
+                clock=slot_clock,
+                timezone_name=effective_policy_cfg.timezone_name,
+            )
+            context_preparer = tick_components.get("context_preparer")
+            if context_preparer is not None and hasattr(context_preparer, "_previous_expression"):
+                context_preparer._previous_expression = _LedgerPreviousExpressionPort(
+                    proactive_ledger, agent_id
+                )
+
+            consumer = BodySemanticIRConsumer(orchestrator=orchestrator)
+            port = MindRuntimeHostAdapter(orchestrator=orchestrator)
+            adapter = XiyueMRAdapter(
+                port,
+                runtime_id=agent_id,
+                user_id=scoped_user_id,
+                persona_id=published_persona.persona_id,
+                memory=mr_mem,
+                semantic_ir_consumer=consumer,
+                always_enabled=True,
             )
 
-        consumer = BodySemanticIRConsumer(orchestrator=orchestrator)
-        port = MindRuntimeHostAdapter(orchestrator=orchestrator)
-        adapter = XiyueMRAdapter(
-            port,
-            runtime_id=agent_id,
-            user_id=scoped_user_id,
-            persona_id=published_persona.persona_id,
-            memory=mr_mem,
-            semantic_ir_consumer=consumer,
-            always_enabled=True,
-        )
+            ow_state_be = SqliteStateBackend(state_db, check_same_thread=False)
+            ow_cm_be = SqliteCommitMarkerStore(state_db, check_same_thread=False)
+            ow_cache = LiveTraceCache(maxlen=200)
+            ow_live_source = OWLiveTraceSource()
+            ow_sink = OrchestratorLiveTraceSink(cache=ow_cache, live_source=ow_live_source)
+            ow_sources = build_dashboard_data_sources(
+                state_backend=ow_state_be,
+                fact_backend=ow_fact_be,
+                commit_markers=ow_cm_be,
+                sink=ow_sink,
+                cache=ow_cache,
+            )
+            ow_surface = StateSurface(
+                fast_dimensions=tuple(
+                    dict.fromkeys(d.dimension for d in published_persona.dimensions)
+                ),
+                slow_dimensions=(),
+            )
+            ow_context = ObservationContext(
+                binding_scope_key=f"http:{agent_id}",
+                state_surface=ow_surface,
+                telemetry_source=TelemetrySource(db_path=trace_db),
+                assistant_message_source=AssistantMessageSource(db_path=None),
+                runtime_status_provider=_HttpAgentStatusProvider(),
+                facts_db=facts_db,
+                state_db=state_db,
+                causal_trace_store=CausalTraceStore(),
+            )
+            ow_app = FastAPI(
+                title=f"Mind-Runtime Observation Window ({agent_id})",
+                docs_url=None,
+                redoc_url=None,
+                openapi_url=None,
+            )
+            register_scoped_binding_error_handler(ow_app)
+            ow_app.include_router(build_router(ow_sources, ow_context))
+            ow_app.state.observation_context = ow_context
 
-        ow_state_be = SqliteStateBackend(state_db, check_same_thread=False)
-        ow_cm_be = SqliteCommitMarkerStore(state_db, check_same_thread=False)
-        ow_cache = LiveTraceCache(maxlen=200)
-        ow_live_source = OWLiveTraceSource()
-        ow_sink = OrchestratorLiveTraceSink(cache=ow_cache, live_source=ow_live_source)
-        ow_sources = build_dashboard_data_sources(
-            state_backend=ow_state_be,
-            fact_backend=ow_fact_be,
-            commit_markers=ow_cm_be,
-            sink=ow_sink,
-            cache=ow_cache,
-        )
-        ow_surface = StateSurface(
-            fast_dimensions=tuple(
-                dict.fromkeys(d.dimension for d in published_persona.dimensions)
-            ),
-            slow_dimensions=(),
-        )
-        ow_context = ObservationContext(
-            binding_scope_key=f"http:{agent_id}",
-            state_surface=ow_surface,
-            telemetry_source=TelemetrySource(db_path=trace_db),
-            assistant_message_source=AssistantMessageSource(db_path=None),
-            runtime_status_provider=_HttpAgentStatusProvider(),
-            facts_db=facts_db,
-            state_db=state_db,
-            causal_trace_store=CausalTraceStore(),
-        )
-        ow_app = FastAPI(
-            title=f"Mind-Runtime Observation Window ({agent_id})",
-            docs_url=None,
-            redoc_url=None,
-            openapi_url=None,
-        )
-        register_scoped_binding_error_handler(ow_app)
-        ow_app.include_router(build_router(ow_sources, ow_context))
-        ow_app.state.observation_context = ow_context
-
-        closeables: tuple[_Closeable, ...] = (
-            (mr_mem_binding, proactive_ledger, ow_cm_be, ow_state_be, ow_fact_be)
-            if mr_mem_binding is not None
-            else (proactive_ledger, ow_cm_be, ow_state_be, ow_fact_be)
-        )
-        return _SlotBundle(
-            adapter=adapter,
-            storage_dir=agent_dir,
-            persona_id=published_persona.persona_id,
-            orchestrator=orchestrator,
-            fact_backend=ow_fact_be,
-            ow_sink=ow_sink,
-            ow_app=ow_app,
-            mr_mem_binding=mr_mem_binding,
-            clock=slot_clock,
-            user_scope=user_scope,
-            proactive_ledger=proactive_ledger,
-            ticker=ticker,
-            intent_lifecycle=intent_lifecycle,
-            closeables=closeables,
-        )
+            closeables: tuple[_Closeable, ...] = (
+                (
+                    mr_mem_binding,
+                    proactive_ledger,
+                    ow_cm_be,
+                    ow_state_be,
+                    ow_fact_be,
+                    dir_lock,
+                )
+                if mr_mem_binding is not None
+                else (proactive_ledger, ow_cm_be, ow_state_be, ow_fact_be, dir_lock)
+            )
+            return _SlotBundle(
+                adapter=adapter,
+                storage_dir=agent_dir,
+                persona_id=published_persona.persona_id,
+                orchestrator=orchestrator,
+                fact_backend=ow_fact_be,
+                ow_sink=ow_sink,
+                ow_app=ow_app,
+                mr_mem_binding=mr_mem_binding,
+                clock=slot_clock,
+                user_scope=user_scope,
+                proactive_ledger=proactive_ledger,
+                ticker=ticker,
+                intent_lifecycle=intent_lifecycle,
+                closeables=closeables,
+            )
+        except Exception:
+            for resource in (
+                mr_mem_binding,
+                proactive_ledger,
+                ow_cm_be,
+                ow_state_be,
+                ow_fact_be,
+                dir_lock,
+            ):
+                if resource is not None:
+                    try:
+                        resource.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            raise
 
 
 class BeginTurnPayload(BaseModel):
@@ -1389,6 +1420,11 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc)) from None
         except OverflowError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from None
+        except AgentDirectoryLockedError:
+            raise HTTPException(
+                status_code=503,
+                detail="agent_storage_locked_by_another_process",
+            ) from None
 
     @app.get("/health")
     def health() -> dict[str, Any]:
