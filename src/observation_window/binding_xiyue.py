@@ -60,7 +60,7 @@ XIYUE_STATE_SURFACE = StateSurface(
         "agent.affect.excitement",
         "agent.affect.longing",
     ),
-    slow_dimensions=("agent.longitudinal.relationship_security",),
+    slow_dimensions=(),
 )
 
 _STATUS_OK = ("READY", "CORE_READY")

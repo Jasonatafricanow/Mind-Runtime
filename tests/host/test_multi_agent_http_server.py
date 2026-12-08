@@ -597,3 +597,112 @@ def test_malformed_mr_ir_still_returns_clean_prose_and_abort_works(tmp_path: Pat
     ).json()
     assert ab["ok"] is True
     pool.close()
+
+
+def test_situation_closure_quantification_and_ow_live_isolation(tmp_path: Path) -> None:
+    """Situation facts + occurred_at + read-only quantification + isolated live OW panel."""
+    pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", default_user_id="user")
+    try:
+        client = TestClient(create_app(pool))
+
+        # Naive occurred_at must be rejected with 400 (no timezone).
+        bad = client.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "早上好呀",
+                "occurred_at": "2026-12-08T08:30:00.123456",
+            },
+        )
+        assert bad.status_code == 400
+
+        # Aware occurred_at with microseconds returns 200 (no 503 float isolation false positive)
+        # and injects the 4 qualitative situation facts into prompt_block.
+        now_with_us = datetime.now(UTC).replace(microsecond=654321).isoformat()
+        b1 = client.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "今天开会好累，晚点我们一起吃饭吧。",
+                "channel": "chat",
+                "session_id": "s-ow",
+                "message_id": "m-ow-1",
+                "occurred_at": now_with_us,
+            },
+        )
+        assert b1.status_code == 200
+        body1 = b1.json()
+        prompt_block = body1["prompt_block"]
+        for fact_key in (
+            "time.daypart",
+            "conversation_mode",
+            "recent_interaction_recency",
+            "schedule_norm_relevance",
+        ):
+            assert fact_key in prompt_block
+
+        c1 = client.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": body1["interaction_id"],
+                "raw_body_response": _wrap(
+                    "辛苦啦，晚上想吃什么我陪你去。",
+                    [
+                        {
+                            "quote": "今天开会好累，晚点我们一起吃饭吧",
+                            "kind": "interpersonal",
+                            "status": "settled",
+                            "durable": False,
+                            "summary": "用户加班后邀约晚饭",
+                            "relational_signal": {
+                                "polarity": "warm",
+                                "intensity": "high",
+                                "facet": "closeness",
+                            },
+                        }
+                    ],
+                ),
+            },
+        )
+        assert c1.status_code == 200 and c1.json()["ok"] is True
+
+        # Read-only OuterInteractionQuantification increments for xiyue, zero for kayla.
+        q_xiyue = client.get("/v1/agents/xiyue/interaction-quantification")
+        q_kayla = client.get("/v1/agents/kayla/interaction-quantification")
+        assert q_xiyue.status_code == 200 and q_kayla.status_code == 200
+        qx = q_xiyue.json()
+        qk = q_kayla.json()
+        assert qx["scope_id"] == "xiyue"
+        assert qx["interaction_count"] == 1
+        assert 0.0 < qx["recent_activity_score"] <= 1.0
+        assert qx["dimensions"]["interactions_24h"] == 1.0
+        assert qk["interaction_count"] == 0 and qk["recent_activity_score"] == 0.0
+
+        # Live OW index, HTML panel, overview, states, turns, and causal trace on real DB.
+        ow_idx = client.get("/ow")
+        assert ow_idx.status_code == 200
+        by_id = {entry["agent_id"]: entry for entry in ow_idx.json()["agents"]}
+        assert by_id["xiyue"]["panel_url"] == "/ow/xiyue/"
+        assert by_id["xiyue"]["overview_url"] == "/ow/xiyue/api/overview"
+
+        assert client.get("/ow/xiyue/").status_code == 200
+        overview = client.get("/ow/xiyue/api/overview").json()
+        assert overview["state_surface"]["slow_dimensions"] == []
+        assert overview["turn_count"] == 1
+
+        states_x = client.get("/ow/xiyue/api/states").json()["states"]
+        assert any(s["dimension"] == "agent.affect.excitement" for s in states_x)
+        turns_x = client.get("/ow/xiyue/api/turns").json()["turns"]
+        assert any(t["interaction_id"] == body1["interaction_id"] for t in turns_x)
+
+        causal = client.get(f"/ow/xiyue/api/turns/{body1['interaction_id']}/causal")
+        assert causal.status_code == 200
+        assert causal.json()["turn_id"] == body1["interaction_id"]
+        assert causal.json()["human_trace"] is not None
+
+        # Cross-agent OW isolation: kayla sees none of xiyue's turns or mutated states.
+        assert client.get("/ow/kayla/api/turns").json()["turns"] == []
+        assert client.get("/ow/kayla/api/states").json()["states"] == []
+    finally:
+        pool.close()
