@@ -46,12 +46,25 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from mind_runtime.binding_registry import BindingRegistry
+from mind_runtime.cognition.tick import (
+    CognitiveTicker,
+    PolicyFactReader,
+    observation_fact_reader,
+)
 from mind_runtime.contracts import (
     AffectiveDimensionProfile,
+    ExpressionDisposition,
+    HostTurnStatus,
+    IntentStatus,
+    PreviousExpression,
+    Scope,
+    ScopeDomain,
     StateDefinition,
     StateDomain,
     StateValueType,
+    WakeSignal,
 )
+from mind_runtime.contracts.emotional_transition import EmotionalTransitionResult
 from mind_runtime.contracts.intent import ReconsiderationPolicy
 from mind_runtime.dynamics.kayla_v0 import kayla_v0_profile
 from mind_runtime.dynamics.persona import PersonaProfile
@@ -72,6 +85,7 @@ from mind_runtime.homeostasis.policy import (
 from mind_runtime.host.interaction_quantification import (
     compute_outer_interaction_quantification,
 )
+from mind_runtime.host.proactive_ledger import ProactiveDeliveryLedger
 from mind_runtime.host.runtime_adapter import MindRuntimeHostAdapter
 from mind_runtime.host.xiyue_adapter import (
     MrTurnHandle,
@@ -84,7 +98,8 @@ from mind_runtime.integrations.mr_mem_host_seam import (
     MrMemInProcessBinding,
     is_mr_mem_available,
 )
-from mind_runtime.intents.engine import IntentRule
+from mind_runtime.intents.engine import DeterministicIntentEngine, IntentRule
+from mind_runtime.intents.lifecycle import IntentLifecycleService
 from mind_runtime.intents.policy import ActionPolicyConfig, IntentPolicyRule
 from mind_runtime.persona_publication import PersonaConfigPublicationRepository
 from mind_runtime.pipeline.orchestrator import TurnOrchestrator
@@ -134,12 +149,78 @@ def xiyue_v0_profile() -> PersonaProfile:
         dimensions=(
             AffectiveDimensionProfile(
                 dimension="agent.affect.longing",
-                initial_value=0.35,
-                baseline=0.35,
+                initial_value=0.32,
+                baseline=0.62,
                 floor=0.0,
                 ceiling=1.0,
-                sensitivity=0.88,
+                sensitivity=0.85,
+                recovery_rate=0.06,
+                growth_profile=(),
+                coupling_profile=(),
+            ),
+            AffectiveDimensionProfile(
+                dimension="agent.affect.closeness_craving",
+                initial_value=0.30,
+                baseline=0.45,
+                floor=0.0,
+                ceiling=1.0,
+                sensitivity=0.75,
                 recovery_rate=0.08,
+                growth_profile=(),
+                coupling_profile=(),
+            ),
+            AffectiveDimensionProfile(
+                dimension="agent.affect.curiosity",
+                initial_value=0.22,
+                baseline=0.22,
+                floor=0.0,
+                ceiling=1.0,
+                sensitivity=0.85,
+                recovery_rate=0.06,
+                growth_profile=(),
+                coupling_profile=(),
+            ),
+            AffectiveDimensionProfile(
+                dimension="agent.affect.sharing_urge",
+                initial_value=0.20,
+                baseline=0.20,
+                floor=0.0,
+                ceiling=1.0,
+                sensitivity=0.80,
+                recovery_rate=0.07,
+                growth_profile=(),
+                coupling_profile=(),
+            ),
+            AffectiveDimensionProfile(
+                dimension="agent.affect.sadness",
+                initial_value=0.12,
+                baseline=0.12,
+                floor=0.0,
+                ceiling=1.0,
+                sensitivity=0.75,
+                recovery_rate=0.09,
+                growth_profile=(),
+                coupling_profile=(),
+            ),
+            AffectiveDimensionProfile(
+                dimension="agent.affect.anger",
+                initial_value=0.10,
+                baseline=0.10,
+                floor=0.0,
+                ceiling=1.0,
+                sensitivity=0.55,
+                recovery_rate=0.14,
+                growth_profile=(),
+                coupling_profile=(),
+            ),
+            AffectiveDimensionProfile(
+                dimension="agent.affect.diligence_pressure",
+                initial_value=0.25,
+                baseline=0.25,
+                floor=0.0,
+                ceiling=1.0,
+                sensitivity=0.65,
+                recovery_rate=0.10,
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -223,6 +304,36 @@ def _default_affect_rules() -> tuple[AffectExpressionRule, ...]:
             ),
             priority=4,
         ),
+        AffectExpressionRule(
+            dimension="agent.affect.curiosity",
+            output_key="affect_inquiry_tone",
+            bands=(
+                AffectBand(upper_bound=0.30, label="settled_and_unhurried"),
+                AffectBand(upper_bound=0.55, label="inquisitive_and_open"),
+                AffectBand(upper_bound=1.0, label="keenly_inquisitive"),
+            ),
+            priority=5,
+        ),
+        AffectExpressionRule(
+            dimension="agent.affect.sharing_urge",
+            output_key="affect_expression_tone",
+            bands=(
+                AffectBand(upper_bound=0.30, label="quiet_and_receptive"),
+                AffectBand(upper_bound=0.55, label="open_and_conversational"),
+                AffectBand(upper_bound=1.0, label="forthcoming_and_vivid"),
+            ),
+            priority=6,
+        ),
+        AffectExpressionRule(
+            dimension="agent.affect.sadness",
+            output_key="affect_heaviness_tone",
+            bands=(
+                AffectBand(upper_bound=0.25, label="light_and_steady"),
+                AffectBand(upper_bound=0.55, label="reflective_and_soft"),
+                AffectBand(upper_bound=1.0, label="subdued_and_tender"),
+            ),
+            priority=7,
+        ),
     )
 
 
@@ -276,6 +387,45 @@ def _default_intent_rules() -> tuple[IntentRule, ...]:
             expires_after=timedelta(hours=4),
             reconsideration_policy=ReconsiderationPolicy.ON_DUE,
         ),
+        IntentRule(
+            rule_id="proactive-contact",
+            kind="reach_out",
+            base_strength=0.10,
+            dimension_weights=(),
+            event_kind=None,
+            event_bonus=0.0,
+            minimum_strength=0.52,
+            due_at_attribute=None,
+            expires_after=None,
+            reconsideration_policy=ReconsiderationPolicy.ON_CONTEXT_CHANGE,
+            surface_control_weights=(("contact_seeking", 1.0),),
+        ),
+        IntentRule(
+            rule_id="proactive-inquiry",
+            kind="proactive_inquiry",
+            base_strength=0.05,
+            dimension_weights=(("agent.affect.curiosity", 1.0),),
+            event_kind=None,
+            event_bonus=0.0,
+            minimum_strength=0.45,
+            due_at_attribute=None,
+            expires_after=None,
+            reconsideration_policy=ReconsiderationPolicy.ON_CONTEXT_CHANGE,
+            minimum_initiative=0.22,
+        ),
+        IntentRule(
+            rule_id="proactive-share",
+            kind="spontaneous_share",
+            base_strength=0.05,
+            dimension_weights=(("agent.affect.sharing_urge", 1.0),),
+            event_kind=None,
+            event_bonus=0.0,
+            minimum_strength=0.40,
+            due_at_attribute=None,
+            expires_after=None,
+            reconsideration_policy=ReconsiderationPolicy.ON_CONTEXT_CHANGE,
+            minimum_initiative=0.22,
+        ),
     )
 
 
@@ -300,8 +450,39 @@ def _default_action_policy_config() -> ActionPolicyConfig:
                 media_limit=None,
                 required_resource=None,
             ),
+            IntentPolicyRule(
+                intent_kind="reach_out",
+                action_type="proactive_message",
+                proactive=True,
+                interrupts_active_conversation=True,
+                media_counter_fact=None,
+                media_limit=None,
+                required_resource=None,
+            ),
+            IntentPolicyRule(
+                intent_kind="proactive_inquiry",
+                action_type="proactive_question",
+                proactive=True,
+                interrupts_active_conversation=True,
+                media_counter_fact=None,
+                media_limit=None,
+                required_resource=None,
+            ),
+            IntentPolicyRule(
+                intent_kind="spontaneous_share",
+                action_type="proactive_share",
+                proactive=True,
+                interrupts_active_conversation=True,
+                media_counter_fact=None,
+                media_limit=None,
+                required_resource=None,
+            ),
         ),
-        proactive_cooldown=timedelta(minutes=30),
+        proactive_cooldown=timedelta(minutes=180),
+        quiet_hours_local=(23, 8),
+        timezone_name=os.environ.get("MR_USER_TZ", "Asia/Shanghai"),
+        max_unanswered_proactive=1,
+        max_proactive_per_day=2,
     )
 
 
@@ -310,7 +491,16 @@ def _default_expression_guard() -> DeterministicExpressionGuardChain:
         config=ExpressionGuardConfig(
             prefix_length=8,
             transport_markers=("【助手】",),
-            banned_openings=("刚忙完", "刚闲下来", "刚闲了", "忙完了没", "在干嘛"),
+            banned_openings=(
+                "刚忙完",
+                "刚闲下来",
+                "刚闲了",
+                "忙完了没",
+                "在干嘛",
+                "好久不见",
+                "最近怎么样",
+                "打扰一下",
+            ),
             temporal_rules=(),
         )
     )
@@ -360,7 +550,7 @@ def _ensure_surface_persona_binding(
             "attachment_approach": 0.65,
             "confrontation_readiness": 0.35,
             "expressive_restraint": 0.35,
-            "expressive_warmth_bias": 0.72,
+            "expressive_warmth_bias": 0.84,
         }
         if is_xiyue
         else {
@@ -446,13 +636,77 @@ def _ensure_surface_persona_binding(
     return publication, registry, binding_id, env, resolved_persona
 
 
-class _UtcClock:
+class _SlotClock:
+    """Controllable UTC clock per agent slot (defaults to wall-clock UTC)."""
+
+    def __init__(self) -> None:
+        self._override: datetime | None = None
+
+    def set(self, at: datetime | None) -> None:
+        self._override = at.astimezone(UTC) if at is not None else None
+
     def now(self) -> datetime:
+        if self._override is not None:
+            return self._override
         return datetime.now(UTC)
 
 
 class _Closeable(Protocol):
     def close(self) -> None: ...
+
+
+class _CompositePolicyFactReader:
+    """Combines admitted observation facts with durable proactive delivery ledger facts."""
+
+    def __init__(
+        self,
+        *,
+        base_reader: PolicyFactReader,
+        ledger: ProactiveDeliveryLedger,
+        fact_backend: SqliteFactBackend,
+        is_active_turn: Callable[[], bool],
+        clock: _SlotClock,
+        timezone_name: str,
+    ) -> None:
+        self._base_reader = base_reader
+        self._ledger = ledger
+        self._fact_backend = fact_backend
+        self._is_active_turn = is_active_turn
+        self._clock = clock
+        self._timezone_name = timezone_name
+
+    def facts(self, scope: Scope) -> tuple[tuple[str, str], ...]:
+        merged: dict[str, str] = dict(self._base_reader.facts(scope))
+        for key, value in self._ledger.policy_facts(
+            fact_backend=self._fact_backend,
+            active_turn=self._is_active_turn(),
+            now=self._clock.now(),
+            timezone_name=self._timezone_name,
+        ):
+            merged[key] = value
+        return tuple(sorted(merged.items()))
+
+
+class _LedgerPreviousExpressionPort:
+    """Read-only PreviousExpressionPort backed by ProactiveDeliveryLedger."""
+
+    def __init__(self, ledger: ProactiveDeliveryLedger, runtime_id: str) -> None:
+        self._ledger = ledger
+        self._runtime_id = runtime_id
+
+    def previous(self, *, scope: Scope, action_type: str) -> PreviousExpression | None:
+        return self._ledger.latest_previous_expression(
+            scope=scope,
+            origin_runtime_id=self._runtime_id,
+            action_type=action_type,
+        )
+
+
+@dataclass
+class _PendingProactiveTurn:
+    wake: WakeSignal
+    transition_result: EmotionalTransitionResult | None = None
+    clean_prose: str = ""
 
 
 class _HttpAgentStatusProvider:
@@ -476,6 +730,11 @@ class _SlotBundle:
     ow_sink: OrchestratorLiveTraceSink
     ow_app: FastAPI
     mr_mem_binding: MrMemInProcessBinding | None
+    clock: _SlotClock
+    user_scope: Scope
+    proactive_ledger: ProactiveDeliveryLedger
+    ticker: CognitiveTicker
+    intent_lifecycle: IntentLifecycleService
     closeables: tuple[_Closeable, ...]
 
 
@@ -489,18 +748,45 @@ def validate_agent_id(agent_id: str) -> str:
     return cleaned
 
 
+def _require_aware_utc(value: datetime, field_name: str) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise HTTPException(
+            status_code=400, detail=f"{field_name} must include timezone info"
+        )
+    return value.astimezone(UTC)
+
+
 def _rewrite_ow_html(html: str, prefix: str) -> str:
     """Adapt root-relative OW static/navigation/API links for mounted ``/ow/{agent_id}``."""
-    fetch_shim = (
+    nav_shim = (
         "<script>"
         "(function(){"
         f"var p={json.dumps(prefix)};"
+        "var roots=['/debug/','/moments','/causal','/timeline','/history',"
+        "'/live-trace','/live','/overview','/state','/static/'];"
+        "function pref(u){"
+        "if(typeof u!=='string'||!u.startsWith('/')||u.startsWith(p+'/')||u===p){return u;}"
+        "if(u==='/'||u.startsWith('/?')){return p+u;}"
+        "for(var i=0;i<roots.length;i++){if(u.startsWith(roots[i])){return p+u;}}"
+        "return u;}"
         "var f=window.fetch;"
         "if(typeof f==='function'){"
         "window.fetch=function(u,o){"
         "if(typeof u==='string'&&u.startsWith('/api/')){u=p+u;}"
         "return f.call(this,u,o);"
         "};}"
+        "document.addEventListener('click',function(ev){"
+        "var a=ev.target&&ev.target.closest?ev.target.closest('a[href]'):null;"
+        "if(!a){return;}"
+        "var raw=a.getAttribute('href');"
+        "var fixed=pref(raw);"
+        "if(fixed!==raw){a.setAttribute('href',fixed);}"
+        "},true);"
+        "document.addEventListener('DOMContentLoaded',function(){"
+        "if(window.OWRuntimeScope&&typeof window.OWRuntimeScope.withRuntime==='function'){"
+        "var orig=window.OWRuntimeScope.withRuntime;"
+        "window.OWRuntimeScope.withRuntime=function(url,sel){return pref(orig(url,sel));};"
+        "}});"
         "})();"
         "</script>"
     )
@@ -508,8 +794,8 @@ def _rewrite_ow_html(html: str, prefix: str) -> str:
         'src="/static/', f'src="{prefix}/static/'
     )
     if "<head>" in rewritten:
-        return rewritten.replace("<head>", f"<head>\n{fetch_shim}", 1)
-    return fetch_shim + rewritten
+        return rewritten.replace("<head>", f"<head>\n{nav_shim}", 1)
+    return nav_shim + rewritten
 
 
 async def _forward_to_ow_app(
@@ -589,9 +875,15 @@ class _AgentSlot:
         self.ow_sink = bundle.ow_sink
         self.ow_app = bundle.ow_app
         self.mr_mem_binding = bundle.mr_mem_binding
+        self.clock = bundle.clock
+        self.user_scope = bundle.user_scope
+        self.proactive_ledger = bundle.proactive_ledger
+        self.ticker = bundle.ticker
+        self.intent_lifecycle = bundle.intent_lifecycle
         self._closeables = bundle.closeables
         self.active_handle: MrTurnHandle | None = None
         self.active_expires_at: float = 0.0
+        self.pending_proactive: dict[str, _PendingProactiveTurn] = {}
 
     def run(self, fn: Callable[[], _T]) -> _T:
         return self._executor.submit(fn).result()
@@ -650,6 +942,8 @@ class MultiAgentRuntimePool:
         mr_mem_in_process: bool | None = None,
         decision_context_config: DecisionContextConfig | None = None,
         definitions: StateDefinitionRegistry | None = None,
+        action_policy_config: ActionPolicyConfig | None = None,
+        intent_rules: tuple[IntentRule, ...] | None = None,
         slow_plasticity_window_size: int | None = None,
         turn_ttl_s: float = 120.0,
         max_agents: int = 16,
@@ -678,6 +972,8 @@ class MultiAgentRuntimePool:
                 "when MR-Mem is enabled (fail-closed)"
             )
         self._definitions = definitions or _default_state_definitions()
+        self._action_policy_config = action_policy_config
+        self._intent_rules = intent_rules
         self._slow_window = slow_plasticity_window_size
         self._turn_ttl_s = max(0.05, float(turn_ttl_s))
         self._max_agents = max(1, int(max_agents))
@@ -809,6 +1105,22 @@ class MultiAgentRuntimePool:
         )
 
         ow_fact_be = SqliteFactBackend(facts_db, check_same_thread=False)
+        proactive_ledger = ProactiveDeliveryLedger(delivery_db, check_same_thread=False)
+        slot_clock = _SlotClock()
+        user_scope = Scope(domain=ScopeDomain.USER, user_id=scoped_user_id)
+        effective_intent_rules = self._intent_rules or _default_intent_rules()
+        effective_policy_cfg = self._action_policy_config or _default_action_policy_config()
+        policy_resources = tuple(
+            dict.fromkeys(
+                (
+                    "text_message",
+                    "proactive_message",
+                    "proactive_question",
+                    "proactive_share",
+                    *(r.action_type for r in effective_policy_cfg.rules),
+                )
+            )
+        )
         mr_mem: MrMemClient | None = None
         mr_mem_binding: MrMemInProcessBinding | None = None
         history: HistoricalContextPort | None = None
@@ -848,7 +1160,7 @@ class MultiAgentRuntimePool:
             )
 
             orchestrator, _bridge = build_runtime_stack(
-                clock=_UtcClock(),
+                clock=slot_clock,
                 facts_db=facts_db,
                 state_db=state_db,
                 origin_runtime_id=agent_id,
@@ -860,9 +1172,9 @@ class MultiAgentRuntimePool:
                 telemetry_sink=telemetry_sink,
                 historical_context=history,
                 slow_plasticity_window_size=self._slow_window,
-                intent_rules=_default_intent_rules(),
-                action_policy_config=_default_action_policy_config(),
-                policy_resources=("text_message",),
+                intent_rules=effective_intent_rules,
+                action_policy_config=effective_policy_cfg,
+                policy_resources=policy_resources,
                 intent_db=intent_db,
                 delivery_db=delivery_db,
                 expression_guard=_default_expression_guard(),
@@ -874,8 +1186,48 @@ class MultiAgentRuntimePool:
         except Exception:
             if mr_mem_binding is not None:
                 mr_mem_binding.close()
+            proactive_ledger.close()
             ow_fact_be.close()
             raise
+
+        tick_components = getattr(orchestrator, "cognitive_tick_components", None)
+        assert isinstance(tick_components, dict)
+        ticker = tick_components["ticker"]
+        intent_lifecycle = tick_components["lifecycle"]
+        assert isinstance(ticker, CognitiveTicker)
+        assert isinstance(intent_lifecycle, IntentLifecycleService)
+
+        # Partition inbound turn rules vs autonomous proactive tick rules so
+        # inbound `respond` never shadows proactive wakes during ticks and
+        # proactive rules never hijack inbound user turns.
+        proactive_kinds = {r.intent_kind for r in effective_policy_cfg.rules if r.proactive}
+        proactive_rules = tuple(r for r in effective_intent_rules if r.kind in proactive_kinds)
+        turn_rules = tuple(r for r in effective_intent_rules if r.kind not in proactive_kinds)
+        if proactive_rules:
+            proactive_engine = DeterministicIntentEngine(proactive_rules, agent_id)
+            ticker._intent_engine = proactive_engine
+            tick_components["engine"] = proactive_engine
+        if turn_rules:
+            orchestrator.intent_engine = DeterministicIntentEngine(turn_rules, agent_id)
+
+        def _has_active_turn() -> bool:
+            slot_ref = self._slots.get(agent_id)
+            return slot_ref is not None and slot_ref.active_handle is not None
+
+        ticker._fact_reader = _CompositePolicyFactReader(
+            base_reader=observation_fact_reader(orchestrator),
+            ledger=proactive_ledger,
+            fact_backend=ow_fact_be,
+            is_active_turn=_has_active_turn,
+            clock=slot_clock,
+            timezone_name=effective_policy_cfg.timezone_name,
+        )
+        context_preparer = tick_components.get("context_preparer")
+        if context_preparer is not None and hasattr(context_preparer, "_previous_expression"):
+            context_preparer._previous_expression = _LedgerPreviousExpressionPort(
+                proactive_ledger, agent_id
+            )
+
         consumer = BodySemanticIRConsumer(orchestrator=orchestrator)
         port = MindRuntimeHostAdapter(orchestrator=orchestrator)
         adapter = XiyueMRAdapter(
@@ -927,9 +1279,9 @@ class MultiAgentRuntimePool:
         ow_app.state.observation_context = ow_context
 
         closeables: tuple[_Closeable, ...] = (
-            (mr_mem_binding, ow_cm_be, ow_state_be, ow_fact_be)
+            (mr_mem_binding, proactive_ledger, ow_cm_be, ow_state_be, ow_fact_be)
             if mr_mem_binding is not None
-            else (ow_cm_be, ow_state_be, ow_fact_be)
+            else (proactive_ledger, ow_cm_be, ow_state_be, ow_fact_be)
         )
         return _SlotBundle(
             adapter=adapter,
@@ -940,6 +1292,11 @@ class MultiAgentRuntimePool:
             ow_sink=ow_sink,
             ow_app=ow_app,
             mr_mem_binding=mr_mem_binding,
+            clock=slot_clock,
+            user_scope=user_scope,
+            proactive_ledger=proactive_ledger,
+            ticker=ticker,
+            intent_lifecycle=intent_lifecycle,
             closeables=closeables,
         )
 
@@ -963,6 +1320,49 @@ class AbortTurnPayload(BaseModel):
     agent_id: str = Field(..., min_length=1, max_length=64)
     interaction_id: str = Field(..., min_length=1)
     reason: str = Field(default="host_abort", min_length=1)
+
+
+class TickPayload(BaseModel):
+    agent_id: str = Field(..., min_length=1, max_length=64)
+    now: datetime | None = None
+
+
+class WakeSignalPayload(BaseModel):
+    wake_id: str = Field(..., min_length=1)
+    runtime_id: str = Field(..., min_length=1)
+    intent_id: str = Field(..., min_length=1)
+    action_type: str = Field(..., min_length=1)
+    policy_decision_ref: str = Field(..., min_length=1)
+    interaction_id: str = Field(..., min_length=1)
+    woken_at: datetime
+    reason: str = Field(default="proactive_intent_allowed", min_length=1)
+    intent_version: int = Field(default=1, ge=1)
+    scope: dict[str, Any] | None = None
+
+
+class ProactiveBeginPayload(BaseModel):
+    agent_id: str = Field(..., min_length=1, max_length=64)
+    wake: WakeSignalPayload
+
+
+class ProactiveGuardPayload(BaseModel):
+    agent_id: str = Field(..., min_length=1, max_length=64)
+    wake_id: str = Field(..., min_length=1)
+    raw_body_response: str = Field(...)
+
+
+class ProactiveCommitPayload(BaseModel):
+    agent_id: str = Field(..., min_length=1, max_length=64)
+    wake_id: str = Field(..., min_length=1)
+    delivery_receipt_id: str = Field(...)
+    channel: str = Field(default="workbench_outbox", min_length=1)
+    delivered_at: datetime | None = None
+
+
+class ProactiveAbortPayload(BaseModel):
+    agent_id: str = Field(..., min_length=1, max_length=64)
+    wake_id: str = Field(..., min_length=1)
+    reason: str = Field(default="delivery_failed", min_length=1)
 
 
 def create_app(
@@ -1033,13 +1433,17 @@ def create_app(
             slot.expire_stale_handle_locked()
             if slot.active_handle is not None:
                 return "busy", None
-            h = slot.adapter.begin_turn(
-                message=payload.message,
-                channel=payload.channel,
-                session_id=payload.session_id,
-                message_id=effective_message_id,
-                occurred_at=effective_occurred_at,
-            )
+            slot.clock.set(effective_occurred_at)
+            try:
+                h = slot.adapter.begin_turn(
+                    message=payload.message,
+                    channel=payload.channel,
+                    session_id=payload.session_id,
+                    message_id=effective_message_id,
+                    occurred_at=effective_occurred_at,
+                )
+            finally:
+                slot.clock.set(None)
             if h is not None:
                 slot.active_handle = h
                 slot.active_expires_at = time.monotonic() + slot.turn_ttl_s
@@ -1105,15 +1509,26 @@ def create_app(
             # Stage Body <mr_ir> proposals INSIDE the active turn lease first,
             # run ExpressionGuard on the clean prose (required by SURFACE_V1),
             # then commit atomically through TurnOrchestrator.commit_turn().
-            ir_result = slot.adapter.apply_body_semantic_ir(
-                handle,
-                payload.raw_body_response,
-                occurred_at=handle.occurred_at,
-            )
-            guard_ok = slot.adapter.guard_turn_prose(handle, ir_result.prose)
-            committed = slot.adapter.commit_turn(handle)
+            slot.clock.set(handle.occurred_at)
+            try:
+                ir_result = slot.adapter.apply_body_semantic_ir(
+                    handle,
+                    payload.raw_body_response,
+                    occurred_at=handle.occurred_at,
+                )
+                guard_ok = slot.adapter.guard_turn_prose(handle, ir_result.prose)
+                committed = slot.adapter.commit_turn(handle)
+            finally:
+                slot.clock.set(None)
             memory_receipts: list[dict[str, Any]] = []
             if committed:
+                if ir_result.prose.strip():
+                    slot.proactive_ledger.record_sent_expression(
+                        expression_id=f"reply-{handle.interaction_id}",
+                        prose=ir_result.prose,
+                        receipt_ref=f"turn:{handle.interaction_id}",
+                        sent_at=handle.occurred_at or datetime.now(UTC),
+                    )
                 if guard_ok and slot.mr_mem_binding is not None and ir_result.durable_units:
                     try:
                         memory_receipts = slot.mr_mem_binding.commit_durable_units(
@@ -1186,6 +1601,326 @@ def create_app(
             return slot.adapter.abort_turn(handle, reason=payload.reason)
 
         return {"ok": slot.run(_do_abort)}
+
+    @app.post("/v1/ticks")
+    def run_tick(
+        payload: TickPayload,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization)
+        effective_now = (
+            _require_aware_utc(payload.now, "now")
+            if payload.now is not None
+            else datetime.now(UTC)
+        )
+        slot = _resolve_slot(payload.agent_id)
+
+        def _do_tick() -> dict[str, Any]:
+            slot.expire_stale_handle_locked()
+            if slot.active_handle is not None:
+                return {
+                    "ok": True,
+                    "agent_id": slot.agent_id,
+                    "skipped": "turn_in_progress",
+                    "wake": None,
+                    "workbench_dedupe_key": None,
+                }
+            slot.clock.set(effective_now)
+            try:
+                # Supersede stale DEFERRED ON_CONTEXT_CHANGE intents from earlier
+                # ticks so context transitions (quiet hours end, active window end,
+                # user reply) are freshly reconsidered without blocking forever.
+                for existing in slot.intent_lifecycle.backend.current(slot.user_scope):
+                    if (
+                        existing.status is IntentStatus.DEFERRED
+                        and existing.reconsideration_policy
+                        is ReconsiderationPolicy.ON_CONTEXT_CHANGE
+                    ):
+                        prev_tx = slot.intent_lifecycle.backend.transitions(
+                            slot.user_scope, existing.intent_id
+                        )
+                        if not prev_tx or prev_tx[-1].occurred_at < effective_now:
+                            slot.intent_lifecycle.transition(
+                                slot.user_scope,
+                                existing.intent_id,
+                                IntentStatus.SUPERSEDED,
+                                ("context_changed_reconsider",),
+                                effective_now,
+                                f"tick-reconsider-{existing.intent_id}-{effective_now.isoformat()}",
+                            )
+                report = slot.ticker.tick(scope=slot.user_scope, now=effective_now)
+                deferred_reasons: list[str] = []
+                for current_intent in slot.intent_lifecycle.backend.current(slot.user_scope):
+                    if current_intent.status is not IntentStatus.DEFERRED:
+                        continue
+                    transitions = slot.intent_lifecycle.backend.transitions(
+                        slot.user_scope, current_intent.intent_id
+                    )
+                    if transitions and transitions[-1].occurred_at == effective_now:
+                        deferred_reasons.extend(transitions[-1].reason_codes)
+            finally:
+                slot.clock.set(None)
+
+            wake = report.wake_signal
+            return {
+                "ok": True,
+                "agent_id": slot.agent_id,
+                "tick_ref": report.tick_ref,
+                "allowed": report.policy_allowed,
+                "deferred": report.policy_deferred,
+                "denied": report.policy_denied,
+                "deferred_reasons": deferred_reasons,
+                "wake": wake.as_dict() if wake is not None else None,
+                "workbench_dedupe_key": (
+                    f"mr-proactive:{slot.agent_id}:{wake.wake_id}"
+                    if wake is not None
+                    else None
+                ),
+            }
+
+        return slot.run(_do_tick)
+
+    @app.post("/v1/proactive/begin")
+    def proactive_begin(
+        payload: ProactiveBeginPayload,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization)
+        woken_at_utc = _require_aware_utc(payload.wake.woken_at, "wake.woken_at")
+        slot = _resolve_slot(payload.agent_id)
+        if payload.wake.scope is not None:
+            raw_domain = payload.wake.scope.get("domain")
+            raw_user_id = payload.wake.scope.get("user_id")
+            if raw_domain != slot.user_scope.domain.value or (
+                raw_user_id is not None and raw_user_id != slot.user_scope.user_id
+            ):
+                raise HTTPException(status_code=422, detail="wake_scope_mismatch")
+
+        wake = WakeSignal(
+            wake_id=payload.wake.wake_id,
+            runtime_id=payload.wake.runtime_id,
+            scope=slot.user_scope,
+            intent_id=payload.wake.intent_id,
+            action_type=payload.wake.action_type,
+            policy_decision_ref=payload.wake.policy_decision_ref,
+            interaction_id=payload.wake.interaction_id,
+            woken_at=woken_at_utc,
+            reason=payload.wake.reason,
+            intent_version=payload.wake.intent_version,
+        )
+
+        def _do_proactive_begin() -> tuple[int, dict[str, Any]]:
+            slot.clock.set(woken_at_utc)
+            try:
+                pending_ctx = slot.ticker.get_pending_wake_context(wake.wake_id)
+                transition_result = (
+                    pending_ctx.get("transition_result")
+                    if isinstance(pending_ctx, dict)
+                    else None
+                )
+                result = slot.adapter.begin_proactive_turn(wake)
+            finally:
+                slot.clock.set(None)
+
+            if result.status is HostTurnStatus.FAILED:
+                status_code = 409 if "wake_conflict" in result.reason_codes else 422
+                return status_code, {
+                    "ok": False,
+                    "wake_id": result.wake_id,
+                    "reason_codes": list(result.reason_codes),
+                }
+
+            if wake.wake_id not in slot.pending_proactive:
+                slot.pending_proactive[wake.wake_id] = _PendingProactiveTurn(
+                    wake=wake,
+                    transition_result=(
+                        transition_result
+                        if isinstance(transition_result, EmotionalTransitionResult)
+                        else None
+                    ),
+                )
+            rendered = render_bounded_context(result.bounded_context) or ""
+            return 200, {
+                "ok": True,
+                "agent_id": slot.agent_id,
+                "wake_id": result.wake_id,
+                "interaction_id": result.interaction_id,
+                "action_type": wake.action_type,
+                "status": result.status.value,
+                "turn_context_block": rendered,
+            }
+
+        code, body = slot.run(_do_proactive_begin)
+        if code != 200:
+            raise HTTPException(status_code=code, detail=body)
+        return body
+
+    @app.post("/v1/proactive/guard")
+    def proactive_guard(
+        payload: ProactiveGuardPayload,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization)
+        clean_prose = extract_body_ir(payload.raw_body_response).prose.strip()
+        if not clean_prose:
+            raise HTTPException(status_code=400, detail="proactive prose must be non-empty")
+        slot = _resolve_slot(payload.agent_id)
+
+        def _do_proactive_guard() -> tuple[int, dict[str, Any]]:
+            pending = slot.pending_proactive.get(payload.wake_id)
+            if pending is not None:
+                slot.clock.set(pending.wake.woken_at)
+            try:
+                result = slot.adapter.guard_proactive_prose(payload.wake_id, clean_prose)
+            finally:
+                slot.clock.set(None)
+
+            if result.status is HostTurnStatus.FAILED and result.disposition is None:
+                return 409, {
+                    "ok": False,
+                    "wake_id": result.wake_id,
+                    "reason_codes": list(result.reason_codes),
+                }
+            accepted = result.disposition is ExpressionDisposition.ACCEPT
+            if accepted and pending is not None:
+                pending.clean_prose = clean_prose
+            return 200, {
+                "ok": accepted,
+                "agent_id": slot.agent_id,
+                "wake_id": result.wake_id,
+                "disposition": (
+                    result.disposition.value if result.disposition is not None else "reject"
+                ),
+                "clean_prose": clean_prose if accepted else None,
+                "reason_codes": list(result.reason_codes),
+            }
+
+        code, body = slot.run(_do_proactive_guard)
+        if code != 200:
+            raise HTTPException(status_code=code, detail=body)
+        return body
+
+    @app.post("/v1/proactive/commit")
+    def proactive_commit(
+        payload: ProactiveCommitPayload,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization)
+        receipt_id = payload.delivery_receipt_id.strip()
+        if not receipt_id:
+            raise HTTPException(
+                status_code=400, detail="delivery_receipt_id must be non-empty"
+            )
+        channel = payload.channel.strip()
+        if not channel:
+            raise HTTPException(status_code=400, detail="channel must be non-empty")
+        explicit_delivered_at = (
+            _require_aware_utc(payload.delivered_at, "delivered_at")
+            if payload.delivered_at is not None
+            else None
+        )
+        slot = _resolve_slot(payload.agent_id)
+
+        def _do_proactive_commit() -> tuple[int, dict[str, Any]]:
+            pending = slot.pending_proactive.get(payload.wake_id)
+            committed_at = (
+                explicit_delivered_at
+                or (pending.wake.woken_at if pending is not None else datetime.now(UTC))
+            )
+            slot.clock.set(committed_at)
+            try:
+                result = slot.adapter.commit_proactive_turn(payload.wake_id)
+            finally:
+                slot.clock.set(None)
+
+            if result.status not in (
+                HostTurnStatus.COMMITTED,
+                HostTurnStatus.ALREADY_PROCESSED,
+            ):
+                return 409, {
+                    "ok": False,
+                    "wake_id": result.wake_id,
+                    "reason_codes": list(result.reason_codes),
+                }
+
+            intent_id = pending.wake.intent_id if pending is not None else result.interaction_id
+            action_type = (
+                pending.wake.action_type if pending is not None else "proactive_message"
+            )
+            prose = pending.clean_prose if pending is not None else ""
+            try:
+                slot.proactive_ledger.record_delivery(
+                    wake_id=payload.wake_id,
+                    agent_id=slot.agent_id,
+                    intent_id=intent_id,
+                    action_type=action_type,
+                    prose=prose,
+                    delivery_receipt_id=receipt_id,
+                    channel=channel,
+                    committed_at=committed_at,
+                )
+            except ValueError as exc:
+                return 409, {"ok": False, "wake_id": payload.wake_id, "detail": str(exc)}
+
+            # Fail-open OW real-time stream push (never writes MR-Mem).
+            if pending is not None and pending.transition_result is not None:
+                try:
+                    slot.ow_sink.submit(
+                        interaction_id=pending.wake.interaction_id,
+                        result=pending.transition_result,
+                    )
+                except Exception as exc:  # noqa: BLE001 — fail-open OW observer
+                    _logger.warning(
+                        "OW proactive live trace push failed (fail-open) agent=%s wake=%s: %s",
+                        slot.agent_id,
+                        payload.wake_id,
+                        exc,
+                    )
+            slot.pending_proactive.pop(payload.wake_id, None)
+            return 200, {
+                "ok": True,
+                "agent_id": slot.agent_id,
+                "wake_id": result.wake_id,
+                "interaction_id": result.interaction_id,
+                "status": result.status.value,
+                "delivery_receipt_id": receipt_id,
+                "channel": channel,
+                "committed_at": committed_at.isoformat(),
+            }
+
+        code, body = slot.run(_do_proactive_commit)
+        if code != 200:
+            raise HTTPException(status_code=code, detail=body)
+        return body
+
+    @app.post("/v1/proactive/abort")
+    def proactive_abort(
+        payload: ProactiveAbortPayload,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization)
+        slot = _resolve_slot(payload.agent_id)
+
+        def _do_proactive_abort() -> dict[str, Any]:
+            pending = slot.pending_proactive.pop(payload.wake_id, None)
+            if pending is not None:
+                slot.clock.set(pending.wake.woken_at)
+            try:
+                result = slot.adapter.abort_proactive_turn(
+                    payload.wake_id, reason=payload.reason
+                )
+            finally:
+                slot.clock.set(None)
+            return {
+                "ok": result.status
+                in (HostTurnStatus.ABORTED, HostTurnStatus.ALREADY_PROCESSED),
+                "agent_id": slot.agent_id,
+                "wake_id": result.wake_id,
+                "status": result.status.value,
+                "reason_codes": list(result.reason_codes),
+            }
+
+        return slot.run(_do_proactive_abort)
 
     @app.get("/v1/agents/{agent_id}/interaction-quantification")
     def get_interaction_quantification(

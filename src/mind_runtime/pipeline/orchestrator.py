@@ -632,6 +632,10 @@ class TurnOrchestrator:
             self._receipts.record(turn.action_receipt)
 
     @property
+    def clock(self) -> Clock:
+        return self._clock
+
+    @property
     def projected(self) -> ProjectedMindState | None:
         if self._turn is None:
             return None

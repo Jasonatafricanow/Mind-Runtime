@@ -152,17 +152,43 @@ def project_to_impulses(
     all_long: list[LongitudinalProposal] = []
     for idx, gu in enumerate(grounded_ir.units):
         sig = gu.unit.relational_signal
-        if sig is None:
-            continue
-        imps, lp = _project_signal(
-            sig,
-            status=gu.unit.status,
-            evidence_id=gu.evidence_id,
-            unit_idx=idx,
-        )
-        raw_impulses.extend(imps)
-        if lp is not None:
-            all_long.append(lp)
+        if sig is not None:
+            imps, lp = _project_signal(
+                sig,
+                status=gu.unit.status,
+                evidence_id=gu.evidence_id,
+                unit_idx=idx,
+            )
+            raw_impulses.extend(imps)
+            if lp is not None:
+                all_long.append(lp)
+
+        if gu.unit.kind == "question" and gu.unit.status != "retracted":
+            raw_impulses.append(
+                Impulse(
+                    dimension="agent.affect.curiosity",
+                    amount=0.28,
+                    source_ref=f"semantic_ir:{gu.evidence_id}:u{idx}:kind/question",
+                )
+            )
+        if (
+            gu.unit.kind in ("fact", "interpersonal")
+            and sig is not None
+            and sig.polarity == "warm"
+        ):
+            share_amount = round(
+                0.22
+                * (_INTENSITY_SCALE[sig.intensity] / 0.18)
+                * _STATUS_DAMPING[gu.unit.status],
+                4,
+            )
+            raw_impulses.append(
+                Impulse(
+                    dimension="agent.affect.sharing_urge",
+                    amount=share_amount,
+                    source_ref=f"semantic_ir:{gu.evidence_id}:u{idx}:kind/{gu.unit.kind}_warm",
+                )
+            )
 
     # Cap cumulative per-turn impulse per dimension to prevent multi-unit runaway.
     by_dim: dict[str, list[Impulse]] = {}
