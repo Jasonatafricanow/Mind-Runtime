@@ -294,8 +294,8 @@ class DecisionContextCompiler:
             candidates += self._style_items(compiler_input.persona_ref)
         else:
             candidates += self._affect_items(compiler_input.projected_agent_state)
-            # C10-C1: emit slow-state items from the authoritative projection.
-            candidates += self._slow_state_items(compiler_input.slow_state_records)
+            # Numeric slow state is retained in SQLite for read-only observation_window
+            # inspection only and is no longer emitted into online Body context.
             candidates += self._style_items(compiler_input.persona_ref)
 
         candidates += self._history_items(
@@ -867,12 +867,12 @@ class DecisionContextCompiler:
             ExpressionContextItem(
                 f"history-{item.item_id}",
                 ExpressionContextKind.HISTORY,
-                item.item_id,
+                f"history_{idx}",
                 item.proposition,
                 item.source_refs,
                 30,
             )
-            for item in selected[: self._config.max_history_items]
+            for idx, item in enumerate(selected[: self._config.max_history_items], start=1)
         ]
 
     def _prior_expression_items(

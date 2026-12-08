@@ -759,7 +759,9 @@ class TestC2SlowStateForwarding:
         assert "slow_agent.longitudinal.relationship_security" in summary
         assert "0.8" in summary
 
-    def test_bounded_context_embeds_slow_state(self, orchestrator: TurnOrchestrator) -> None:
+    def test_bounded_context_does_not_embed_slow_state(
+        self, orchestrator: TurnOrchestrator
+    ) -> None:
         from mind_runtime.host.runtime_adapter import _bounded_context
 
         dctx = self._decision_context_with_slow("0.8")
@@ -769,10 +771,9 @@ class TestC2SlowStateForwarding:
         ):
             bounded = _bounded_context(orchestrator)
         assert bounded is not None
-        assert (
-            "slow_state: slow_agent.longitudinal.relationship_security = 0.8"
-            in bounded.emotional_state
-        )
+        assert "slow_state" not in bounded.emotional_state
+        assert "relationship_security" not in bounded.emotional_state
+        assert "0.8" not in bounded.emotional_state
 
     def test_no_slow_state_is_noop(self) -> None:
         from mind_runtime.contracts.expression import (

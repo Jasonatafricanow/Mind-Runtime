@@ -1,14 +1,12 @@
-"""C10-C1 slow-state contracts: typed carry for authoritative SQLite records.
+"""Slow-state contracts: outer-layer shallow interaction quantification readout.
 
-C10-C1 is the read/projection seam only.  It carries authoritative
-RuntimeState records whose dimension is a registered longitudinal
-target (e.g., ``agent.slow.*``) from ``SqliteStateBackend`` into the
-``DecisionContextCompilerInput``.
+Slow-state numeric records are retained strictly as an outer-layer,
+interaction-facing shallow quantification readout consumed one-way by
+frontend, Habitat, and ``observation_window`` views.
 
-The raw float value written by ``SlowPlasticityWriter.flush()`` is
-preserved verbatim.  No band mapping, no threshold, no coefficient,
-no aliasing, no priority offset is introduced here — those
-concerns belong to a separate C2 authority decision.
+They MUST NOT enter online ``DecisionContext`` compilation or Body prompts.
+Any legacy SQLite rows remain readable for read-only observation and
+diagnostic inspection only.
 """
 
 from __future__ import annotations
@@ -18,9 +16,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from mind_runtime.contracts.state import RuntimeState
 
-# SlowStateProjection is a frozen tuple of RuntimeState records whose
-# dimension is a registered longitudinal target.  Read from the
-# authoritative SQLite backend at orchestrator turn-runtime (no cache,
-# no shadow copy).  An empty tuple is a valid projection when no
-# registered slow dimensions are present.
+# SlowStateProjection is a frozen tuple of RuntimeState records representing
+# outer-layer shallow interaction quantification readouts (one-way for
+# frontend / Habitat / observation_window; forbidden from online
+# DecisionContext expression items).
 SlowStateProjection = tuple["RuntimeState", ...]

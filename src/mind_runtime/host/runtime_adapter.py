@@ -245,16 +245,11 @@ def _bounded_context(orchestrator: TurnOrchestrator) -> HostDecisionContext | No
             provider_envelope_text=envelope_text,
         )
     # The selected_intent_kind is a stable enum-like string; safe to
-    # surface. We never expose the underlying numeric affect, the
-    # ResolvedAppraisal, or any other MR internal object.
+    # surface. We never expose the underlying numeric affect, numeric slow
+    # state (retained in SQLite for read-only observation_window inspection),
+    # the ResolvedAppraisal, or any other MR internal object.
     intent_summary = ctx.selected_intent_kind
-    # Legacy C2 forwarding remains here. SURFACE_V1 already returned the
-    # exact renderer-admitted C7 envelope above, so it cannot reconstruct a
-    # parallel guidance string or restore Slow numeric state in this branch.
-    slow_summary = _step_slow_state_summary(ctx)
     emotional_state = f"intent={ctx.selected_intent_kind}; attempt={ctx.attempt}"
-    if slow_summary:
-        emotional_state += f"; slow_state: {slow_summary}"
     situation_summary = f"situation_ref={ctx.situation_ref}"
     renderer = orchestrator.context_renderer
     meaning = (

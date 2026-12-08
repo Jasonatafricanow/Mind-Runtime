@@ -737,3 +737,75 @@ def test_inspiration_material_fails_closed_when_essential_budget_cannot_fit() ->
     with pytest.raises(ValueError, match="essential context item"):
         make_compiler(max_item_chars=16).compile(compiler_input)
 
+
+def test_legacy_and_surface_v1_render_exclude_slow_state_and_relationship_security() -> None:
+    """Both LEGACY and SURFACE_V1 renders must omit slow_state and relationship_security numbers."""
+    from mind_runtime.contracts import RuntimeState, Scope, ScopeDomain, SyncFields
+    from mind_runtime.expression.renderer import DeterministicContextRenderer
+    from mind_runtime.state.definitions import StateDefinitionRegistry
+    from mind_runtime.state.longitudinal import register_longitudinal_definition
+    from tests.surface.test_expression_provider_boundary import _build_test_harness
+
+    rel_dim = "agent.longitudinal.relationship_security"
+    registry = StateDefinitionRegistry()
+    register_longitudinal_definition(registry, key=rel_dim)
+    agent_scope = Scope(domain=ScopeDomain.AGENT, agent_id="persona-1", persona_id="persona-1")
+    slow_state = RuntimeState(
+        state_id="slow-rel-sec-1",
+        scope=agent_scope,
+        dimension=rel_dim,
+        value=0.82,
+        status="active",
+        valid_from=NOW,
+        valid_until=None,
+        relevant_until=None,
+        last_observed_at=NOW,
+        evidence_refs=("ev-1",),
+        transition_refs=(),
+        updated_at=NOW,
+        origin_runtime_id="runtime-1",
+        version=1,
+        sync=SyncFields(agent_scope, "runtime-1", "slow-rel-sec-1", 1, "idem-slow-rel-sec-1"),
+    )
+
+    # 1. LEGACY mode
+    legacy_compiler = make_compiler()
+    legacy_input = replace(
+        make_compiler_input(),
+        persona_ref="persona-1",
+        slow_state_records=(slow_state,),
+        state_definitions=registry,
+    )
+    legacy_ctx, _ = legacy_compiler.compile(legacy_input)
+    legacy_rendered = DeterministicContextRenderer(legacy_compiler._config).render(legacy_ctx)
+    assert not any(it.key.startswith("slow_") for it in legacy_ctx.expression_context)
+    assert "slow_state" not in legacy_rendered.text
+    assert "relationship_security" not in legacy_rendered.text
+    assert "0.82" not in legacy_rendered.text
+
+    # 2. SURFACE_V1 mode
+    surface_compiler, surface_input, surface_renderer, _ = _build_test_harness(
+        mode="SURFACE_V1", include_slow_state=True
+    )
+    surface_slow = replace(
+        slow_state,
+        scope=surface_input.scope,
+        origin_runtime_id=surface_input.origin_runtime_id,
+        sync=replace(
+            slow_state.sync,
+            scope=surface_input.scope,
+            origin_runtime_id=surface_input.origin_runtime_id,
+        ),
+    )
+    surface_input = replace(
+        surface_input,
+        slow_state_records=(surface_slow,),
+        state_definitions=registry,
+    )
+    surface_ctx, _ = surface_compiler.compile(surface_input)
+    surface_rendered = surface_renderer.render(surface_ctx)
+    assert not any(it.key.startswith("slow_") for it in surface_ctx.expression_context)
+    assert "slow_state" not in surface_rendered.text
+    assert "relationship_security" not in surface_rendered.text
+    assert "0.82" not in surface_rendered.text
+

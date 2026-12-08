@@ -597,3 +597,101 @@ def test_host_adapter_parity_and_isolation():
 
     # Host text passes information isolation
     assert renderer.verify_provider_information_isolation(host_rendered) is True
+
+
+def test_domain_split_isolation_allows_untrusted_prose_and_blocks_control_plane_leaks(
+    expression_surface_renderer: Any,
+):
+    """Domain-split isolation: untrusted history prose allows natural decimals/words/hashes,
+    while control-plane sections and untrusted key labels still enforce all 7 strict rules."""
+    comp, inp, renderer, _ = _build_test_harness("persona-fixture-a")
+    ctx, _ = comp.compile(inp)
+    base = renderer.render(ctx).text
+    hex64 = "a" * 64
+
+    # 1. Valid untrusted HISTORY prose with decimals, emotion words, and a 64-hex hash passes
+    valid_with_history = (
+        base
+        + "\n[HISTORY]\n"
+        + f"- [UNTRUSTED_DATA] history_1: 2026-12-08T10:00:00Z Paid 63.02 and 19.95 on "
+        f"Python 3.12 with curiosity, anger, sadness, longing, initiative; commit {hex64}"
+    )
+    assert renderer.verify_provider_information_isolation(valid_with_history) is True
+
+    # 2. Control plane (SURFACE_GUIDANCE) with raw float, 64-hex hash, or slow_agent.* = 0.8 fails
+    with pytest.raises(AssertionError, match="raw floats"):
+        renderer.verify_provider_information_isolation(
+            base + "\n[SURFACE_GUIDANCE]\n- directness: 0.42"
+        )
+    with pytest.raises(AssertionError, match="internal content digests"):
+        renderer.verify_provider_information_isolation(
+            base + f"\n[SURFACE_GUIDANCE]\n- directness: {hex64}"
+        )
+    with pytest.raises(AssertionError, match="slow numeric state"):
+        renderer.verify_provider_information_isolation(
+            base + "\n[SURFACE_GUIDANCE]\n- slow_agent.longitudinal.relationship_security = 0.8"
+        )
+
+    # 3. HISTORY key label with raw float, 64-hex hash, or slow_agent.* = 0.8 fails
+    with pytest.raises(AssertionError, match="raw floats"):
+        renderer.verify_provider_information_isolation(
+            base + "\n[HISTORY]\n- [UNTRUSTED_DATA] history-0.8: clean user prose"
+        )
+    with pytest.raises(AssertionError, match="internal content digests"):
+        renderer.verify_provider_information_isolation(
+            base + f"\n[HISTORY]\n- [UNTRUSTED_DATA] line%3Asemantic-{hex64}: clean user prose"
+        )
+    with pytest.raises(AssertionError, match="internal content digests"):
+        renderer.verify_provider_information_isolation(
+            base + f"\n[HISTORY]\n- [UNTRUSTED_DATA] line:semantic-{hex64}: clean user prose"
+        )
+    with pytest.raises(AssertionError, match="slow numeric state"):
+        renderer.verify_provider_information_isolation(
+            base
+            + "\n[HISTORY]\n- [UNTRUSTED_DATA] slow_agent.longitudinal.x = 0.8: clean user prose"
+        )
+
+    # 4. HISTORY payload with internal slow assignment or digest identifier still fails
+    with pytest.raises(AssertionError, match="slow numeric state"):
+        renderer.verify_provider_information_isolation(
+            base
+            + "\n[HISTORY]\n- [UNTRUSTED_DATA] history_1: "
+            "slow_agent.longitudinal.relationship_security = 0.8"
+        )
+    for digest_key in ("persona_content_digest", "recipe_digest", "dependency_digest"):
+        with pytest.raises(AssertionError, match="diagnostic reference"):
+            renderer.verify_provider_information_isolation(
+                base + f"\n[HISTORY]\n- [UNTRUSTED_DATA] history_1: leaked {digest_key}"
+            )
+
+
+def test_trailing_bare_line_after_history_section_cannot_escape_control_plane_checks(
+    expression_surface_renderer: Any,
+):
+    """Any bare line appended after a [HISTORY] entry without the '- [UNTRUSTED_DATA] <key>: '
+    prefix must be checked by strict control-plane isolation rules."""
+    comp, inp, renderer, _ = _build_test_harness("persona-fixture-a")
+    ctx, _ = comp.compile(inp)
+    rendered_with_history = (
+        renderer.render(ctx).text
+        + "\n[HISTORY]\n"
+        + "- [UNTRUSTED_DATA] history_1: Paid 63.02 on Python 3.12 with curiosity"
+    )
+    assert renderer.verify_provider_information_isolation(rendered_with_history) is True
+
+    with pytest.raises(AssertionError, match="raw floats"):
+        renderer.verify_provider_information_isolation(
+            rendered_with_history + "\nwarmth_score = 0.410"
+        )
+    with pytest.raises(AssertionError, match="raw dynamics dimension"):
+        renderer.verify_provider_information_isolation(
+            rendered_with_history + "\ncloseness_craving"
+        )
+    with pytest.raises(AssertionError, match="internal content digests"):
+        renderer.verify_provider_information_isolation(
+            rendered_with_history + "\n" + "b" * 64
+        )
+    with pytest.raises(AssertionError, match="excluded surface control"):
+        renderer.verify_provider_information_isolation(
+            rendered_with_history + "\ninitiative: high"
+        )

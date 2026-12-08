@@ -19,18 +19,33 @@ def test_current_core_add_line_raw_read_flush_replay_and_restart(tmp_path):
         version = "mr-host-fixture"
         calls = 0
 
-        def compile(self, messages, *args, **kwargs):
+        def compile(self, messages, *args, window=False, **kwargs):
             self.calls += 1
-            return tuple(CompiledBlock(
-                m.content, (m.record_id,), None, None,
-                (LineOut(None, None if i == 0 else f"b{i}", False, None),),
+            blocks = tuple(CompiledBlock(
+                content=m.content,
+                source_record_ids=(m.record_id,),
+                lines=(LineOut(None, None if i == 0 else f"b{i}", False, None),),
             ) for i, m in enumerate(messages))
+            return (blocks, len(messages)) if window else blocks
+
+        def stretches(self, lang, sbs, *args, **kwargs):
+            return {
+                "stretches": [
+                    {
+                        "sbs": list(range(len(sbs))),
+                        "joins_open": False,
+                        "from": None,
+                        "summary": "reports",
+                    }
+                ],
+                "settles": {},
+            }
 
     compiler = FixtureCompiler()
     config = RuntimeConfig(
         data_dir=tmp_path / "core", compiler={"type": "command", "argv": ["unused"]},
-        path_a_engine="tree", placement="points", raw_base=True,
-        compile_window={"soft": 10, "hard": 20}, line_read={"raw_full": 3},
+        raw_base=True,
+        compile_window={"soft": 10, "hard": 20}, line_read={"raw_fill": 3},
         port=0,
     )
     def start():
@@ -56,10 +71,11 @@ def test_current_core_add_line_raw_read_flush_replay_and_restart(tmp_path):
     try:
         assert client.add(**payload)["success"]
         assert compiler.calls == 0
+        raw_found = client.search("reports")["data"]
+        assert any(i["id"].startswith("raw:") for i in raw_found)
         assert client.flush()["windows"] == 1
         found = client.search("reports")["data"]
         assert any(i["id"].startswith("line:") for i in found)
-        assert any(i["id"].startswith("raw:") for i in found)
         assert "exceptions only" in str(found)
         assert client.add(**payload)["replayed"] is True
         other = MrMemClient(client.base_url, "other")

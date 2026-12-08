@@ -369,6 +369,36 @@ def test_t10_host_commit_failure_releases_admission(tmp_path: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+_SLOW_DIM = "agent.slow.test"
+
+
+def _make_slow_decision(*, proposed_value: float, salience: float):
+    from mind_runtime.contracts import Scope, ScopeDomain
+    from mind_runtime.homeostasis.contracts import (
+        CandidateStateDelta,
+        HomeostasisDecision,
+        HomeostasisDisposition,
+    )
+
+    agent_scope = Scope(domain=ScopeDomain.AGENT, agent_id="persona-1", persona_id="persona-1")
+    return HomeostasisDecision(
+        candidate=CandidateStateDelta(
+            target_dimension=_SLOW_DIM,
+            proposed_value=proposed_value,
+            scope=agent_scope,
+            evidence_refs=("evidence-1",),
+            source_event_ref="evt-1",
+            salience=salience,
+            confidence=1.0,
+            observed_at=NOW,
+        ),
+        prior_value=None,
+        decision=HomeostasisDisposition.SLOW_ACCEPT,
+        reason_code="test-slow-accept",
+        decided_at=NOW,
+    )
+
+
 class _SlowDecisionTransition:
     """Gate-path transition that also emits one SLOW_ACCEPT decision."""
 
@@ -376,11 +406,10 @@ class _SlowDecisionTransition:
         self._delegate = delegate
 
     def transition_with_gate(self, transition_input):
-        from tests.expression.test_context_slow_state import make_slow_decision
         from types import SimpleNamespace
 
         result = self._delegate.transition(transition_input)
-        decision = make_slow_decision(proposed_value=0.8, salience=0.88)
+        decision = _make_slow_decision(proposed_value=0.8, salience=0.88)
         return SimpleNamespace(
             transition_result=result,
             slow_decisions=(decision,),
@@ -392,10 +421,9 @@ def _slow_writer_orchestrator(state_db, *, markers, admission=None):
     from mind_runtime.slow_plasticity.writer import SlowPlasticityWriter
     from mind_runtime.state.definitions import StateDefinitionRegistry
     from mind_runtime.state.longitudinal import register_longitudinal_definition
-    from tests.expression.test_context_slow_state import SLOW_DIM
 
     registry = StateDefinitionRegistry()
-    register_longitudinal_definition(registry, key=SLOW_DIM)
+    register_longitudinal_definition(registry, key=_SLOW_DIM)
     backend = SqliteStateBackend(state_db)
     for definition in registry.all():
         backend.save_definition(definition)
@@ -419,7 +447,6 @@ def _slow_writer_orchestrator(state_db, *, markers, admission=None):
 
 def _slow_versions(state_db):
     from mind_runtime.contracts import Scope, ScopeDomain
-    from tests.expression.test_context_slow_state import SLOW_DIM
 
     # The seam derives the slow scope from the turn (no persona in these
     # tests) -> AGENT scope with the 'default' identity.
@@ -428,7 +455,7 @@ def _slow_versions(state_db):
     )
     backend = SqliteStateBackend(state_db)
     try:
-        states = backend.load_slow_states(slow_scope, SLOW_DIM)
+        states = backend.load_slow_states(slow_scope, _SLOW_DIM)
         return sorted(s.version for s in states)
     finally:
         backend.close()
