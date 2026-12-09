@@ -15,7 +15,13 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import (
+    HTTPRedirectHandler,
+    OpenerDirector,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
 
 _VALID_POLICY_PROFILES = frozenset({"production_assistant", "aml_benchmark"})
 _VALID_SEARCH_MODES = frozenset({"path_a", "baseline"})
@@ -40,7 +46,7 @@ def _is_internal_bypass_host(hostname: str) -> bool:
     return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
 
 
-def _opener_for_url(base_url: str):
+def _opener_for_url(base_url: str) -> OpenerDirector:
     host = urlsplit(base_url).hostname or ""
     if _is_internal_bypass_host(host):
         return build_opener(ProxyHandler({}), _NoRedirect())
