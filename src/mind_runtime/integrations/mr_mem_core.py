@@ -6,6 +6,7 @@ No optional MR-Mem implementation package is imported by MR.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 _VALID_POLICY_PROFILES = frozenset({"production_assistant", "aml_benchmark"})
 _VALID_SEARCH_MODES = frozenset({"path_a", "baseline"})
@@ -23,6 +24,27 @@ _VALID_READ_PROFILES = frozenset({"elastic", "aml", "compact"})
 
 class MrMemUnavailable(RuntimeError):
     """An explicitly configured core failed; never reinterpret this as empty memory."""
+
+
+def _is_internal_bypass_host(hostname: str) -> bool:
+    host = hostname.strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in ("localhost", "host.docker.internal") or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        # Dotless Docker/Kubernetes service names (e.g. "mr-mem-aml")
+        return "." not in host
+    return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
+
+
+def _opener_for_url(base_url: str):
+    host = urlsplit(base_url).hostname or ""
+    if _is_internal_bypass_host(host):
+        return build_opener(ProxyHandler({}), _NoRedirect())
+    return build_opener(_NoRedirect())
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -92,7 +114,7 @@ class MrMemClient:
         ).encode("utf-8")
         request = Request(self.base_url.rstrip("/") + route, data=body, headers=headers)
         try:
-            with build_opener(_NoRedirect()).open(request, timeout=self.timeout) as response:
+            with _opener_for_url(self.base_url).open(request, timeout=self.timeout) as response:
                 raw = response.read(16 * 1024 * 1024 + 1)
             if len(raw) > 16 * 1024 * 1024:
                 raise MrMemUnavailable("MR-Mem response exceeds limit")
