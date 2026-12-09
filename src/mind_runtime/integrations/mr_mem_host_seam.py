@@ -1,69 +1,84 @@
 """In-process MR-Mem read & direct-write seam for Mind-Runtime (ADR-0036).
 
 Zero-dependency guarantee:
-- All ``mr_mem.*`` imports happen lazily inside functions/methods so importing
-  ``mind_runtime`` (including ``clean-install`` and ``tests`` CI jobs without
-  ``mr-mem`` installed) never raises ``ImportError``.
-- Each agent gets its own physically isolated ``agent_dir / "mr_mem.sqlite"``
-  bound to its ``facts.sqlite`` via ``SqliteFactsRecordResolver``.
-- Authoritative raw text remains in ``facts.sqlite`` under primary key
-  ``f"evidence-{interaction_id}"``; ``mr_mem.sqlite`` stores only compiled
-  semantic blocks anchored by verified ``SourceRef`` pointers.
+- All ``mr_mem.*`` and ``mr_mem_aml.*`` imports happen lazily inside functions
+  or methods so importing ``mind_runtime`` (including ``clean-install`` and
+  ``tests`` CI jobs without ``mr-mem`` installed) never raises ``ImportError``.
+- Each agent gets its own physically isolated ``agent_dir / "mr_mem_aml"``
+  directory backed by ``mr_mem_aml.server.RuntimeHost`` + ``MemoryRuntime``
+  with ``policy_profile="production_assistant"``, ``search_mode="path_a"``,
+  ``tenant_isolation="per_user"``, and ``line_read={"profile": "elastic"}``.
+- Long-term memory receives complete, ``<mr_ir>``-stripped ``{user, assistant}``
+  message pairs post-commit after passing ``ExpressionGuard``.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import importlib.util
+import json
 import logging
-from collections.abc import Mapping, Sequence
+import os
+import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from mind_runtime.contracts import Observation, Scope, ScopeDomain, Situation
 from mind_runtime.contracts.historical import HistoricalContextBundle, HistoricalContextItem
-from mind_runtime.facts.persistence import FactBackend
-from mind_runtime.memory.retrieval import DEFAULT_SURFACE_BUDGET, MemorySurfaceBudget
+from mind_runtime.integrations.mr_mem_core_history import MR_MEM_ELASTIC_SURFACE_BUDGET
+from mind_runtime.memory.retrieval import MemorySurfaceBudget
 from mind_runtime.memory.retrieval_composition import _query_text
-from mind_runtime.semantic_ir.contracts import DurableSemanticUnit
 
 _logger = logging.getLogger("mind_runtime.integrations.mr_mem_host_seam")
 
-_SOURCE_NAMESPACE = "mind-runtime.user-evidence"
-_SOURCE_REVISION = "v1"
-_COMPILER_VERSION = "mr-semantic-ir-v1"
+_IGNORED_META_IDS = frozenset({"meta:no_recorded_evidence"})
+_NEW_SECTION_RE = re.compile(r"\nNEW[:：]\n")
+_SBS_SECTION_RE = re.compile(r"\nSBS[:：]\n")
+_MESSAGE_LINE_RE = re.compile(r"^\[M(\d+)[^\]]*?\s(\S+)\] ?(.*)$")
 
 
 def is_mr_mem_available() -> bool:
-    """Return True iff the paired ``mr_mem.integrations.host_seam`` module is importable."""
-    try:
-        return importlib.util.find_spec("mr_mem.integrations.host_seam") is not None
-    except (ImportError, ModuleNotFoundError, ValueError):
-        return False
-
-
-def _extract_evidence_text(payload: object) -> str | None:
-    if isinstance(payload, Mapping):
-        text = payload.get("text")
-        if isinstance(text, str) and text.strip():
-            return text
-        return None
-    if isinstance(payload, str) and payload.strip():
-        return payload
-    return None
-
-
-def _sha256_hex(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    """Return True iff ``mr_mem_aml.server`` (or legacy host seam) is importable."""
+    for module_name in ("mr_mem_aml.server", "mr_mem.integrations.host_seam"):
+        try:
+            if importlib.util.find_spec(module_name) is not None:
+                return True
+        except (ImportError, ModuleNotFoundError, ValueError):
+            continue
+    return False
 
 
 def _short_tag(raw_id: str) -> str:
     return hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:12]
 
 
+def _resolve_tz_minutes(tz_name: str | None = None) -> int:
+    """Convert an IANA timezone name (default ``MR_USER_TZ`` / ``Asia/Shanghai``) to UTC offset."""
+    raw_env = os.environ.get("MR_USER_TZ", "Asia/Shanghai")
+    effective = (tz_name if tz_name is not None else raw_env).strip() or "Asia/Shanghai"
+    offset = None
+    try:
+        offset = datetime.now(ZoneInfo(effective)).utcoffset()
+    except Exception:  # noqa: BLE001
+        try:
+            dateutil_tz = importlib.import_module("dateutil.tz")
+            tzinfo = dateutil_tz.gettz(effective)
+            if tzinfo is not None:
+                offset = datetime.now(tzinfo).utcoffset()
+        except Exception:  # noqa: BLE001
+            offset = None
+    if offset is None:
+        return 480 if effective == "Asia/Shanghai" else 0
+    minutes = int(round(offset.total_seconds() / 60.0))
+    return max(-840, min(840, minutes))
+
+
 class _TurnClock:
-    """Turn-aligned UTC clock passed to ``HostMemoryEngine``."""
+    """Turn-aligned UTC clock passed to ``MemoryRuntime`` for bitemporal consistency."""
 
     def __init__(self) -> None:
         self._override: datetime | None = None
@@ -77,127 +92,56 @@ class _TurnClock:
         return datetime.now(UTC)
 
 
-class _InProcessAuthorizer:
-    """Fail-closed per-agent ACL authorizer bound to one runtime/user pair."""
+class _OfflinePassThroughCompiler:
+    """Deterministic zero-network compiler fixture matching ``MR-Mem/scripts/smoke_offline.py``.
 
-    def __init__(self, *, principal_id: str, workspace_id: str, user_id: str) -> None:
-        self._principal_id = principal_id
-        self._workspace_id = workspace_id
-        self._user_id = user_id
-
-    def assert_allowed(
-        self, *, principal_id: str, workspace_id: str, user_id: str, action: str
-    ) -> None:
-        if (
-            principal_id != self._principal_id
-            or workspace_id != self._workspace_id
-            or user_id != self._user_id
-            or action not in ("memory.read", "memory.write")
-        ):
-            raise PermissionError(
-                f"unauthorized in-process memory access: principal={principal_id!r} "
-                f"workspace={workspace_id!r} user={user_id!r} action={action!r}"
-            )
-
-
-class SqliteFactsRecordResolver:
-    """Authoritative ``HostRecordResolver`` over ``facts.sqlite`` user evidence.
-
-    Aligns with ``runtime_adapter.py``'s real primary key ``f"evidence-{interaction_id}"``
-    and dictionary payload ``{"text": user_message}`` (with plain ``str`` fallback).
+    Used only when ``MR_MEM_RUNTIME_CONFIG`` is unset (offline unit tests and CI without
+    external model credentials), allowing ``RuntimeHost.add`` -> ``SourceStore`` /
+    ``line_read`` -> ``RuntimeHost.search`` -> ``RuntimeHost.purge`` to run end-to-end
+    with zero network calls.
     """
 
-    SOURCE_NAMESPACE = _SOURCE_NAMESPACE
+    def complete(self, prompt: str) -> str:
+        if _SBS_SECTION_RE.search(prompt):
+            body = _SBS_SECTION_RE.split(prompt, maxsplit=1)[1]
+            opened = len(re.findall(r"^o\d+\b", body, re.M))
+            sbs = len(re.findall(r"^s\d+\b", body, re.M))
+            start = "o1" if opened else "s1"
+            end = f"s{max(sbs, 1)}"
+            archive_end = "ARCHIVE_END" in prompt
+            stretch: dict[str, Any] = {
+                "sbs": f"{start}-{end}",
+                "from": None,
+                "closed": archive_end,
+            }
+            if archive_end:
+                stretch["summary"] = "offline pass-through stretch summary"
+            return json.dumps({"stretches": [stretch], "settles": {}}, ensure_ascii=False)
 
-    def __init__(self, fact_backend: FactBackend, *, user_id: str) -> None:
-        self._fact_backend = fact_backend
-        self._user_id = user_id
-        self._user_scope = Scope(domain=ScopeDomain.USER, user_id=user_id)
-
-    @staticmethod
-    def evidence_record_id(interaction_id: str) -> str:
-        return f"evidence-{interaction_id}"
-
-    def build_source_ref(self, *, interaction_id: str, session_id: str) -> Any | None:
-        """Build the authoritative ``SourceRef`` for a committed turn's user evidence."""
-        from mr_mem.memory.source import SourceRef
-
-        record_id = self.evidence_record_id(interaction_id)
-        pair = self._fact_backend.find_evidence(self._user_scope, record_id)
-        if pair is None:
-            return None
-        evidence, _stored_ix = pair
-        text = _extract_evidence_text(evidence.payload)
-        if text is None:
-            return None
-        effective_session = session_id.strip() or interaction_id
-        return SourceRef(
-            source_namespace=self.SOURCE_NAMESPACE,
-            session_id=effective_session,
-            record_id=evidence.id,
-            occurred_at=evidence.occurred_at.astimezone(UTC),
-            revision=_SOURCE_REVISION,
-            fingerprint=_sha256_hex(text),
+        parts = _NEW_SECTION_RE.split(prompt, maxsplit=1)
+        body = parts[1] if len(parts) > 1 else prompt
+        messages = [
+            match
+            for line in body.split("\n")
+            if (match := _MESSAGE_LINE_RE.match(line)) is not None
+        ]
+        if not messages:
+            return "JSON:\n[]\nSTOP: M0"
+        sbs_rows = [
+            {
+                "turns": f"M{m.group(1)}",
+                "text": m.group(3),
+                "when": "before",
+                "status": "confirmed",
+                "standing": False,
+            }
+            for m in messages
+        ]
+        return (
+            "JSON:\n"
+            + json.dumps(sbs_rows, ensure_ascii=False)
+            + f"\nSTOP: M{messages[-1].group(1)}"
         )
-
-    def current_record_ref(
-        self,
-        *,
-        context: Any,
-        source_namespace: str,
-        session_id: str,
-        record_id: str,
-    ) -> Any | None:
-        from mr_mem.memory.source import SourceRef
-
-        if (
-            source_namespace != self.SOURCE_NAMESPACE
-            or getattr(context, "user_id", None) != self._user_id
-            or not isinstance(session_id, str)
-            or not session_id.strip()
-            or not isinstance(record_id, str)
-            or not record_id.strip()
-        ):
-            return None
-        pair = self._fact_backend.find_evidence(self._user_scope, record_id)
-        if pair is None:
-            return None
-        evidence, _stored_ix = pair
-        text = _extract_evidence_text(evidence.payload)
-        if text is None:
-            return None
-        return SourceRef(
-            source_namespace=self.SOURCE_NAMESPACE,
-            session_id=session_id,
-            record_id=evidence.id,
-            occurred_at=evidence.occurred_at.astimezone(UTC),
-            revision=_SOURCE_REVISION,
-            fingerprint=_sha256_hex(text),
-        )
-
-    def render_record(
-        self,
-        *,
-        context: Any,
-        source_namespace: str,
-        session_id: str,
-        record_id: str,
-        expected_ref: Any | None = None,
-    ) -> str | None:
-        current = self.current_record_ref(
-            context=context,
-            source_namespace=source_namespace,
-            session_id=session_id,
-            record_id=record_id,
-        )
-        if current is None:
-            return None
-        if expected_ref is not None and current != expected_ref:
-            return None
-        pair = self._fact_backend.find_evidence(self._user_scope, record_id)
-        if pair is None:
-            return None
-        return _extract_evidence_text(pair[0].payload)
 
 
 class MrMemInProcessHistory:
@@ -207,10 +151,12 @@ class MrMemInProcessHistory:
         self,
         binding: MrMemInProcessBinding,
         *,
-        budget: MemorySurfaceBudget = DEFAULT_SURFACE_BUDGET,
+        budget: MemorySurfaceBudget = MR_MEM_ELASTIC_SURFACE_BUDGET,
+        enforce_bitemporal_cutoff: bool = False,
     ) -> None:
         self._binding = binding
         self._budget = budget
+        self.enforce_bitemporal_cutoff = bool(enforce_bitemporal_cutoff)
 
     def read(
         self,
@@ -237,25 +183,38 @@ class MrMemInProcessHistory:
 
         hits = self._binding.search_as_of(
             query_text,
-            limit=min(self._budget.max_items * 2, 100),
-            as_of=clock,
+            limit=min(self._budget.max_items, 100),
+            as_of=clock if self.enforce_bitemporal_cutoff else None,
         )
         remaining = self._budget.max_characters
+        seen_ids: set[str] = set()
         seen_content: set[str] = set()
         selected: list[HistoricalContextItem] = []
 
-        for rank, item in enumerate(hits):
-            content = str(getattr(item, "content", "")).strip()
-            if not content or content in seen_content or len(content) > remaining:
+        for rank, row in enumerate(hits):
+            if isinstance(row, Mapping):
+                raw_id = str(row.get("id", f"hit-{rank}")).strip()
+                content = str(row.get("content", "")).strip()
+            else:
+                raw_id = str(getattr(row, "item_id", f"hit-{rank}")).strip()
+                content = str(getattr(row, "content", "")).strip()
+            if raw_id in _IGNORED_META_IDS:
                 continue
-            raw_id = str(getattr(item, "item_id", f"hit-{rank}"))
+            if (
+                not raw_id
+                or not content
+                or raw_id in seen_ids
+                or content in seen_content
+                or len(content) > remaining
+            ):
+                continue
             short_id = _short_tag(raw_id)
             locator = f"mrmem-ip:{self._binding.agent_id}:{short_id}"
             selected.append(
                 HistoricalContextItem(
-                    item_id=f"mrmem-ip:{rank:02d}:{short_id}",
+                    item_id=f"mrmem-ip:{rank:03d}:{short_id}",
                     scope=scope,
-                    external_id=f"mrmem-{short_id}",
+                    external_id=raw_id,
                     kind="memory.mr_mem_projection",
                     proposition=content,
                     source_refs=(locator,),
@@ -263,6 +222,7 @@ class MrMemInProcessHistory:
                     relevance_hint=None,
                 )
             )
+            seen_ids.add(raw_id)
             seen_content.add(content)
             remaining -= len(content)
             if len(selected) >= self._budget.max_items:
@@ -285,188 +245,218 @@ class MrMemInProcessHistory:
 
 
 class MrMemInProcessBinding:
-    """Single-agent in-process ``HostMemoryEngine`` read/write binding."""
+    """Single-agent in-process ``mr_mem_aml.server.RuntimeHost`` read/write binding."""
 
     def __init__(
         self,
         *,
-        db_path: Path | str,
-        fact_backend: FactBackend,
+        data_dir: Path | str | None = None,
         agent_id: str,
         user_id: str,
+        db_path: Path | str | None = None,
+        runtime_config_path: Path | str | None = None,
     ) -> None:
-        from mr_mem.integrations.host_seam import HostMemoryEngine
-        from mr_mem.integrations.workbench_host import UserContextBinder
+        from mr_mem_aml.compiler import SemanticCompiler
+        from mr_mem_aml.config import RuntimeConfig
+        from mr_mem_aml.runtime import MemoryRuntime
+        from mr_mem_aml.server import RuntimeHost
+
+        if data_dir is not None:
+            resolved_dir = Path(data_dir)
+        elif db_path is not None:
+            candidate = Path(db_path)
+            resolved_dir = (
+                candidate.parent / "mr_mem_aml"
+                if candidate.suffix == ".sqlite"
+                else candidate
+            )
+        else:
+            raise ValueError("data_dir is required for MrMemInProcessBinding")
 
         self.agent_id = agent_id
         self.user_id = user_id
         self.user_scope = Scope(domain=ScopeDomain.USER, user_id=user_id)
-        self.db_path = Path(db_path)
-
+        self.data_dir = resolved_dir
         self._clock = _TurnClock()
-        self._engine = HostMemoryEngine(
-            self.db_path,
-            origin_runtime_id=agent_id,
-            clock=self._clock,
-        )
-        self._resolver = SqliteFactsRecordResolver(fact_backend, user_id=user_id)
-        principal_id = f"mind-runtime:{agent_id}"
-        workspace_id = f"agent:{agent_id}"
-        self._authorizer = _InProcessAuthorizer(
-            principal_id=principal_id,
-            workspace_id=workspace_id,
-            user_id=user_id,
-        )
-        binder = UserContextBinder(self._authorizer)
-        resolvers = {SqliteFactsRecordResolver.SOURCE_NAMESPACE: self._resolver}
-        self._read_session = self._engine.bind_session(
-            binder=binder,
-            authorizer=self._authorizer,
-            resolvers=resolvers,
-            authenticated_principal_id=principal_id,
-            workspace_id=workspace_id,
-            target_user_id=user_id,
-            capability="memory.read",
-        )
-        self._write_session = self._engine.bind_session(
-            binder=binder,
-            authorizer=self._authorizer,
-            resolvers=resolvers,
-            authenticated_principal_id=principal_id,
-            workspace_id=workspace_id,
-            target_user_id=user_id,
-            capability="memory.write",
-        )
+
+        tz_minutes = _resolve_tz_minutes()
+        cfg_env = os.environ.get("MR_MEM_RUNTIME_CONFIG", "").strip()
+        effective_cfg_path = runtime_config_path or (cfg_env if cfg_env else None)
+
+        if effective_cfg_path is not None:
+            loaded = RuntimeConfig.load(effective_cfg_path)
+            config = dataclasses.replace(
+                loaded,
+                data_dir=self.data_dir,
+                policy_profile="production_assistant",
+                search_mode="path_a",
+                tenant_isolation="per_user",
+                raw_base=True,
+                raw_pieces=True,
+                line_read=loaded.line_read or {"profile": "elastic"},
+                tz_minutes=loaded.tz_minutes if loaded.tz_minutes != 0 else tz_minutes,
+            )
+
+            def _build_runtime(tenant_cfg: Any) -> Any:
+                return MemoryRuntime(tenant_cfg, clock=self._clock)
+        else:
+            config = RuntimeConfig(
+                data_dir=self.data_dir,
+                compiler={"type": "command", "argv": ["unused"]},
+                policy_profile="production_assistant",
+                search_mode="path_a",
+                tenant_isolation="per_user",
+                raw_base=True,
+                raw_pieces=True,
+                line_read={"profile": "elastic"},
+                tz_minutes=tz_minutes,
+                compile_before_search=False,
+                keep_raw_on_compile_failure=True,
+            )
+
+            def _build_runtime(tenant_cfg: Any) -> Any:
+                return MemoryRuntime(
+                    tenant_cfg,
+                    compiler=SemanticCompiler(
+                        _OfflinePassThroughCompiler(),
+                        scene=tenant_cfg.scene,
+                        tz_minutes=tenant_cfg.tz_minutes,
+                    ),
+                    clock=self._clock,
+                )
+
+        self._config = config
+        self._host = RuntimeHost(_build_runtime, config=config)
 
     def history_provider(
-        self, *, budget: MemorySurfaceBudget = DEFAULT_SURFACE_BUDGET
+        self,
+        *,
+        budget: MemorySurfaceBudget = MR_MEM_ELASTIC_SURFACE_BUDGET,
+        enforce_bitemporal_cutoff: bool = False,
     ) -> MrMemInProcessHistory:
-        return MrMemInProcessHistory(self, budget=budget)
+        return MrMemInProcessHistory(
+            self,
+            budget=budget,
+            enforce_bitemporal_cutoff=enforce_bitemporal_cutoff,
+        )
 
     def search_as_of(
         self,
         query_text: str,
         *,
         limit: int = 8,
-        as_of: datetime | None = None,
-    ) -> tuple[Any, ...]:
+        as_of: datetime | str | None = None,
+    ) -> tuple[dict[str, Any], ...]:
         bounded_limit = max(1, min(int(limit), 100))
-        return tuple(
-            self._read_session.search(
-                query_text,
-                limit=bounded_limit,
-                mode="path_a",
-                as_of=as_of,
-            )
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "query": query_text[:4096],
+            "top_k": bounded_limit,
+        }
+        if as_of is not None:
+            if isinstance(as_of, datetime):
+                payload["as_of"] = as_of.astimezone(UTC).isoformat()
+            elif isinstance(as_of, str) and as_of.strip():
+                payload["as_of"] = as_of.strip()
+            else:
+                raise ValueError("MR-Mem as_of must be a datetime or nonempty timestamp string")
+        result = self._host.search(
+            payload,
+            "path_a",
+            policy_profile="production_assistant",
         )
+        data = result.get("data")
+        if not isinstance(data, list):
+            return ()
+        return tuple(row for row in data if isinstance(row, dict))
 
-    def _find_active_memory_to_supersede(self, *queries: str) -> str | None:
-        from mr_mem.memory.contracts import MemoryLifecycle
-
-        for raw_query in queries:
-            query = raw_query.strip()
-            if not query:
-                continue
-            hits = self._read_session.search(query, limit=3, mode="baseline")
-            for hit in hits:
-                raw_id = str(getattr(hit, "item_id", ""))
-                parent_id = getattr(hit, "parent_id", None)
-                if raw_id.startswith("memory:"):
-                    candidate_id = raw_id.removeprefix("memory:")
-                elif isinstance(parent_id, str) and parent_id.startswith("memory:"):
-                    candidate_id = parent_id.removeprefix("memory:")
-                else:
-                    continue
-                existing = self._read_session.get_by_id(candidate_id)
-                if existing is not None and existing.lifecycle is MemoryLifecycle.ACTIVE:
-                    return str(existing.memory_id)
-        return None
-
-    def commit_durable_units(
+    def commit_turn_messages(
         self,
         *,
         interaction_id: str,
         session_id: str,
+        user_message: str,
+        assistant_prose: str,
         occurred_at: datetime,
-        durable_units: Sequence[DurableSemanticUnit],
     ) -> list[dict[str, Any]]:
-        """Persist grounded durable units into this agent's ``mr_mem.sqlite`` post-commit."""
-        if not durable_units:
+        """Persist a complete, ``<mr_ir>``-stripped ``{user, assistant}`` turn into MR-Mem."""
+        if not user_message.strip() or not assistant_prose.strip():
             return []
-
-        from mr_mem.integrations.path_a_ingest import CommitSignal, ThreadSignal
-
-        ref = self._resolver.build_source_ref(
-            interaction_id=interaction_id,
-            session_id=session_id,
-        )
-        if ref is None:
-            _logger.warning(
-                "MR-Mem skip direct write: authoritative evidence-%s missing in facts.sqlite",
-                interaction_id,
-            )
-            return []
-
-        receipts: list[dict[str, Any]] = []
-        self._clock.set(occurred_at)
+        effective_session = session_id.strip() or f"default:{self.agent_id}"
+        request_id = f"mr-turn:{self.agent_id}:{interaction_id}"
+        occurred_utc = occurred_at.astimezone(UTC)
+        ts_ms = int(occurred_utc.timestamp() * 1000)
+        messages = [
+            {
+                "role": "user",
+                "content": user_message,
+                "timestamp": ts_ms,
+            },
+            {
+                "role": "assistant",
+                "content": assistant_prose,
+                "timestamp": ts_ms,
+            },
+        ]
+        self._clock.set(occurred_utc)
         try:
-            for unit in durable_units:
-                content = unit.summary.strip()
-                if not content:
-                    continue
-                attrs: list[tuple[str, str]] = [("kind", unit.kind)]
-                if unit.time_expr is not None and unit.time_expr.strip():
-                    attrs.append(("time_expr", unit.time_expr.strip()))
-
-                if unit.action == "admit":
-                    commit_sig = (
-                        CommitSignal(question=content, summary=content)
-                        if unit.kind == "commitment"
-                        else None
-                    )
-                    thread_sig = (
-                        ThreadSignal(action="track", question=content, summary=content)
-                        if unit.kind == "question"
-                        else None
-                    )
-                    receipt = self._write_session.write(
-                        content=content,
-                        source_refs=(ref,),
-                        compiler_version=_COMPILER_VERSION,
-                        attributes=tuple(attrs),
-                        thread_signal=thread_sig,
-                        commit_signal=commit_sig,
-                    )
-                    receipts.append(
-                        {
-                            "memory_id": receipt.memory_id,
-                            "action": unit.action,
-                            "kind": unit.kind,
-                        }
-                    )
-                elif unit.action == "retract":
-                    supersedes_id = self._find_active_memory_to_supersede(
-                        content, unit.quote
-                    )
-                    attrs.append(("action", "retract"))
-                    receipt = self._write_session.write(
-                        content=content,
-                        source_refs=(ref,),
-                        compiler_version=_COMPILER_VERSION,
-                        attributes=tuple(attrs),
-                        supersedes_memory_id=supersedes_id,
-                    )
-                    entry: dict[str, Any] = {
-                        "memory_id": receipt.memory_id,
-                        "action": unit.action,
-                        "kind": unit.kind,
-                    }
-                    if supersedes_id is not None:
-                        entry["supersedes_memory_id"] = supersedes_id
-                    receipts.append(entry)
+            self._host.add(
+                {
+                    "request_id": request_id,
+                    "user_id": self.user_id,
+                    "session_id": effective_session,
+                    "messages": messages,
+                }
+            )
         finally:
             self._clock.set(None)
-        return receipts
+        return [
+            {
+                "request_id": request_id,
+                "session_id": effective_session,
+                "record_ids": [f"{request_id}:0", f"{request_id}:1"],
+            }
+        ]
+
+    def discover(
+        self,
+        query_text: str,
+        *,
+        top_k: int = 2,
+        as_of: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Orthogonal V_logic discovery interface (never mixed into routine history readout)."""
+        bounded_top_k = max(1, min(int(top_k), 100))
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "query": query_text[:4096],
+            "top_k": bounded_top_k,
+        }
+        if as_of is not None:
+            payload["as_of"] = as_of.astimezone(UTC).isoformat()
+        result: dict[str, Any] = self._host.discover(payload)
+        return result
+
+    def purge(
+        self,
+        *,
+        session_id: str | None = None,
+        record_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Six-layer physical cascade erase bound to this agent's user scope."""
+        payload: dict[str, Any] = {"user_id": self.user_id}
+        if session_id is not None:
+            if not isinstance(session_id, str) or not session_id.strip():
+                raise ValueError("session_id must be a nonempty string")
+            payload["session_id"] = session_id.strip()
+        if record_ids is not None:
+            if not isinstance(record_ids, list) or any(
+                not isinstance(r, str) or not r.strip() for r in record_ids
+            ):
+                raise ValueError("record_ids must be a list of nonempty strings")
+            payload["record_ids"] = [r.strip() for r in record_ids]
+        result: dict[str, Any] = self._host.purge(payload)
+        return result
 
     def close(self) -> None:
-        self._engine.close()
+        self._host.close()

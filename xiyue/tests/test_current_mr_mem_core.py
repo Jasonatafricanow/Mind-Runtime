@@ -79,7 +79,10 @@ def test_current_core_add_line_raw_read_flush_replay_and_restart(tmp_path):
         assert "exceptions only" in str(found)
         assert client.add(**payload)["replayed"] is True
         other = MrMemClient(client.base_url, "other")
-        assert other.search("reports")["data"] == []
+        other_rows = other.search("reports")["data"]
+        assert all(i["id"] == "meta:no_recorded_evidence" for i in other_rows)
+        other_aml = MrMemClient(client.base_url, "other", policy_profile="aml_benchmark")
+        assert other_aml.search("reports")["data"] == []
         changed = {**payload, "messages": [{"role": "user", "content": "changed"}]}
         with pytest.raises(MrMemUnavailable, match="HTTP 422"):
             client.add(**changed)

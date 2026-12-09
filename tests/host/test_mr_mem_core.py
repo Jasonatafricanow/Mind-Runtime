@@ -139,3 +139,110 @@ def test_unreachable_core_is_unavailable():
     server.server_close()
     with pytest.raises(MrMemUnavailable, match="transport"):
         MrMemClient(f"http://127.0.0.1:{port}", "u1", timeout=2).search("anything")
+
+
+def test_policy_headers_as_of_discover_and_purge(raw_service):
+    origin, seen, reply = raw_service
+    client = MrMemClient(origin, "u1")
+    assert client.policy_profile == "production_assistant"
+    assert client.search_mode == "path_a"
+    assert client.read_profile == "elastic"
+
+    reply["body"] = json.dumps({"data": [{"id": "line:1", "content": "ok"}]}).encode()
+    client.search("hello", top_k=5, as_of="2026-12-09T08:00:00+00:00")
+    path, headers, raw_body = seen[-1]
+    lower_headers = {k.lower(): v for k, v in headers.items()}
+    assert path == "/search"
+    assert lower_headers["x-mrmem-policy-profile"] == "production_assistant"
+    assert lower_headers["x-mrmem-search-mode"] == "path_a"
+    parsed_body = json.loads(raw_body)
+    assert parsed_body == {
+        "user_id": "u1",
+        "query": "hello",
+        "top_k": 5,
+        "profile": "elastic",
+        "as_of": "2026-12-09T08:00:00+00:00",
+    }
+
+    baseline_client = MrMemClient(origin, "u1", search_mode="baseline")
+    baseline_client.search("hello", top_k=5)
+    assert "profile" not in json.loads(seen[-1][2])
+
+    unprofiled_client = MrMemClient(origin, "u1", read_profile=None)
+    unprofiled_client.search("hello", top_k=5)
+    assert "profile" not in json.loads(seen[-1][2])
+
+    reply["body"] = json.dumps({"mode": "query", "data": [{"id": "sb:1"}]}).encode()
+    disc = client.discover("underlying pattern", top_k=2, as_of="2026-12-09T08:00:00+00:00")
+    assert disc["data"] == [{"id": "sb:1"}]
+    d_path, _, d_raw = seen[-1]
+    assert d_path == "/discover"
+    assert json.loads(d_raw) == {
+        "user_id": "u1",
+        "query": "underlying pattern",
+        "top_k": 2,
+        "as_of": "2026-12-09T08:00:00+00:00",
+    }
+
+    reply["body"] = json.dumps(
+        {"status": "ok", "user_id": "u1", "purged_records": 2, "purged_memories": 1}
+    ).encode()
+    purged = client.purge(session_id="s-1", record_ids=["r1:0", "r1:1"])
+    assert purged["purged_records"] == 2
+    p_path, _, p_raw = seen[-1]
+    assert p_path == "/admin/purge"
+    assert json.loads(p_raw) == {
+        "user_id": "u1",
+        "session_id": "s-1",
+        "record_ids": ["r1:0", "r1:1"],
+    }
+
+    with pytest.raises(ValueError, match="policy_profile"):
+        MrMemClient(origin, "u1", policy_profile="invalid")
+    with pytest.raises(ValueError, match="search_mode"):
+        MrMemClient(origin, "u1", search_mode="invalid")
+    with pytest.raises(ValueError, match="read_profile"):
+        MrMemClient(origin, "u1", read_profile="invalid")
+
+
+def test_admin_token_env_used_for_purge_and_flush_with_fallback(raw_service, monkeypatch):
+    origin, seen, reply = raw_service
+    monkeypatch.setenv("MR_MEM_USER_TOK", "user-secret")
+    monkeypatch.setenv("MR_MEM_ADMIN_TOK", "admin-secret")
+
+    client = MrMemClient(
+        origin,
+        "u1",
+        token_env="MR_MEM_USER_TOK",
+        admin_token_env="MR_MEM_ADMIN_TOK",
+        exclusive_instance=True,
+    )
+    reply["body"] = json.dumps({"data": [{"id": "line:1", "content": "ok"}]}).encode()
+    client.search("hello")
+    assert seen[-1][1]["Authorization"] == "Bearer user-secret"
+
+    reply["body"] = json.dumps({"status": "ok", "purged_records": 1}).encode()
+    client.purge(session_id="s-1")
+    assert seen[-1][0] == "/admin/purge"
+    assert seen[-1][1]["Authorization"] == "Bearer admin-secret"
+
+    reply["body"] = json.dumps({"status": "ok", "windows": 0}).encode()
+    client.flush()
+    assert seen[-1][0] == "/admin/flush"
+    assert seen[-1][1]["Authorization"] == "Bearer admin-secret"
+
+    # Fallback to token_env when admin_token_env is None
+    fallback = MrMemClient(
+        origin, "u1", token_env="MR_MEM_USER_TOK", exclusive_instance=True
+    )
+    fallback.purge(session_id="s-1")
+    assert seen[-1][1]["Authorization"] == "Bearer user-secret"
+    fallback.flush()
+    assert seen[-1][1]["Authorization"] == "Bearer user-secret"
+
+    # Vanishing admin token fails closed (never downgrades silently to user token)
+    monkeypatch.delenv("MR_MEM_ADMIN_TOK")
+    with pytest.raises(MrMemUnavailable, match="authentication"):
+        client.purge(session_id="s-1")
+    with pytest.raises(ValueError, match="admin authentication"):
+        MrMemClient(origin, "u1", admin_token_env="MR_MEM_ADMIN_TOK")

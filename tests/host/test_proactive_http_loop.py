@@ -42,12 +42,17 @@ def _receipts(db: Path) -> list[tuple[str, str, str]]:
         return [(str(r[0]), str(r[1]), str(r[2])) for r in conn.execute(q).fetchall()]
 
 
-def _mr_mem_count(db: Path) -> int | None:
-    if not db.is_file():
+def _mr_mem_count(aml_dir: Path) -> int | None:
+    if not aml_dir.is_dir():
         return None
-    with sqlite3.connect(str(db)) as conn:
-        row = conn.execute("SELECT COUNT(1) FROM canonical_memory").fetchone()
-        return int(row[0]) if row else 0
+    total = 0
+    found = False
+    for db in aml_dir.rglob("aml_source.sqlite"):
+        found = True
+        with sqlite3.connect(str(db)) as conn:
+            row = conn.execute("SELECT COUNT(1) FROM messages").fetchone()
+            total += int(row[0]) if row else 0
+    return total if found else None
 
 
 def test_proactive_http_full_loop_and_anti_spam_gates(tmp_path: Path) -> None:
@@ -100,8 +105,8 @@ def test_proactive_http_full_loop_and_anti_spam_gates(tmp_path: Path) -> None:
             },
         )
         assert c1.status_code == 200 and c1.json()["ok"] is True
-        mem_db = tmp_path / "agents" / "xiyue" / "mr_mem.sqlite"
-        mem_before = _mr_mem_count(mem_db)
+        mem_dir = tmp_path / "agents" / "xiyue" / "mr_mem_aml"
+        mem_before = _mr_mem_count(mem_dir)
 
         # 2. +5m (10:05 local): active_conversation gate defers tick
         tk_a = tick(t0 + timedelta(minutes=5))
@@ -152,7 +157,7 @@ def test_proactive_http_full_loop_and_anti_spam_gates(tmp_path: Path) -> None:
         assert ok_c.status_code == 200 and ok_c.json()["ok"] is True
         delivery_db = tmp_path / "agents" / "xiyue" / "delivery.sqlite"
         assert len(_receipts(delivery_db)) == 1 and _receipts(delivery_db)[0][1] == "wb-outbox-001"
-        assert _mr_mem_count(mem_db) == mem_before
+        assert _mr_mem_count(mem_dir) == mem_before
 
         # 7-8. Quiet hours (02:30 local) & next daytime (unanswered proactive) both defer
         tk_q = tick(datetime(2026, 12, 8, 18, 30, tzinfo=UTC))
