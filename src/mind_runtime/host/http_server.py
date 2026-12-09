@@ -85,6 +85,7 @@ from mind_runtime.homeostasis.policy import (
 from mind_runtime.host.interaction_quantification import (
     compute_outer_interaction_quantification,
 )
+from mind_runtime.host.memory_sync_outbox import MemorySyncOutbox
 from mind_runtime.host.proactive_ledger import ProactiveDeliveryLedger
 from mind_runtime.host.process_lock import (
     AgentDirectoryLock,
@@ -263,6 +264,58 @@ def xiyue_v0_profile() -> PersonaProfile:
             ),
         ),
     )
+
+
+def assistant_default_profile() -> PersonaProfile:
+    """Neutral built-in assistant persona profile for generic deployments."""
+    base = kayla_v0_profile()
+    return PersonaProfile(persona_id="assistant_default", dimensions=base.dimensions)
+
+
+def _load_personas_from_dir(personas_dir: Path | str) -> dict[str, PersonaProfile]:
+    """Load external persona profiles from JSON (or YAML if PyYAML installed) files."""
+    root = Path(personas_dir)
+    if not root.is_dir():
+        return {}
+    loaded: dict[str, PersonaProfile] = {}
+    for entry in sorted(root.iterdir()):
+        if not entry.is_file() or entry.suffix.lower() not in (".json", ".yaml", ".yml"):
+            continue
+        raw_text = entry.read_text(encoding="utf-8")
+        if entry.suffix.lower() == ".json":
+            data = json.loads(raw_text)
+        else:
+            try:
+                import yaml  # type: ignore[import-untyped]
+
+                data = yaml.safe_load(raw_text)
+            except ImportError:
+                _logger.warning("Skipping YAML persona %s: PyYAML not installed", entry.name)
+                continue
+        if not isinstance(data, dict):
+            continue
+        agent_key = validate_agent_id(str(data.get("agent_id") or entry.stem))
+        persona_id = str(data.get("persona_id") or f"{agent_key}_v0").strip()
+        raw_dims = data.get("dimensions")
+        if isinstance(raw_dims, list) and raw_dims:
+            dims = tuple(
+                AffectiveDimensionProfile(
+                    dimension=str(d["dimension"]),
+                    initial_value=float(d["initial_value"]),
+                    baseline=float(d["baseline"]),
+                    floor=float(d.get("floor", 0.0)),
+                    ceiling=float(d.get("ceiling", 1.0)),
+                    sensitivity=float(d.get("sensitivity", 0.7)),
+                    recovery_rate=float(d.get("recovery_rate", 0.1)),
+                    growth_profile=(),
+                    coupling_profile=(),
+                )
+                for d in raw_dims
+            )
+        else:
+            dims = assistant_default_profile().dimensions
+        loaded[agent_key] = PersonaProfile(persona_id=persona_id, dimensions=dims)
+    return loaded
 
 
 def _default_affect_rules() -> tuple[AffectExpressionRule, ...]:
@@ -734,6 +787,10 @@ class _HttpAgentStatusProvider:
         )
 
 
+class AgentAccessForbiddenError(Exception):
+    """Raised when an agent_id is outside the pool's allowed_agents policy."""
+
+
 @dataclass(frozen=True)
 class _SlotBundle:
     adapter: XiyueMRAdapter
@@ -748,6 +805,7 @@ class _SlotBundle:
     clock: _SlotClock
     user_scope: Scope
     proactive_ledger: ProactiveDeliveryLedger
+    memory_sync_outbox: MemorySyncOutbox
     ticker: CognitiveTicker
     intent_lifecycle: IntentLifecycleService
     closeables: tuple[_Closeable, ...]
@@ -898,6 +956,7 @@ class _AgentSlot:
         self.clock = bundle.clock
         self.user_scope = bundle.user_scope
         self.proactive_ledger = bundle.proactive_ledger
+        self.memory_sync_outbox = bundle.memory_sync_outbox
         self.ticker = bundle.ticker
         self.intent_lifecycle = bundle.intent_lifecycle
         self._closeables = bundle.closeables
@@ -957,6 +1016,7 @@ class MultiAgentRuntimePool:
         *,
         default_user_id: str = "user",
         persona_by_agent: Mapping[str, PersonaProfile] | None = None,
+        personas_dir: Path | str | None = None,
         mr_mem_url: str | None = None,
         mr_mem_token_env: str | None = None,
         mr_mem_admin_token_env: str | None = None,
@@ -976,6 +1036,9 @@ class MultiAgentRuntimePool:
         self._persona_by_agent: dict[str, PersonaProfile] = {
             validate_agent_id(k): v for k, v in (persona_by_agent or {}).items()
         }
+        if personas_dir is not None:
+            for pid, prof in _load_personas_from_dir(personas_dir).items():
+                self._persona_by_agent.setdefault(pid, prof)
         self._mr_mem_url = mr_mem_url.strip() if mr_mem_url else None
         self._mr_mem_token_env = mr_mem_token_env
         if mr_mem_admin_token_env is not None:
@@ -1018,7 +1081,9 @@ class MultiAgentRuntimePool:
             slot = self._slots.get(aid)
             if slot is None:
                 if self._allowed_agents is not None and aid not in self._allowed_agents:
-                    raise PermissionError(f"agent_id {aid!r} is not in allowed_agents")
+                    raise AgentAccessForbiddenError(
+                        f"agent_id {aid!r} is not in allowed_agents"
+                    )
                 if len(self._slots) >= self._max_agents:
                     raise OverflowError(
                         f"max_agents limit ({self._max_agents}) reached; refusing {aid!r}"
@@ -1089,6 +1154,7 @@ class MultiAgentRuntimePool:
                 aid: {
                     "persona_id": slot.persona_id,
                     "active_turn": slot.active_handle is not None,
+                    "pending_memory_sync_count": slot.memory_sync_outbox.pending_count(),
                 }
                 for aid, slot in sorted(self._slots.items())
             }
@@ -1107,7 +1173,7 @@ class MultiAgentRuntimePool:
             return xiyue_v0_profile()
         if agent_id == "kayla" or agent_id.startswith("kayla"):
             return kayla_v0_profile()
-        base = kayla_v0_profile()
+        base = assistant_default_profile()
         return PersonaProfile(persona_id=f"{agent_id}_v0", dimensions=base.dimensions)
 
     def _build_adapter(self, agent_id: str) -> _SlotBundle:
@@ -1116,6 +1182,7 @@ class MultiAgentRuntimePool:
         dir_lock = AgentDirectoryLock(agent_dir)
         ow_fact_be: SqliteFactBackend | None = None
         proactive_ledger: ProactiveDeliveryLedger | None = None
+        memory_sync_outbox: MemorySyncOutbox | None = None
         mr_mem_binding: MrMemInProcessBinding | None = None
         ow_state_be: SqliteStateBackend | None = None
         ow_cm_be: SqliteCommitMarkerStore | None = None
@@ -1124,6 +1191,7 @@ class MultiAgentRuntimePool:
             state_db = agent_dir / "cognition_state.sqlite"
             intent_db = agent_dir / "intents.sqlite"
             delivery_db = agent_dir / "delivery.sqlite"
+            memory_sync_db = agent_dir / "memory_sync.sqlite"
             trace_db = agent_dir / "observation_trace.sqlite"
             telemetry_sink = TransientTraceJournal(trace_db)
 
@@ -1140,6 +1208,7 @@ class MultiAgentRuntimePool:
 
             ow_fact_be = SqliteFactBackend(facts_db, check_same_thread=False)
             proactive_ledger = ProactiveDeliveryLedger(delivery_db, check_same_thread=False)
+            memory_sync_outbox = MemorySyncOutbox(memory_sync_db, check_same_thread=False)
             slot_clock = _SlotClock()
             user_scope = Scope(domain=ScopeDomain.USER, user_id=scoped_user_id)
             effective_intent_rules = self._intent_rules or _default_intent_rules()
@@ -1309,6 +1378,7 @@ class MultiAgentRuntimePool:
             closeables: tuple[_Closeable, ...] = (
                 (
                     mr_mem_binding,
+                    memory_sync_outbox,
                     proactive_ledger,
                     ow_cm_be,
                     ow_state_be,
@@ -1316,7 +1386,14 @@ class MultiAgentRuntimePool:
                     dir_lock,
                 )
                 if mr_mem_binding is not None
-                else (proactive_ledger, ow_cm_be, ow_state_be, ow_fact_be, dir_lock)
+                else (
+                    memory_sync_outbox,
+                    proactive_ledger,
+                    ow_cm_be,
+                    ow_state_be,
+                    ow_fact_be,
+                    dir_lock,
+                )
             )
             return _SlotBundle(
                 adapter=adapter,
@@ -1331,6 +1408,7 @@ class MultiAgentRuntimePool:
                 clock=slot_clock,
                 user_scope=user_scope,
                 proactive_ledger=proactive_ledger,
+                memory_sync_outbox=memory_sync_outbox,
                 ticker=ticker,
                 intent_lifecycle=intent_lifecycle,
                 closeables=closeables,
@@ -1338,6 +1416,7 @@ class MultiAgentRuntimePool:
         except Exception:
             for resource in (
                 mr_mem_binding,
+                memory_sync_outbox,
                 proactive_ledger,
                 ow_cm_be,
                 ow_state_be,
@@ -1421,10 +1500,99 @@ class MemoryPurgePayload(BaseModel):
     record_ids: list[str] | None = None
 
 
+def _write_turn_to_mr_mem(
+    slot: _AgentSlot,
+    *,
+    request_id: str,
+    interaction_id: str,
+    session_id: str,
+    user_message: str,
+    assistant_prose: str,
+    occurred_at: datetime,
+    timestamp_ms: int,
+) -> list[dict[str, Any]]:
+    effective_session = session_id.strip() or f"default:{slot.agent_id}"
+    if slot.mr_mem_binding is not None:
+        return slot.mr_mem_binding.commit_turn_messages(
+            interaction_id=interaction_id,
+            session_id=effective_session,
+            user_message=user_message,
+            assistant_prose=assistant_prose,
+            occurred_at=occurred_at,
+        )
+    if slot.mr_mem_client is not None:
+        slot.mr_mem_client.add(
+            request_id=request_id,
+            session_id=effective_session,
+            messages=[
+                {
+                    "role": "user",
+                    "content": user_message,
+                    "timestamp": int(timestamp_ms),
+                },
+                {
+                    "role": "assistant",
+                    "content": assistant_prose,
+                    "timestamp": int(timestamp_ms),
+                },
+            ],
+        )
+        return [
+            {
+                "request_id": request_id,
+                "session_id": effective_session,
+                "record_ids": [f"{request_id}:0", f"{request_id}:1"],
+            }
+        ]
+    return []
+
+
+def _flush_memory_sync_outbox(
+    slot: _AgentSlot,
+    *,
+    limit: int = 5,
+    ignore_schedule: bool = False,
+) -> dict[str, int]:
+    if slot.mr_mem_binding is None and slot.mr_mem_client is None:
+        counts = slot.memory_sync_outbox.counts()
+        return {"synced": 0, "pending": counts["pending"], "dead": counts["dead"]}
+    flushed = 0
+    rows = slot.memory_sync_outbox.due_pending(limit=limit, ignore_schedule=ignore_schedule)
+    for row in rows:
+        req_id = str(row["request_id"])
+        try:
+            occ_dt = datetime.fromisoformat(str(row["occurred_at"])).astimezone(UTC)
+            _write_turn_to_mr_mem(
+                slot,
+                request_id=req_id,
+                interaction_id=str(row["interaction_id"]),
+                session_id=str(row["session_id"]),
+                user_message=str(row["user_message"]),
+                assistant_prose=str(row["assistant_prose"]),
+                occurred_at=occ_dt,
+                timestamp_ms=int(row["timestamp_ms"]),
+            )
+            slot.memory_sync_outbox.mark_synced(req_id)
+            flushed += 1
+        except Exception as exc:  # noqa: BLE001 — durable retry boundary
+            slot.memory_sync_outbox.mark_attempt_failed(req_id, error=str(exc))
+            _logger.warning(
+                "MR-Mem outbox replay failed agent=%s request_id=%s: %s",
+                slot.agent_id,
+                req_id,
+                exc,
+            )
+    counts = slot.memory_sync_outbox.counts()
+    return {"synced": flushed, "pending": counts["pending"], "dead": counts["dead"]}
+
+
 def create_app(
     pool: MultiAgentRuntimePool,
     *,
     bearer_token: str | None = None,
+    admin_bearer_token: str | None = None,
+    scoped_tokens: Mapping[str, Mapping[str, Any]] | None = None,
+    require_separate_admin: bool = False,
     mr_mem_admin_token_env: str | None = None,
 ) -> FastAPI:
     """Build the multi-agent Mind-Runtime FastAPI app."""
@@ -1432,20 +1600,114 @@ def create_app(
         pool._mr_mem_admin_token_env = mr_mem_admin_token_env.strip() or None
     app = FastAPI(title="Mind-Runtime Multi-Agent Host API", version="1.2.0")
 
-    def _check_auth(authorization: str | None) -> None:
-        if not bearer_token:
+    norm_bearer = bearer_token.strip() if bearer_token and bearer_token.strip() else None
+    norm_admin = (
+        admin_bearer_token.strip()
+        if admin_bearer_token and admin_bearer_token.strip()
+        else None
+    )
+    norm_scoped: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+    for tok, meta in (scoped_tokens or {}).items():
+        if not isinstance(tok, str) or not tok.strip() or not isinstance(meta, Mapping):
+            continue
+        raw_agents = meta.get("agents") or ()
+        raw_caps = meta.get("capabilities") or ()
+        agents_set = frozenset(
+            "*" if str(a).strip() == "*" else validate_agent_id(str(a))
+            for a in raw_agents
+            if str(a).strip()
+        )
+        caps_set = frozenset(str(c).strip() for c in raw_caps if str(c).strip())
+        norm_scoped[tok.strip()] = (agents_set, caps_set)
+
+    auth_enabled = bool(
+        norm_bearer or norm_admin or norm_scoped or require_separate_admin
+    )
+    separate_admin_enforced = bool(norm_admin or norm_scoped or require_separate_admin)
+
+    def _authorize_request(
+        authorization: str | None,
+        *,
+        required_capability: str = "chat",
+        agent_id: str | None = None,
+    ) -> None:
+        if not auth_enabled:
             return
-        expected = f"Bearer {bearer_token}"
-        if not authorization or not hmac.compare_digest(authorization, expected):
+        if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="unauthorized")
+        presented = authorization[len("Bearer ") :].strip()
+        if not presented:
+            raise HTTPException(status_code=401, detail="unauthorized")
+
+        matched_agents: frozenset[str] | None = None
+        matched_caps: frozenset[str] | None = None
+
+        if norm_admin is not None and hmac.compare_digest(presented, norm_admin):
+            matched_agents = frozenset({"*"})
+            matched_caps = frozenset({"chat", "proactive", "memory.admin"})
+        else:
+            for tok_key, (a_set, c_set) in norm_scoped.items():
+                if hmac.compare_digest(presented, tok_key):
+                    matched_agents = a_set
+                    matched_caps = c_set
+                    break
+            if (
+                matched_caps is None
+                and norm_bearer is not None
+                and hmac.compare_digest(presented, norm_bearer)
+            ):
+                matched_agents = frozenset({"*"})
+                matched_caps = (
+                    frozenset({"chat", "proactive"})
+                    if separate_admin_enforced
+                    else frozenset({"chat", "proactive", "memory.admin"})
+                )
+
+        if matched_caps is None or matched_agents is None:
+            raise HTTPException(status_code=401, detail="unauthorized")
+
+        if required_capability not in matched_caps:
+            detail = (
+                "admin_capability_required"
+                if required_capability == "memory.admin"
+                else "capability_forbidden"
+            )
+            raise HTTPException(status_code=403, detail=detail)
+
+        if agent_id is not None and "*" not in matched_agents:
+            try:
+                norm_aid = validate_agent_id(agent_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            if norm_aid not in matched_agents:
+                raise HTTPException(status_code=403, detail="agent_scope_forbidden")
+
+    def _check_auth(
+        authorization: str | None,
+        *,
+        required_capability: str = "chat",
+        agent_id: str | None = None,
+    ) -> None:
+        _authorize_request(
+            authorization,
+            required_capability=required_capability,
+            agent_id=agent_id,
+        )
 
     def _resolve_slot(agent_id: str) -> _AgentSlot:
         try:
             return pool.get_slot(agent_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        except PermissionError as exc:
+        except AgentAccessForbiddenError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from None
+        except PermissionError as exc:
+            _logger.error(
+                "Agent storage permission error for agent_id=%s: %s", agent_id, exc
+            )
+            raise HTTPException(
+                status_code=503, detail="agent_storage_permission_error"
+            ) from None
         except OverflowError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from None
         except AgentDirectoryLockedError:
@@ -1480,7 +1742,7 @@ def create_app(
         payload: BeginTurnPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization)
+        _check_auth(authorization, required_capability="chat", agent_id=payload.agent_id)
         if payload.occurred_at is not None:
             if payload.occurred_at.tzinfo is None or payload.occurred_at.utcoffset() is None:
                 raise HTTPException(
@@ -1540,7 +1802,7 @@ def create_app(
         payload: CommitTurnPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization)
+        _check_auth(authorization, required_capability="chat", agent_id=payload.agent_id)
         slot = _resolve_slot(payload.agent_id)
 
         def _do_commit() -> dict[str, Any]:
@@ -1585,6 +1847,11 @@ def create_app(
             finally:
                 slot.clock.set(None)
             memory_receipts: list[dict[str, Any]] = []
+            memory_enabled = (
+                slot.mr_mem_binding is not None or slot.mr_mem_client is not None
+            )
+            memory_sync_status = "disabled" if not memory_enabled else "skipped"
+            memory_request_id: str | None = None
             if committed:
                 if ir_result.prose.strip():
                     slot.proactive_ledger.record_sent_expression(
@@ -1593,67 +1860,53 @@ def create_app(
                         receipt_ref=f"turn:{handle.interaction_id}",
                         sent_at=handle.occurred_at or datetime.now(UTC),
                     )
+                if memory_enabled:
+                    _flush_memory_sync_outbox(slot, limit=5)
                 if (
-                    guard_ok
+                    memory_enabled
+                    and guard_ok
                     and handle.user_message.strip()
                     and ir_result.prose.strip()
                 ):
                     effective_at = handle.occurred_at or datetime.now(UTC)
-                    if slot.mr_mem_binding is not None:
-                        try:
-                            memory_receipts = slot.mr_mem_binding.commit_turn_messages(
-                                interaction_id=handle.interaction_id,
-                                session_id=handle.session_id,
-                                user_message=handle.user_message,
-                                assistant_prose=ir_result.prose,
-                                occurred_at=effective_at,
-                            )
-                        except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
-                            _logger.warning(
-                                "MR-Mem in-process commit failed (fail-soft) agent=%s "
-                                "interaction=%s: %s",
-                                slot.agent_id,
-                                handle.interaction_id,
-                                exc,
-                            )
-                    elif slot.mr_mem_client is not None:
-                        try:
-                            effective_session = (
-                                handle.session_id.strip() or f"default:{slot.agent_id}"
-                            )
-                            request_id = f"mr-turn:{slot.agent_id}:{handle.interaction_id}"
-                            ts_ms = int(effective_at.astimezone(UTC).timestamp() * 1000)
-                            slot.mr_mem_client.add(
-                                request_id=request_id,
-                                session_id=effective_session,
-                                messages=[
-                                    {
-                                        "role": "user",
-                                        "content": handle.user_message,
-                                        "timestamp": ts_ms,
-                                    },
-                                    {
-                                        "role": "assistant",
-                                        "content": ir_result.prose,
-                                        "timestamp": ts_ms,
-                                    },
-                                ],
-                            )
-                            memory_receipts = [
-                                {
-                                    "request_id": request_id,
-                                    "session_id": effective_session,
-                                    "record_ids": [f"{request_id}:0", f"{request_id}:1"],
-                                }
-                            ]
-                        except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
-                            _logger.warning(
-                                "MR-Mem HTTP commit failed (fail-soft) agent=%s "
-                                "interaction=%s: %s",
-                                slot.agent_id,
-                                handle.interaction_id,
-                                exc,
-                            )
+                    effective_session = (
+                        handle.session_id.strip() or f"default:{slot.agent_id}"
+                    )
+                    request_id = f"mr-turn:{slot.agent_id}:{handle.interaction_id}"
+                    memory_request_id = request_id
+                    ts_ms = int(effective_at.astimezone(UTC).timestamp() * 1000)
+                    try:
+                        memory_receipts = _write_turn_to_mr_mem(
+                            slot,
+                            request_id=request_id,
+                            interaction_id=handle.interaction_id,
+                            session_id=effective_session,
+                            user_message=handle.user_message,
+                            assistant_prose=ir_result.prose,
+                            occurred_at=effective_at,
+                            timestamp_ms=ts_ms,
+                        )
+                        memory_sync_status = "synced"
+                    except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
+                        slot.memory_sync_outbox.enqueue(
+                            request_id=request_id,
+                            agent_id=slot.agent_id,
+                            interaction_id=handle.interaction_id,
+                            session_id=effective_session,
+                            user_message=handle.user_message,
+                            assistant_prose=ir_result.prose,
+                            occurred_at=effective_at,
+                            timestamp_ms=ts_ms,
+                            last_error=str(exc),
+                        )
+                        memory_sync_status = "queued"
+                        _logger.warning(
+                            "MR-Mem commit queued for durable replay agent=%s "
+                            "interaction=%s: %s",
+                            slot.agent_id,
+                            handle.interaction_id,
+                            exc,
+                        )
                 try:
                     wire_live_trace_after_turn(
                         slot.orchestrator, slot.ow_sink, handle.interaction_id
@@ -1684,6 +1937,8 @@ def create_app(
                     for u in ir_result.durable_units
                 ],
                 "memory_receipts": memory_receipts,
+                "memory_sync_status": memory_sync_status,
+                "memory_request_id": memory_request_id,
                 "dropped_ungrounded": ir_result.dropped_ungrounded,
                 "parse_error": ir_result.parse_error,
             }
@@ -1695,7 +1950,7 @@ def create_app(
         payload: AbortTurnPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization)
+        _check_auth(authorization, required_capability="chat", agent_id=payload.agent_id)
         slot = _resolve_slot(payload.agent_id)
 
         def _do_abort() -> bool:
@@ -1716,7 +1971,7 @@ def create_app(
         payload: TickPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization)
+        _check_auth(authorization, required_capability="proactive", agent_id=payload.agent_id)
         effective_now = (
             _require_aware_utc(payload.now, "now")
             if payload.now is not None
@@ -1771,6 +2026,7 @@ def create_app(
                 slot.clock.set(None)
 
             wake = report.wake_signal
+            _flush_memory_sync_outbox(slot, limit=5)
             return {
                 "ok": True,
                 "agent_id": slot.agent_id,
@@ -1794,7 +2050,7 @@ def create_app(
         payload: ProactiveBeginPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization)
+        _check_auth(authorization, required_capability="proactive", agent_id=payload.agent_id)
         woken_at_utc = _require_aware_utc(payload.wake.woken_at, "wake.woken_at")
         slot = _resolve_slot(payload.agent_id)
         if payload.wake.scope is not None:
@@ -1869,7 +2125,7 @@ def create_app(
         payload: ProactiveGuardPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization)
+        _check_auth(authorization, required_capability="proactive", agent_id=payload.agent_id)
         clean_prose = extract_body_ir(payload.raw_body_response).prose.strip()
         if not clean_prose:
             raise HTTPException(status_code=400, detail="proactive prose must be non-empty")
@@ -1893,6 +2149,22 @@ def create_app(
             accepted = result.disposition is ExpressionDisposition.ACCEPT
             if accepted and pending is not None:
                 pending.clean_prose = clean_prose
+                try:
+                    slot.proactive_ledger.record_authorization(
+                        wake_id=payload.wake_id,
+                        agent_id=slot.agent_id,
+                        interaction_id=pending.wake.interaction_id,
+                        intent_id=pending.wake.intent_id,
+                        action_type=pending.wake.action_type,
+                        woken_at=pending.wake.woken_at,
+                        clean_prose=clean_prose,
+                    )
+                except ValueError as exc:
+                    return 409, {
+                        "ok": False,
+                        "wake_id": payload.wake_id,
+                        "reason_codes": [str(exc)],
+                    }
             return 200, {
                 "ok": accepted,
                 "agent_id": slot.agent_id,
@@ -1914,7 +2186,7 @@ def create_app(
         payload: ProactiveCommitPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization)
+        _check_auth(authorization, required_capability="proactive", agent_id=payload.agent_id)
         receipt_id = payload.delivery_receipt_id.strip()
         if not receipt_id:
             raise HTTPException(
@@ -1931,32 +2203,99 @@ def create_app(
         slot = _resolve_slot(payload.agent_id)
 
         def _do_proactive_commit() -> tuple[int, dict[str, Any]]:
-            pending = slot.pending_proactive.get(payload.wake_id)
-            committed_at = (
-                explicit_delivered_at
-                or (pending.wake.woken_at if pending is not None else datetime.now(UTC))
-            )
-            slot.clock.set(committed_at)
-            try:
-                result = slot.adapter.commit_proactive_turn(payload.wake_id)
-            finally:
-                slot.clock.set(None)
-
-            if result.status not in (
-                HostTurnStatus.COMMITTED,
-                HostTurnStatus.ALREADY_PROCESSED,
-            ):
+            # Step 1: Durable ledger short-circuit (cross-restart idempotent replay).
+            existing_receipt = slot.proactive_ledger.get_receipt(payload.wake_id)
+            if existing_receipt is not None:
+                if existing_receipt["agent_id"] != slot.agent_id:
+                    return 409, {
+                        "ok": False,
+                        "wake_id": payload.wake_id,
+                        "reason_codes": ["wake_agent_mismatch"],
+                    }
+                if existing_receipt["delivery_receipt_id"] == receipt_id:
+                    pending_mem = slot.pending_proactive.pop(payload.wake_id, None)
+                    if pending_mem is not None:
+                        slot.clock.set(
+                            datetime.fromisoformat(existing_receipt["committed_at"]).astimezone(
+                                UTC
+                            )
+                        )
+                        try:
+                            slot.adapter.commit_proactive_turn(payload.wake_id)
+                        finally:
+                            slot.clock.set(None)
+                    auth_row = slot.proactive_ledger.get_authorization(payload.wake_id)
+                    return 200, {
+                        "ok": True,
+                        "agent_id": slot.agent_id,
+                        "wake_id": payload.wake_id,
+                        "interaction_id": (
+                            auth_row["interaction_id"]
+                            if auth_row is not None
+                            else existing_receipt["intent_id"]
+                        ),
+                        "status": HostTurnStatus.ALREADY_PROCESSED.value,
+                        "delivery_receipt_id": receipt_id,
+                        "channel": existing_receipt["channel"],
+                        "committed_at": existing_receipt["committed_at"],
+                    }
                 return 409, {
                     "ok": False,
-                    "wake_id": result.wake_id,
-                    "reason_codes": list(result.reason_codes),
+                    "wake_id": payload.wake_id,
+                    "reason_codes": ["conflicting_delivery_receipt_id"],
                 }
 
-            intent_id = pending.wake.intent_id if pending is not None else result.interaction_id
-            action_type = (
-                pending.wake.action_type if pending is not None else "proactive_message"
-            )
-            prose = pending.clean_prose if pending is not None else ""
+            # Step 2: Memory pending + durable authorization stub dual check.
+            auth = slot.proactive_ledger.get_authorization(payload.wake_id)
+            if auth is not None and auth["status"] == "aborted":
+                return 409, {
+                    "ok": False,
+                    "wake_id": payload.wake_id,
+                    "reason_codes": ["wake_already_aborted"],
+                }
+
+            pending = slot.pending_proactive.get(payload.wake_id)
+            if pending is not None:
+                committed_at = explicit_delivered_at or pending.wake.woken_at
+                slot.clock.set(committed_at)
+                try:
+                    result = slot.adapter.commit_proactive_turn(payload.wake_id)
+                finally:
+                    slot.clock.set(None)
+                if result.status not in (
+                    HostTurnStatus.COMMITTED,
+                    HostTurnStatus.ALREADY_PROCESSED,
+                ):
+                    return 409, {
+                        "ok": False,
+                        "wake_id": result.wake_id,
+                        "reason_codes": list(result.reason_codes),
+                    }
+                intent_id = pending.wake.intent_id
+                action_type = pending.wake.action_type
+                prose = pending.clean_prose
+                interaction_id = result.interaction_id
+                status_str = result.status.value
+            elif (
+                auth is not None
+                and auth["agent_id"] == slot.agent_id
+                and auth["status"] == "authorized"
+            ):
+                committed_at = explicit_delivered_at or datetime.fromisoformat(
+                    auth["woken_at"]
+                ).astimezone(UTC)
+                intent_id = auth["intent_id"]
+                action_type = auth["action_type"]
+                prose = auth["clean_prose"]
+                interaction_id = auth["interaction_id"]
+                status_str = HostTurnStatus.COMMITTED.value
+            else:
+                return 409, {
+                    "ok": False,
+                    "wake_id": payload.wake_id,
+                    "reason_codes": ["unknown_wake_id"],
+                }
+
             try:
                 slot.proactive_ledger.record_delivery(
                     wake_id=payload.wake_id,
@@ -1989,9 +2328,9 @@ def create_app(
             return 200, {
                 "ok": True,
                 "agent_id": slot.agent_id,
-                "wake_id": result.wake_id,
-                "interaction_id": result.interaction_id,
-                "status": result.status.value,
+                "wake_id": payload.wake_id,
+                "interaction_id": interaction_id,
+                "status": status_str,
                 "delivery_receipt_id": receipt_id,
                 "channel": channel,
                 "committed_at": committed_at.isoformat(),
@@ -2007,11 +2346,24 @@ def create_app(
         payload: ProactiveAbortPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization)
+        _check_auth(authorization, required_capability="proactive", agent_id=payload.agent_id)
         slot = _resolve_slot(payload.agent_id)
 
-        def _do_proactive_abort() -> dict[str, Any]:
+        def _do_proactive_abort() -> tuple[int, dict[str, Any]]:
             pending = slot.pending_proactive.pop(payload.wake_id, None)
+            try:
+                ledger_status = slot.proactive_ledger.mark_aborted(
+                    wake_id=payload.wake_id,
+                    agent_id=slot.agent_id,
+                    reason=payload.reason,
+                    updated_at=datetime.now(UTC),
+                )
+            except ValueError as exc:
+                return 409, {
+                    "ok": False,
+                    "wake_id": payload.wake_id,
+                    "reason_codes": [str(exc)],
+                }
             if pending is not None:
                 slot.clock.set(pending.wake.woken_at)
             try:
@@ -2020,7 +2372,19 @@ def create_app(
                 )
             finally:
                 slot.clock.set(None)
-            return {
+            if pending is None and ledger_status in ("aborted", "already_aborted"):
+                return 200, {
+                    "ok": True,
+                    "agent_id": slot.agent_id,
+                    "wake_id": payload.wake_id,
+                    "status": (
+                        HostTurnStatus.ABORTED.value
+                        if ledger_status == "aborted"
+                        else HostTurnStatus.ALREADY_PROCESSED.value
+                    ),
+                    "reason_codes": [],
+                }
+            return 200, {
                 "ok": result.status
                 in (HostTurnStatus.ABORTED, HostTurnStatus.ALREADY_PROCESSED),
                 "agent_id": slot.agent_id,
@@ -2029,7 +2393,10 @@ def create_app(
                 "reason_codes": list(result.reason_codes),
             }
 
-        return slot.run(_do_proactive_abort)
+        code, body = slot.run(_do_proactive_abort)
+        if code != 200:
+            raise HTTPException(status_code=code, detail=body)
+        return body
 
     @app.post("/v1/agents/{agent_id}/memory/purge")
     def purge_agent_memory(
@@ -2037,7 +2404,7 @@ def create_app(
         payload: MemoryPurgePayload | None = None,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization)
+        _check_auth(authorization, required_capability="memory.admin", agent_id=agent_id)
         slot = _resolve_slot(agent_id)
         session_id = payload.session_id if payload is not None else None
         record_ids = payload.record_ids if payload is not None else None
@@ -2077,13 +2444,43 @@ def create_app(
             raise HTTPException(status_code=code, detail=body.get("detail", "purge_failed"))
         return body
 
+    @app.post("/v1/agents/{agent_id}/memory/sync")
+    def sync_agent_memory(
+        agent_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization, required_capability="memory.admin", agent_id=agent_id)
+        slot = _resolve_slot(agent_id)
+        result = slot.run(
+            lambda: _flush_memory_sync_outbox(slot, limit=100, ignore_schedule=True)
+        )
+        return {"ok": True, "agent_id": slot.agent_id, **result}
+
+    @app.get("/v1/agents/{agent_id}/status")
+    def get_agent_status(
+        agent_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization, required_capability="chat", agent_id=agent_id)
+        slot = _resolve_slot(agent_id)
+        return slot.run(
+            lambda: {
+                "ok": True,
+                "agent_id": slot.agent_id,
+                "persona_id": slot.persona_id,
+                "active_turn": slot.active_handle is not None,
+                "pending_memory_sync_count": slot.memory_sync_outbox.pending_count(),
+                "memory_sync": slot.memory_sync_outbox.counts(),
+            }
+        )
+
     @app.get("/v1/agents/{agent_id}/interaction-quantification")
     def get_interaction_quantification(
         agent_id: str,
         window_days: int = Query(default=7, ge=1, le=90),
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization)
+        _check_auth(authorization, required_capability="chat", agent_id=agent_id)
         slot = _resolve_slot(agent_id)
         snapshot = slot.run(
             lambda: compute_outer_interaction_quantification(
@@ -2126,7 +2523,7 @@ def create_app(
         request: Request,
         authorization: str | None = Header(default=None),
     ) -> Response:
-        _check_auth(authorization)
+        _check_auth(authorization, required_capability="chat", agent_id=agent_id)
         slot = _resolve_slot(agent_id)
         return await _forward_to_ow_app(slot.ow_app, request, "", slot.agent_id)
 
@@ -2137,11 +2534,14 @@ def create_app(
         request: Request,
         authorization: str | None = Header(default=None),
     ) -> Response:
-        _check_auth(authorization)
+        _check_auth(authorization, required_capability="chat", agent_id=agent_id)
         slot = _resolve_slot(agent_id)
         return await _forward_to_ow_app(slot.ow_app, request, subpath, slot.agent_id)
 
     return app
+
+
+create_multi_agent_app = create_app
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -2178,6 +2578,14 @@ def main(argv: list[str] | None = None) -> None:
         type=int,
         default=int(os.environ.get("MR_MAX_AGENTS", "16")),
     )
+    parser.add_argument(
+        "--personas-dir",
+        default=os.environ.get("MR_PERSONAS_DIR", ""),
+    )
+    parser.add_argument(
+        "--scoped-tokens-file",
+        default="",
+    )
     args = parser.parse_args(argv)
 
     allowed_raw = os.environ.get("MR_ALLOWED_AGENTS", "").strip()
@@ -2190,6 +2598,7 @@ def main(argv: list[str] | None = None) -> None:
     pool = MultiAgentRuntimePool(
         storage_root=args.storage_root,
         default_user_id=args.default_user_id,
+        personas_dir=args.personas_dir or None,
         mr_mem_url=args.mr_mem_url or None,
         mr_mem_token_env=args.mr_mem_token_env or None,
         mr_mem_admin_token_env=args.mr_mem_admin_token_env or None,
@@ -2198,7 +2607,27 @@ def main(argv: list[str] | None = None) -> None:
         allowed_agents=allowed_agents,
     )
     token = os.environ.get("MR_HTTP_TOKEN") or None
-    app = create_app(pool, bearer_token=token)
+    admin_token = os.environ.get("MR_HTTP_ADMIN_TOKEN") or None
+    require_admin = os.environ.get("MR_HTTP_REQUIRE_ADMIN_TOKEN", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    scoped_tokens: dict[str, Any] | None = None
+    if args.scoped_tokens_file:
+        scoped_tokens = json.loads(
+            Path(args.scoped_tokens_file).read_text(encoding="utf-8")
+        )
+    elif os.environ.get("MR_HTTP_SCOPED_TOKENS_JSON", "").strip():
+        scoped_tokens = json.loads(os.environ["MR_HTTP_SCOPED_TOKENS_JSON"])
+    app = create_app(
+        pool,
+        bearer_token=token,
+        admin_bearer_token=admin_token,
+        scoped_tokens=scoped_tokens,
+        require_separate_admin=require_admin,
+    )
 
     import uvicorn
 

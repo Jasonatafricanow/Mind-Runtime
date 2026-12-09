@@ -45,6 +45,19 @@ CREATE TABLE IF NOT EXISTS sent_expressions (
 );
 CREATE INDEX IF NOT EXISTS idx_sent_expressions_sent_at
     ON sent_expressions (sent_at);
+CREATE TABLE IF NOT EXISTS proactive_authorizations (
+    wake_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    interaction_id TEXT NOT NULL,
+    intent_id TEXT NOT NULL,
+    action_type TEXT NOT NULL,
+    woken_at TEXT NOT NULL,
+    clean_prose TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'authorized'
+        CHECK (status IN ('authorized', 'committed', 'aborted')),
+    abort_reason TEXT,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -136,11 +149,120 @@ class ProactiveDeliveryLedger:
                             committed_utc.isoformat(),
                         ),
                     )
+                self._conn.execute(
+                    "UPDATE proactive_authorizations "
+                    "SET status = 'committed', updated_at = ? "
+                    "WHERE wake_id = ?",
+                    (committed_utc.isoformat(), wake_id),
+                )
             return True
         except sqlite3.IntegrityError as exc:
             raise ValueError(
                 f"duplicate delivery_receipt_id {delivery_receipt_id!r}"
             ) from exc
+
+    def get_receipt(self, wake_id: str) -> dict[str, str] | None:
+        row = self._conn.execute(
+            "SELECT wake_id, agent_id, intent_id, action_type, prose, "
+            "delivery_receipt_id, channel, committed_at "
+            "FROM proactive_receipts WHERE wake_id = ?",
+            (wake_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_authorization(self, wake_id: str) -> dict[str, str] | None:
+        row = self._conn.execute(
+            "SELECT wake_id, agent_id, interaction_id, intent_id, action_type, "
+            "woken_at, clean_prose, status, abort_reason, updated_at "
+            "FROM proactive_authorizations WHERE wake_id = ?",
+            (wake_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_authorization(
+        self,
+        *,
+        wake_id: str,
+        agent_id: str,
+        interaction_id: str,
+        intent_id: str,
+        action_type: str,
+        woken_at: datetime,
+        clean_prose: str,
+        updated_at: datetime | None = None,
+    ) -> None:
+        """Persist a guard-accepted proactive wake authorization stub."""
+        require_non_empty(wake_id, "wake_id")
+        require_non_empty(agent_id, "agent_id")
+        require_non_empty(interaction_id, "interaction_id")
+        require_non_empty(intent_id, "intent_id")
+        require_non_empty(action_type, "action_type")
+        woken_utc = _require_aware_utc(woken_at, "woken_at")
+        updated_utc = _require_aware_utc(updated_at or datetime.now(UTC), "updated_at")
+        existing = self.get_authorization(wake_id)
+        if existing is not None:
+            if existing["status"] in ("committed", "aborted"):
+                raise ValueError(
+                    f"proactive authorization {wake_id!r} already {existing['status']}"
+                )
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE proactive_authorizations "
+                    "SET clean_prose = ?, updated_at = ? "
+                    "WHERE wake_id = ? AND status = 'authorized'",
+                    (clean_prose, updated_utc.isoformat(), wake_id),
+                )
+            return
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO proactive_authorizations ("
+                "wake_id, agent_id, interaction_id, intent_id, action_type, "
+                "woken_at, clean_prose, status, abort_reason, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 'authorized', NULL, ?)",
+                (
+                    wake_id,
+                    agent_id,
+                    interaction_id,
+                    intent_id,
+                    action_type,
+                    woken_utc.isoformat(),
+                    clean_prose,
+                    updated_utc.isoformat(),
+                ),
+            )
+
+    def mark_aborted(
+        self,
+        *,
+        wake_id: str,
+        agent_id: str,
+        reason: str,
+        updated_at: datetime,
+    ) -> str:
+        """Mark an authorized wake stub as aborted (idempotent; raises if committed)."""
+        require_non_empty(wake_id, "wake_id")
+        require_non_empty(agent_id, "agent_id")
+        updated_utc = _require_aware_utc(updated_at, "updated_at")
+        receipt = self.get_receipt(wake_id)
+        if receipt is not None:
+            raise ValueError("wake_already_committed")
+        existing = self.get_authorization(wake_id)
+        if existing is None:
+            return "unknown"
+        if existing["agent_id"] != agent_id:
+            raise ValueError("wake_agent_mismatch")
+        if existing["status"] == "committed":
+            raise ValueError("wake_already_committed")
+        if existing["status"] == "aborted":
+            return "already_aborted"
+        with self._conn:
+            self._conn.execute(
+                "UPDATE proactive_authorizations "
+                "SET status = 'aborted', abort_reason = ?, updated_at = ? "
+                "WHERE wake_id = ?",
+                (reason, updated_utc.isoformat(), wake_id),
+            )
+        return "aborted"
 
     def list_receipts(self) -> tuple[dict[str, str], ...]:
         rows = self._conn.execute(
