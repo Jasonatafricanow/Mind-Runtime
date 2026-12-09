@@ -41,7 +41,9 @@ def write_certification_report(
             backup = _backup_existing_target(path)
             os.replace(temporary, path)
         else:
-            os.link(temporary, path)
+            from mind_runtime.storage_uri import link_or_exclusive_copy
+
+            link_or_exclusive_copy(temporary, path)
         try:
             final_data = path.read_bytes()
             if final_data != data:
@@ -161,7 +163,9 @@ def _backup_existing_target(path: Path) -> Path | None:
     backup = Path(backup_name)
     backup.unlink()
     try:
-        os.link(path, backup)
+        from mind_runtime.storage_uri import link_or_exclusive_copy
+
+        link_or_exclusive_copy(path, backup)
     except BaseException:
         backup.unlink(missing_ok=True)
         raise

@@ -44,9 +44,10 @@ _PAGE_SIZE = 2000
 
 
 def _ro_connect(path: str | Path) -> sqlite3.Connection:
-    """Open a SQLite DB strictly read-only (mode=ro URI)."""
-    p = str(path).replace("'", "''")
-    con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    """Open a SQLite DB strictly read-only (RFC 8089 mode=ro URI)."""
+    from mind_runtime.storage_uri import sqlite_readonly_uri
+
+    con = sqlite3.connect(sqlite_readonly_uri(path), uri=True)
     con.row_factory = sqlite3.Row
     return con
 

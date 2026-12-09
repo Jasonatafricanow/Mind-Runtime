@@ -137,7 +137,9 @@ def list_committed_turns(
     t_path = Path(trace_db) if trace_db is not None else _discover_trace_db_path(conn_state)
     if t_path is not None and t_path.exists():
         try:
-            uri = f"file:{t_path.as_posix()}?mode=ro"
+            from mind_runtime.storage_uri import sqlite_readonly_uri
+
+            uri = sqlite_readonly_uri(t_path)
             with sqlite3.connect(uri, uri=True, timeout=1.0) as conn_t:
                 conn_t.row_factory = sqlite3.Row
                 # 1. Batch query semantic candidates and aborts for ix_ids in commit_markers
@@ -596,7 +598,9 @@ def build_human_causal_trace(
     journal_activation_at = None
     if trace_path is not None and trace_path.exists():
         try:
-            uri = f"file:{trace_path.as_posix()}?mode=ro"
+            from mind_runtime.storage_uri import sqlite_readonly_uri
+
+            uri = sqlite_readonly_uri(trace_path)
             with sqlite3.connect(uri, uri=True, timeout=2.0) as conn_t:
                 conn_t.row_factory = sqlite3.Row
                 # Positive activation boundary check: journal_metadata first, then MIN(created_at)
@@ -1366,7 +1370,9 @@ def build_human_causal_trace(
     if not assistant_text and assistant_msg_id and assistant_msg_id != "UNAVAILABLE":
         if hermes_db and Path(hermes_db).exists():
             try:
-                uri = f"file:{Path(hermes_db).as_posix()}?mode=ro"
+                from mind_runtime.storage_uri import sqlite_readonly_uri
+
+                uri = sqlite_readonly_uri(hermes_db)
                 with sqlite3.connect(uri, uri=True, timeout=1.0) as conn_h:
                     h_row = conn_h.execute(
                         "SELECT content, created_at FROM messages WHERE id = ? LIMIT 1",
