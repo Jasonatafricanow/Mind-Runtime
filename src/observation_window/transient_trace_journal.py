@@ -74,7 +74,9 @@ class TransientTraceJournal(TelemetrySinkProtocol):
 
     def _get_connection(self, readonly: bool = False) -> sqlite3.Connection:
         if readonly:
-            uri = f"file:{self._db_path.as_posix()}?mode=ro"
+            from mind_runtime.storage_uri import sqlite_readonly_uri
+
+            uri = sqlite_readonly_uri(self._db_path)
             conn = sqlite3.connect(uri, uri=True, timeout=5.0)
         else:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)

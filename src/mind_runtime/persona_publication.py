@@ -109,7 +109,9 @@ class PersonaConfigPublicationRepository:
             target.parent.mkdir(parents=True, exist_ok=True)
             created = False
             try:
-                os.link(temporary, target)
+                from mind_runtime.storage_uri import link_or_exclusive_copy
+
+                link_or_exclusive_copy(temporary, target)
                 created = True
             except FileExistsError:
                 try:

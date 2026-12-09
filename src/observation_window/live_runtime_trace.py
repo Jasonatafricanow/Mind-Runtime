@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -457,7 +458,9 @@ class LiveRuntimeTraceCollector:
         latest_obs_value = None
         try:
             if os.path.exists(facts_db_path):
-                facts_con = sqlite3.connect(f"file:{facts_db_path}?mode=ro", uri=True)
+                from mind_runtime.storage_uri import sqlite_readonly_uri
+
+                facts_con = sqlite3.connect(sqlite_readonly_uri(facts_db_path), uri=True)
                 row = facts_con.execute(
                     "SELECT interaction_id, id, payload FROM evidence "
                     "WHERE interaction_id LIKE 'mr-%' ORDER BY received_at DESC, rowid DESC LIMIT 1"
@@ -471,12 +474,20 @@ class LiveRuntimeTraceCollector:
                 ).fetchone()
                 if orow:
                     latest_obs_id, latest_obs_value = orow[0], orow[1]
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "db_open_error reading facts DB %s: %s", facts_db_path, exc
+            )
             facts_con = None
         try:
             if os.path.exists(state_db_path):
-                cog_con = sqlite3.connect(f"file:{state_db_path}?mode=ro", uri=True)
-        except Exception:
+                from mind_runtime.storage_uri import sqlite_readonly_uri
+
+                cog_con = sqlite3.connect(sqlite_readonly_uri(state_db_path), uri=True)
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "db_open_error reading state DB %s: %s", state_db_path, exc
+            )
             cog_con = None
 
         # The latest durable interaction counts as the turn under trace ONLY
@@ -937,15 +948,20 @@ class LiveRuntimeTraceCollector:
         if not os.path.exists(facts_db_path):
             return None
         try:
-            with sqlite3.connect(f"file:{facts_db_path}?mode=ro", uri=True) as con:
+            from mind_runtime.storage_uri import sqlite_readonly_uri
+
+            with sqlite3.connect(sqlite_readonly_uri(facts_db_path), uri=True) as con:
                 row = con.execute(
                     "SELECT status FROM interactions WHERE interaction_id=?",
                     (interaction_id,),
                 ).fetchone()
                 if row and row[0]:
                     return str(row[0])
-        except Exception:
-            return None
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "db_open_error reading interaction status from %s: %s", facts_db_path, exc
+            )
+            return "db_open_error"
         return None
 
     def _get_latest_slow_state(self, state_db_path: str) -> dict[str, Any] | None:

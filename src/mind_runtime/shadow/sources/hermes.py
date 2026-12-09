@@ -58,8 +58,10 @@ class HermesPage:
 
 class HermesMessageSource:
     def __init__(self, db_path: str | Path) -> None:
+        from mind_runtime.storage_uri import sqlite_readonly_uri
+
         self._db = str(db_path)
-        self._con = sqlite3.connect(f"file:{self._db}?mode=ro", uri=True)
+        self._con = sqlite3.connect(sqlite_readonly_uri(db_path), uri=True)
         self._con.row_factory = sqlite3.Row
 
     def close(self) -> None:

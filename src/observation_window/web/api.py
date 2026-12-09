@@ -279,17 +279,22 @@ def _extract_connections(
         # Fall back to the binding context's own resolved sources — never to
         # any filesystem guessing (OW-MULTI-AGENT-BINDING-PHASE01-V1 §8).
         import sqlite3
+
+        from mind_runtime.storage_uri import sqlite_readonly_uri
+
         try:
             if conn_state is None and context.state_db.exists():
                 conn_state = sqlite3.connect(
-                    f"file:{Path(context.state_db).as_posix()}?mode=ro", uri=True, timeout=1.0
+                    sqlite_readonly_uri(context.state_db), uri=True, timeout=1.0
                 )
             if conn_facts is None and context.facts_db.exists():
                 conn_facts = sqlite3.connect(
-                    f"file:{Path(context.facts_db).as_posix()}?mode=ro", uri=True, timeout=1.0
+                    sqlite_readonly_uri(context.facts_db), uri=True, timeout=1.0
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "db_open_error opening OW fallback DBs: %s", exc
+            )
 
     return conn_state, conn_facts
 
