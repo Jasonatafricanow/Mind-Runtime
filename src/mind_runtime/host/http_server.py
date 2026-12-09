@@ -1967,6 +1967,7 @@ def create_app(
         return {"ok": slot.run(_do_abort)}
 
     @app.post("/v1/ticks")
+    @app.post("/v1/ticks/run")
     def run_tick(
         payload: TickPayload,
         authorization: str | None = Header(default=None),
