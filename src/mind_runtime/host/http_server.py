@@ -96,7 +96,7 @@ from mind_runtime.host.xiyue_adapter import (
     XiyueMRAdapter,
     render_bounded_context,
 )
-from mind_runtime.integrations.mr_mem_core import MrMemClient
+from mind_runtime.integrations.mr_mem_core import MrMemClient, MrMemUnavailable
 from mind_runtime.integrations.mr_mem_core_history import MrMemCoreHistory
 from mind_runtime.integrations.mr_mem_host_seam import (
     MrMemInProcessBinding,
@@ -344,6 +344,16 @@ def _default_affect_rules() -> tuple[AffectExpressionRule, ...]:
 def _default_decision_context_config(
     *, allow_mr_mem_projection: bool = False
 ) -> DecisionContextConfig:
+    if allow_mr_mem_projection:
+        max_history_items = int(os.environ.get("MR_MEM_MAX_HISTORY_ITEMS", "8"))
+        max_item_chars = int(os.environ.get("MR_MEM_MAX_ITEM_CHARS", "24000"))
+        max_items = 24
+        max_render_chars = int(os.environ.get("MR_MEM_MAX_RENDER_CHARS", "36000"))
+    else:
+        max_history_items = 4
+        max_item_chars = 240
+        max_items = 16
+        max_render_chars = 2048
     return DecisionContextConfig(
         allowed_situation_facts=(
             "time.daypart",
@@ -356,11 +366,11 @@ def _default_decision_context_config(
         allowed_history_kinds=(
             ("memory.mr_mem_projection",) if allow_mr_mem_projection else ()
         ),
-        max_history_items=4,
+        max_history_items=max_history_items,
         max_prior_expression_chars=240,
-        max_item_chars=240,
-        max_items=16,
-        max_render_chars=2048,
+        max_item_chars=max_item_chars,
+        max_items=max_items,
+        max_render_chars=max_render_chars,
         mode="SURFACE_V1",
     )
 
@@ -733,6 +743,7 @@ class _SlotBundle:
     fact_backend: SqliteFactBackend
     ow_sink: OrchestratorLiveTraceSink
     ow_app: FastAPI
+    mr_mem_client: MrMemClient | None
     mr_mem_binding: MrMemInProcessBinding | None
     clock: _SlotClock
     user_scope: Scope
@@ -882,6 +893,7 @@ class _AgentSlot:
         self.fact_backend = bundle.fact_backend
         self.ow_sink = bundle.ow_sink
         self.ow_app = bundle.ow_app
+        self.mr_mem_client = bundle.mr_mem_client
         self.mr_mem_binding = bundle.mr_mem_binding
         self.clock = bundle.clock
         self.user_scope = bundle.user_scope
@@ -947,6 +959,7 @@ class MultiAgentRuntimePool:
         persona_by_agent: Mapping[str, PersonaProfile] | None = None,
         mr_mem_url: str | None = None,
         mr_mem_token_env: str | None = None,
+        mr_mem_admin_token_env: str | None = None,
         mr_mem_in_process: bool | None = None,
         decision_context_config: DecisionContextConfig | None = None,
         definitions: StateDefinitionRegistry | None = None,
@@ -965,6 +978,12 @@ class MultiAgentRuntimePool:
         }
         self._mr_mem_url = mr_mem_url.strip() if mr_mem_url else None
         self._mr_mem_token_env = mr_mem_token_env
+        if mr_mem_admin_token_env is not None:
+            self._mr_mem_admin_token_env: str | None = mr_mem_admin_token_env.strip() or None
+        elif os.environ.get("MR_MEM_ADMIN_TOKEN", "").strip():
+            self._mr_mem_admin_token_env = "MR_MEM_ADMIN_TOKEN"
+        else:
+            self._mr_mem_admin_token_env = None
         self._memory_mode: MemoryMode = self._resolve_memory_mode(
             mr_mem_url=self._mr_mem_url,
             mr_mem_in_process=mr_mem_in_process,
@@ -1033,7 +1052,7 @@ class MultiAgentRuntimePool:
             return "in_process"
         if requested is True:
             raise RuntimeError(
-                "mr_mem_in_process=True requires mr_mem.integrations.host_seam to be installed"
+                "mr_mem_in_process=True requires mr_mem_aml.server to be installed"
             )
         return "disabled"
 
@@ -1143,6 +1162,7 @@ class MultiAgentRuntimePool:
                     self._mr_mem_url,
                     user_id=scoped_user_id,
                     token_env=self._mr_mem_token_env,
+                    admin_token_env=self._mr_mem_admin_token_env,
                 )
                 history = MrMemCoreHistory(mr_mem)
                 dc_cfg = self._dc_config or _default_decision_context_config(
@@ -1150,8 +1170,7 @@ class MultiAgentRuntimePool:
                 )
             elif self._memory_mode == "in_process":
                 mr_mem_binding = MrMemInProcessBinding(
-                    db_path=agent_dir / "mr_mem.sqlite",
-                    fact_backend=ow_fact_be,
+                    data_dir=agent_dir / "mr_mem_aml",
                     agent_id=agent_id,
                     user_id=scoped_user_id,
                 )
@@ -1307,6 +1326,7 @@ class MultiAgentRuntimePool:
                 fact_backend=ow_fact_be,
                 ow_sink=ow_sink,
                 ow_app=ow_app,
+                mr_mem_client=mr_mem,
                 mr_mem_binding=mr_mem_binding,
                 clock=slot_clock,
                 user_scope=user_scope,
@@ -1396,12 +1416,20 @@ class ProactiveAbortPayload(BaseModel):
     reason: str = Field(default="delivery_failed", min_length=1)
 
 
+class MemoryPurgePayload(BaseModel):
+    session_id: str | None = None
+    record_ids: list[str] | None = None
+
+
 def create_app(
     pool: MultiAgentRuntimePool,
     *,
     bearer_token: str | None = None,
+    mr_mem_admin_token_env: str | None = None,
 ) -> FastAPI:
     """Build the multi-agent Mind-Runtime FastAPI app."""
+    if mr_mem_admin_token_env is not None:
+        pool._mr_mem_admin_token_env = mr_mem_admin_token_env.strip() or None
     app = FastAPI(title="Mind-Runtime Multi-Agent Host API", version="1.2.0")
 
     def _check_auth(authorization: str | None) -> None:
@@ -1565,22 +1593,67 @@ def create_app(
                         receipt_ref=f"turn:{handle.interaction_id}",
                         sent_at=handle.occurred_at or datetime.now(UTC),
                     )
-                if guard_ok and slot.mr_mem_binding is not None and ir_result.durable_units:
-                    try:
-                        memory_receipts = slot.mr_mem_binding.commit_durable_units(
-                            interaction_id=handle.interaction_id,
-                            session_id=handle.session_id,
-                            occurred_at=handle.occurred_at or datetime.now(UTC),
-                            durable_units=ir_result.durable_units,
-                        )
-                    except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
-                        _logger.warning(
-                            "MR-Mem in-process commit failed (fail-soft) agent=%s "
-                            "interaction=%s: %s",
-                            slot.agent_id,
-                            handle.interaction_id,
-                            exc,
-                        )
+                if (
+                    guard_ok
+                    and handle.user_message.strip()
+                    and ir_result.prose.strip()
+                ):
+                    effective_at = handle.occurred_at or datetime.now(UTC)
+                    if slot.mr_mem_binding is not None:
+                        try:
+                            memory_receipts = slot.mr_mem_binding.commit_turn_messages(
+                                interaction_id=handle.interaction_id,
+                                session_id=handle.session_id,
+                                user_message=handle.user_message,
+                                assistant_prose=ir_result.prose,
+                                occurred_at=effective_at,
+                            )
+                        except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
+                            _logger.warning(
+                                "MR-Mem in-process commit failed (fail-soft) agent=%s "
+                                "interaction=%s: %s",
+                                slot.agent_id,
+                                handle.interaction_id,
+                                exc,
+                            )
+                    elif slot.mr_mem_client is not None:
+                        try:
+                            effective_session = (
+                                handle.session_id.strip() or f"default:{slot.agent_id}"
+                            )
+                            request_id = f"mr-turn:{slot.agent_id}:{handle.interaction_id}"
+                            ts_ms = int(effective_at.astimezone(UTC).timestamp() * 1000)
+                            slot.mr_mem_client.add(
+                                request_id=request_id,
+                                session_id=effective_session,
+                                messages=[
+                                    {
+                                        "role": "user",
+                                        "content": handle.user_message,
+                                        "timestamp": ts_ms,
+                                    },
+                                    {
+                                        "role": "assistant",
+                                        "content": ir_result.prose,
+                                        "timestamp": ts_ms,
+                                    },
+                                ],
+                            )
+                            memory_receipts = [
+                                {
+                                    "request_id": request_id,
+                                    "session_id": effective_session,
+                                    "record_ids": [f"{request_id}:0", f"{request_id}:1"],
+                                }
+                            ]
+                        except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
+                            _logger.warning(
+                                "MR-Mem HTTP commit failed (fail-soft) agent=%s "
+                                "interaction=%s: %s",
+                                slot.agent_id,
+                                handle.interaction_id,
+                                exc,
+                            )
                 try:
                     wire_live_trace_after_turn(
                         slot.orchestrator, slot.ow_sink, handle.interaction_id
@@ -1958,6 +2031,52 @@ def create_app(
 
         return slot.run(_do_proactive_abort)
 
+    @app.post("/v1/agents/{agent_id}/memory/purge")
+    def purge_agent_memory(
+        agent_id: str,
+        payload: MemoryPurgePayload | None = None,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization)
+        slot = _resolve_slot(agent_id)
+        session_id = payload.session_id if payload is not None else None
+        record_ids = payload.record_ids if payload is not None else None
+
+        def _do_purge() -> tuple[int, dict[str, Any]]:
+            try:
+                if slot.mr_mem_binding is not None:
+                    res = slot.mr_mem_binding.purge(
+                        session_id=session_id,
+                        record_ids=record_ids,
+                    )
+                    return 200, {
+                        "ok": True,
+                        "agent_id": slot.agent_id,
+                        "memory_mode": pool.memory_mode,
+                        **res,
+                    }
+                if slot.mr_mem_client is not None:
+                    res = slot.mr_mem_client.purge(
+                        session_id=session_id,
+                        record_ids=record_ids,
+                    )
+                    return 200, {
+                        "ok": True,
+                        "agent_id": slot.agent_id,
+                        "memory_mode": pool.memory_mode,
+                        **res,
+                    }
+                return 503, {"detail": "mr_mem_disabled"}
+            except ValueError as exc:
+                return 400, {"detail": str(exc)}
+            except MrMemUnavailable as exc:
+                return 503, {"detail": str(exc)}
+
+        code, body = slot.run(_do_purge)
+        if code != 200:
+            raise HTTPException(status_code=code, detail=body.get("detail", "purge_failed"))
+        return body
+
     @app.get("/v1/agents/{agent_id}/interaction-quantification")
     def get_interaction_quantification(
         agent_id: str,
@@ -2046,6 +2165,10 @@ def main(argv: list[str] | None = None) -> None:
         default=os.environ.get("MR_MEM_TOKEN_ENV", "MRMEM_AML_TOKEN"),
     )
     parser.add_argument(
+        "--mr-mem-admin-token-env",
+        default=os.environ.get("MR_MEM_ADMIN_TOKEN_ENV", ""),
+    )
+    parser.add_argument(
         "--turn-ttl-s",
         type=float,
         default=float(os.environ.get("MR_TURN_TTL_S", "120")),
@@ -2069,6 +2192,7 @@ def main(argv: list[str] | None = None) -> None:
         default_user_id=args.default_user_id,
         mr_mem_url=args.mr_mem_url or None,
         mr_mem_token_env=args.mr_mem_token_env or None,
+        mr_mem_admin_token_env=args.mr_mem_admin_token_env or None,
         turn_ttl_s=args.turn_ttl_s,
         max_agents=args.max_agents,
         allowed_agents=allowed_agents,

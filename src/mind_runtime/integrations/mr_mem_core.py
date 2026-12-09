@@ -9,11 +9,16 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+_VALID_POLICY_PROFILES = frozenset({"production_assistant", "aml_benchmark"})
+_VALID_SEARCH_MODES = frozenset({"path_a", "baseline"})
+_VALID_READ_PROFILES = frozenset({"elastic", "aml", "compact"})
 
 
 class MrMemUnavailable(RuntimeError):
@@ -33,6 +38,10 @@ class MrMemClient:
     token_env: str | None = None
     timeout: float = 120.0
     exclusive_instance: bool = False
+    policy_profile: str = "production_assistant"
+    search_mode: str = "path_a"
+    read_profile: str | None = "elastic"
+    admin_token_env: str | None = None
 
     def __post_init__(self) -> None:
         parsed = urlsplit(self.base_url)
@@ -46,11 +55,35 @@ class MrMemClient:
             raise ValueError("MR-Mem timeout must be positive and finite")
         if self.token_env and not os.environ.get(self.token_env, "").strip():
             raise ValueError("MR-Mem authentication environment variable is missing")
+        if self.admin_token_env and not os.environ.get(self.admin_token_env, "").strip():
+            raise ValueError("MR-Mem admin authentication environment variable is missing")
+        if self.policy_profile not in _VALID_POLICY_PROFILES:
+            raise ValueError(
+                "MR-Mem policy_profile must be 'production_assistant' or 'aml_benchmark'"
+            )
+        if self.search_mode not in _VALID_SEARCH_MODES:
+            raise ValueError("MR-Mem search_mode must be 'path_a' or 'baseline'")
+        if self.read_profile is not None and self.read_profile not in _VALID_READ_PROFILES:
+            raise ValueError(
+                "MR-Mem read_profile must be 'elastic', 'aml', 'compact', or None"
+            )
 
-    def _request(self, route: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+    def _request(
+        self,
+        route: str,
+        payload: dict[str, Any] | None,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+        use_admin_token: bool = False,
+    ) -> dict[str, Any]:
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        if self.token_env:
-            token = os.environ.get(self.token_env, "").strip()
+        if extra_headers:
+            headers.update(extra_headers)
+        effective_token_env = (
+            self.admin_token_env if (use_admin_token and self.admin_token_env) else self.token_env
+        )
+        if effective_token_env:
+            token = os.environ.get(effective_token_env, "").strip()
             if not token:
                 raise MrMemUnavailable("MR-Mem authentication environment variable is missing")
             headers["Authorization"] = "Bearer " + token
@@ -85,12 +118,35 @@ class MrMemClient:
             raise MrMemUnavailable("MR-Mem Add receipt does not match the request")
         return result
 
-    def search(self, query: str, *, top_k: int = 20) -> dict[str, Any]:
+    def search(
+        self,
+        query: str,
+        *,
+        top_k: int = 20,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
         if (not query.strip() or len(query) > 4096
                 or type(top_k) is not int or not 1 <= top_k <= 100):
             raise ValueError("MR-Mem query needs 1..4096 characters and top_k in 1..100")
-        result = self._request("/search", {"user_id": self.user_id, "query": query,
-                                         "top_k": top_k})
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "query": query,
+            "top_k": top_k,
+        }
+        if self.search_mode == "path_a" and self.read_profile is not None:
+            payload["profile"] = self.read_profile
+        if as_of is not None:
+            if not isinstance(as_of, str) or not as_of.strip():
+                raise ValueError("MR-Mem as_of must be a nonempty timestamp string")
+            payload["as_of"] = as_of.strip()
+        result = self._request(
+            "/search",
+            payload,
+            extra_headers={
+                "X-MRMem-Policy-Profile": self.policy_profile,
+                "X-MRMem-Search-Mode": self.search_mode,
+            },
+        )
         data = result.get("data")
         if not isinstance(data, list) or any(
             not isinstance(row, dict) or not isinstance(row.get("id"), str)
@@ -100,6 +156,51 @@ class MrMemClient:
             raise MrMemUnavailable("MR-Mem Search returned malformed items")
         return result
 
+    def discover(
+        self,
+        query: str,
+        *,
+        top_k: int = 2,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        """Orthogonal V_logic discovery endpoint (never mixed into routine /search)."""
+        if (not query.strip() or len(query) > 4096
+                or type(top_k) is not int or not 1 <= top_k <= 100):
+            raise ValueError("MR-Mem discover query needs 1..4096 characters and top_k in 1..100")
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "query": query,
+            "top_k": top_k,
+        }
+        if as_of is not None:
+            if not isinstance(as_of, str) or not as_of.strip():
+                raise ValueError("MR-Mem as_of must be a nonempty timestamp string")
+            payload["as_of"] = as_of.strip()
+        result = self._request("/discover", payload)
+        if not isinstance(result.get("data"), list):
+            raise MrMemUnavailable("MR-Mem Discover returned malformed items")
+        return result
+
+    def purge(
+        self,
+        *,
+        session_id: str | None = None,
+        record_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Six-layer physical cascade erase bound to this client's user_id."""
+        payload: dict[str, Any] = {"user_id": self.user_id}
+        if session_id is not None:
+            if not isinstance(session_id, str) or not session_id.strip():
+                raise ValueError("MR-Mem purge session_id must be a nonempty string")
+            payload["session_id"] = session_id.strip()
+        if record_ids is not None:
+            if not isinstance(record_ids, list) or any(
+                not isinstance(r, str) or not r.strip() for r in record_ids
+            ):
+                raise ValueError("MR-Mem purge record_ids must be a list of nonempty strings")
+            payload["record_ids"] = [r.strip() for r in record_ids]
+        return self._request("/admin/purge", payload, use_admin_token=True)
+
     def health(self) -> dict[str, Any]:
         return self._request("/health", None)
 
@@ -107,4 +208,4 @@ class MrMemClient:
         # The current core HTTP flush is instance-wide, even if user_id is supplied.
         if not self.exclusive_instance:
             raise ValueError("MR-Mem HTTP Flush requires an explicitly exclusive instance")
-        return self._request("/admin/flush", {})
+        return self._request("/admin/flush", {}, use_admin_token=True)
