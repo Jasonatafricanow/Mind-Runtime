@@ -22,6 +22,58 @@ Mind Runtime is a Python runtime for keeping agent state across turns and proces
 
 The repository currently implements persistent facts/state/intents/checkpoints, runtime identity and storage isolation, bounded memory retrieval, turn commit/abort handling, restart validation, telemetry, and a read-only Observation Window.
 
+## Quickstart & Docker Deployment
+
+### Local install & server
+
+Install the standalone package and start the HTTP runtime server (default `:8881`, health probe `GET /health`):
+
+```bash
+pip install .
+MR_HTTP_REQUIRE_ADMIN_TOKEN=1 \
+MR_HTTP_TOKEN="<token>" \
+MR_HTTP_ADMIN_TOKEN="<admin-token>" \
+  mind-runtime-server --host 127.0.0.1 --port 8881
+```
+
+### Docker
+
+Build and run using the root `Dockerfile` (non-root user `mindruntime`, persistent storage volume `/data/mind-runtime`, port `8881`, built-in `GET /health` healthcheck):
+
+```bash
+docker build -t mind-runtime:0.2.1 .
+docker run -d --name mind-runtime \
+  -p 127.0.0.1:8881:8881 \
+  -v mind-runtime-data:/data/mind-runtime \
+  -e MR_HTTP_REQUIRE_ADMIN_TOKEN=1 \
+  -e MR_HTTP_TOKEN="<token>" \
+  -e MR_HTTP_ADMIN_TOKEN="<admin-token>" \
+  -e MR_USER_ID="default" \
+  -e MR_USER_TZ="Asia/Shanghai" \
+  -e MR_MEM_URL="http://mr-mem:8765" \
+  -e MR_MEM_TOKEN_ENV="MRMEM_AML_TOKEN" \
+  -e MRMEM_AML_TOKEN="<mrmem-token>" \
+  mind-runtime:0.2.1
+```
+
+## Configuration & Security
+
+| Environment variable | Default / Example | Purpose |
+|---|---|---|
+| `MR_HTTP_REQUIRE_ADMIN_TOKEN` | `1` (in Docker) | Enforce separation between standard API calls and privileged admin endpoints |
+| `MR_HTTP_TOKEN` | *(required for auth)* | Bearer token for normal runtime & proactive host calls |
+| `MR_HTTP_ADMIN_TOKEN` | *(required when enforced)* | Dedicated bearer token for administrative endpoints |
+| `MR_PERSONAS_DIR` | *(empty)* | Optional external mounted directory of persona configs (zero private personas ship in this repo) |
+| `MR_MEM_URL` | *(empty)* | Optional HTTP URL of an [MR-Mem](https://github.com/Jasonatafricanow/MR-Mem) service |
+| `MR_MEM_TOKEN_ENV` | `MRMEM_AML_TOKEN` | Environment variable name holding the MR-Mem bearer token |
+| `MR_USER_ID` | `user` (compose: `default`) | Logical user namespace for storage and memory queries |
+| `MR_USER_TZ` | `Asia/Shanghai` | User timezone used for temporal windows and scheduling |
+| `MR_STORAGE_ROOT` | `/data/mind-runtime` | Persistent SQLite storage root |
+
+### Cross-restart proactive delivery ledger
+
+Proactive outbound messages follow an explicit transactional lifecycle across `POST /v1/proactive/begin`, `POST /v1/proactive/guard`, `POST /v1/proactive/commit`, and `POST /v1/proactive/abort`. Delivery receipts and intent states are persisted in SQLite (`intents.sqlite` and delivery ledger); after a container restart, recovered pending intents are settled idempotently to terminal states (`COMPLETED` or `SUPERSEDED`) when callbacks arrive, preventing duplicate proactive sends or permanently orphaned intents.
+
 ## Runtime shape
 
 ```mermaid
@@ -301,3 +353,11 @@ The public Git history is a cleaned publication baseline rather than the complet
 ## Integration boundary: always-on workbench (proposal, 2026-11-16)
 
 The [WorkBench design rationale and complete architecture](docs/integrations/WORKBENCH_DESIGN_RATIONALE.md) and [integration note](docs/integrations/WORKBENCH_ALWAYS_ON_HANDOFF.md) clarifies that an existing Agent Host owns Runs, Sessions and suspended tool calls; WorkBench owns business tasks, event inbox and timers; MR retains cognitive WakeSignals/DecisionContext, while MR-Mem owns semantic memory. This is **not** a new MR planner or carrier. The note is provisional and does not alter the frozen v1.1 architecture.
+
+## Companion Suite (Full-Stack Deployment)
+
+This repository is part of a modular 7-repository personal agent suite. Each component runs standalone, or together via the public Docker Compose stack in [Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench) (`deploy/compose.stack.yaml`):
+
+- **Core stack**: [Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench) (task SQL authority, dashboard, outbox dispatcher, companion daemon) · **[Mind-Runtime](https://github.com/Jasonatafricanow/Mind-Runtime)** (wake intent & proactive ledger) · [MR-Mem](https://github.com/Jasonatafricanow/MR-Mem) (semantic memory & MCP)
+- **Insights profile (`--profile insights`)**: [facetide-mcp](https://github.com/Jasonatafricanow/facetide-mcp) · [Atlas](https://github.com/Jasonatafricanow/Atlas)
+- **Health profile (`--profile health`)**: [Statebar-mcp](https://github.com/Jasonatafricanow/Statebar-mcp) · [Nutrition-Tracker-MCP](https://github.com/Jasonatafricanow/Nutrition-Tracker-MCP)
