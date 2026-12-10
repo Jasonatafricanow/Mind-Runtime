@@ -1547,6 +1547,44 @@ def _write_turn_to_mr_mem(
     return []
 
 
+def _settle_recovered_intent(
+    slot: _AgentSlot,
+    intent_id: str,
+    target_status: IntentStatus,
+    *,
+    reason_codes: tuple[str, ...],
+    occurred_at: datetime,
+    idempotency_prefix: str,
+) -> None:
+    """Idempotently advance a recovered ALLOWED intent in intents.sqlite to its terminal status."""
+    try:
+        history = slot.intent_lifecycle.backend.history(slot.user_scope, intent_id)
+    except KeyError:
+        return
+    if not history:
+        return
+    current = history[-1]
+    if current.status is target_status:
+        return
+    if current.status is not IntentStatus.ALLOWED:
+        _logger.warning(
+            "Recovered intent %s for agent=%s has unexpected status=%s (wanted %s); skipping",
+            intent_id,
+            slot.agent_id,
+            current.status.value,
+            target_status.value,
+        )
+        return
+    slot.intent_lifecycle.transition(
+        scope=slot.user_scope,
+        intent_id=intent_id,
+        to_status=target_status,
+        reason_codes=reason_codes,
+        occurred_at=occurred_at,
+        idempotency_key=f"{idempotency_prefix}-{intent_id}-v{current.sync.version}",
+    )
+
+
 def _flush_memory_sync_outbox(
     slot: _AgentSlot,
     *,
@@ -2214,17 +2252,24 @@ def create_app(
                         "reason_codes": ["wake_agent_mismatch"],
                     }
                 if existing_receipt["delivery_receipt_id"] == receipt_id:
+                    committed_dt = datetime.fromisoformat(
+                        existing_receipt["committed_at"]
+                    ).astimezone(UTC)
                     pending_mem = slot.pending_proactive.pop(payload.wake_id, None)
                     if pending_mem is not None:
-                        slot.clock.set(
-                            datetime.fromisoformat(existing_receipt["committed_at"]).astimezone(
-                                UTC
-                            )
-                        )
+                        slot.clock.set(committed_dt)
                         try:
                             slot.adapter.commit_proactive_turn(payload.wake_id)
                         finally:
                             slot.clock.set(None)
+                    _settle_recovered_intent(
+                        slot,
+                        existing_receipt["intent_id"],
+                        IntentStatus.COMPLETED,
+                        reason_codes=("proactive_delivery_committed",),
+                        occurred_at=committed_dt,
+                        idempotency_prefix="proactive-commit",
+                    )
                     auth_row = slot.proactive_ledger.get_authorization(payload.wake_id)
                     return 200, {
                         "ok": True,
@@ -2256,6 +2301,7 @@ def create_app(
                 }
 
             pending = slot.pending_proactive.get(payload.wake_id)
+            recovered_from_stub = False
             if pending is not None:
                 committed_at = explicit_delivered_at or pending.wake.woken_at
                 slot.clock.set(committed_at)
@@ -2282,6 +2328,7 @@ def create_app(
                 and auth["agent_id"] == slot.agent_id
                 and auth["status"] == "authorized"
             ):
+                recovered_from_stub = True
                 committed_at = explicit_delivered_at or datetime.fromisoformat(
                     auth["woken_at"]
                 ).astimezone(UTC)
@@ -2310,6 +2357,16 @@ def create_app(
                 )
             except ValueError as exc:
                 return 409, {"ok": False, "wake_id": payload.wake_id, "detail": str(exc)}
+
+            if recovered_from_stub:
+                _settle_recovered_intent(
+                    slot,
+                    intent_id,
+                    IntentStatus.COMPLETED,
+                    reason_codes=("proactive_delivery_committed",),
+                    occurred_at=committed_at,
+                    idempotency_prefix="proactive-commit",
+                )
 
             # Fail-open OW real-time stream push (never writes MR-Mem).
             if pending is not None and pending.transition_result is not None:
@@ -2352,12 +2409,13 @@ def create_app(
 
         def _do_proactive_abort() -> tuple[int, dict[str, Any]]:
             pending = slot.pending_proactive.pop(payload.wake_id, None)
+            aborted_at = datetime.now(UTC)
             try:
                 ledger_status = slot.proactive_ledger.mark_aborted(
                     wake_id=payload.wake_id,
                     agent_id=slot.agent_id,
                     reason=payload.reason,
-                    updated_at=datetime.now(UTC),
+                    updated_at=aborted_at,
                 )
             except ValueError as exc:
                 return 409, {
@@ -2374,6 +2432,16 @@ def create_app(
             finally:
                 slot.clock.set(None)
             if pending is None and ledger_status in ("aborted", "already_aborted"):
+                auth_row = slot.proactive_ledger.get_authorization(payload.wake_id)
+                if auth_row is not None:
+                    _settle_recovered_intent(
+                        slot,
+                        auth_row["intent_id"],
+                        IntentStatus.SUPERSEDED,
+                        reason_codes=("proactive_delivery_aborted", payload.reason or "host_abort"),
+                        occurred_at=aborted_at,
+                        idempotency_prefix="proactive-abort",
+                    )
                 return 200, {
                     "ok": True,
                     "agent_id": slot.agent_id,
