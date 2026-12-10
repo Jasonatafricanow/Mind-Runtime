@@ -23,6 +23,7 @@ from unittest import mock
 import pytest
 from fastapi.testclient import TestClient
 
+from mind_runtime.contracts import IntentStatus
 from mind_runtime.host.http_server import MultiAgentRuntimePool, create_app
 from mind_runtime.shadow.legacy_reader import _ro_connect
 from mind_runtime.storage_uri import link_or_exclusive_copy, sqlite_readonly_uri
@@ -199,8 +200,225 @@ def test_matrix1_proactive_cross_restart_idempotency_and_delivered_at(tmp_path: 
         )
         assert facts["counter.proactive_sent_today"] == "1"
         assert facts["counter.unanswered_proactive_count"] == "1"
+
+        # Case A (dual-DB convergence): intents.sqlite must also reach COMPLETED after restart
+        intent_id = wake["intent_id"]
+        intent_history = slot.run(
+            lambda: slot.intent_lifecycle.backend.history(slot.user_scope, intent_id)
+        )
+        assert intent_history[-1].status is IntentStatus.COMPLETED
     finally:
         pool3.close()
+
+
+def test_matrix1a_receipt_short_circuit_converges_unsettled_intent_completed(
+    tmp_path: Path,
+) -> None:
+    """Case A (Step 1 replay): receipt exists while intents.sqlite is still ALLOWED -> COMPLETED."""
+    tick_at = "2026-12-09T10:00:00+00:00"
+    delivered_at = "2026-12-09T10:05:00+00:00"
+
+    pool1 = MultiAgentRuntimePool(tmp_path / "agents", mr_mem_in_process=False)
+    try:
+        client1 = TestClient(create_app(pool1))
+        b0 = client1.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "刚跟你聊完开心多了，对了你周末想去爬山吗？",
+                "channel": "chat",
+                "session_id": "s-pro-a",
+                "message_id": "m-a1",
+                "occurred_at": "2026-12-08T02:00:00+00:00",
+            },
+        )
+        assert b0.status_code == 200, b0.text
+        c0 = client1.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": b0.json()["interaction_id"],
+                "raw_body_response": "周末如果天气好可以一起去呀。",
+            },
+        )
+        assert c0.status_code == 200, c0.text
+        r_tick = client1.post("/v1/ticks", json={"agent_id": "xiyue", "now": tick_at})
+        assert r_tick.status_code == 200
+        wake = r_tick.json()["wake"]
+        assert wake is not None
+        wake_id = wake["wake_id"]
+        intent_id = wake["intent_id"]
+
+        r_begin = client1.post(
+            "/v1/proactive/begin", json={"agent_id": "xiyue", "wake": wake}
+        )
+        assert r_begin.status_code == 200
+        r_guard = client1.post(
+            "/v1/proactive/guard",
+            json={
+                "agent_id": "xiyue",
+                "wake_id": wake_id,
+                "raw_body_response": "Checking in on your weekend hike plans.",
+            },
+        )
+        assert r_guard.status_code == 200 and r_guard.json()["ok"] is True
+
+        # Simulate crash right after ledger record_delivery before intents.sqlite settled
+        slot1 = pool1.get_slot("xiyue")
+        slot1.run(
+            lambda: slot1.proactive_ledger.record_delivery(
+                wake_id=wake_id,
+                agent_id="xiyue",
+                intent_id=intent_id,
+                action_type=wake["action_type"],
+                prose="Checking in on your weekend hike plans.",
+                delivery_receipt_id="wb:dlv-a:tg:1:1",
+                channel="telegram",
+                committed_at=datetime.fromisoformat(delivered_at).astimezone(UTC),
+            )
+        )
+        hist_before = slot1.run(
+            lambda: slot1.intent_lifecycle.backend.history(slot1.user_scope, intent_id)
+        )
+        assert hist_before[-1].status is IntentStatus.ALLOWED
+    finally:
+        pool1.close()
+
+    # Restart -> Step 1 receipt replay must converge intents.sqlite ALLOWED -> COMPLETED
+    pool2 = MultiAgentRuntimePool(tmp_path / "agents", mr_mem_in_process=False)
+    try:
+        client2 = TestClient(create_app(pool2))
+        r_replay = client2.post(
+            "/v1/proactive/commit",
+            json={
+                "agent_id": "xiyue",
+                "wake_id": wake_id,
+                "delivery_receipt_id": "wb:dlv-a:tg:1:1",
+                "channel": "telegram",
+                "delivered_at": delivered_at,
+            },
+        )
+        assert r_replay.status_code == 200
+        assert r_replay.json()["status"] == "already_processed"
+
+        slot2 = pool2.get_slot("xiyue")
+        hist_after = slot2.run(
+            lambda: slot2.intent_lifecycle.backend.history(slot2.user_scope, intent_id)
+        )
+        assert hist_after[-1].status is IntentStatus.COMPLETED
+    finally:
+        pool2.close()
+
+
+def test_matrix1b_proactive_abort_cross_restart_settles_intent_superseded(
+    tmp_path: Path,
+) -> None:
+    """Case B: guard -> restart -> abort advances intents.sqlite to SUPERSEDED."""
+    tick_at = "2026-12-09T10:00:00+00:00"
+
+    pool1 = MultiAgentRuntimePool(tmp_path / "agents", mr_mem_in_process=False)
+    try:
+        client1 = TestClient(create_app(pool1))
+        b0 = client1.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "刚跟你聊完开心多了，对了你周末想去爬山吗？",
+                "channel": "chat",
+                "session_id": "s-pro-b",
+                "message_id": "m-b1",
+                "occurred_at": "2026-12-08T02:00:00+00:00",
+            },
+        )
+        assert b0.status_code == 200, b0.text
+        c0 = client1.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": b0.json()["interaction_id"],
+                "raw_body_response": "周末如果天气好可以一起去呀。",
+            },
+        )
+        assert c0.status_code == 200, c0.text
+
+        r_tick = client1.post("/v1/ticks", json={"agent_id": "xiyue", "now": tick_at})
+        assert r_tick.status_code == 200
+        wake = r_tick.json()["wake"]
+        assert wake is not None
+        wake_id = wake["wake_id"]
+        intent_id = wake["intent_id"]
+
+        r_begin = client1.post(
+            "/v1/proactive/begin", json={"agent_id": "xiyue", "wake": wake}
+        )
+        assert r_begin.status_code == 200
+        r_guard = client1.post(
+            "/v1/proactive/guard",
+            json={
+                "agent_id": "xiyue",
+                "wake_id": wake_id,
+                "raw_body_response": "Hey, checking in about the weekend.",
+            },
+        )
+        assert r_guard.status_code == 200 and r_guard.json()["ok"] is True
+
+        slot1 = pool1.get_slot("xiyue")
+        hist_before = slot1.run(
+            lambda: slot1.intent_lifecycle.backend.history(slot1.user_scope, intent_id)
+        )
+        assert hist_before[-1].status is IntentStatus.ALLOWED
+    finally:
+        pool1.close()
+
+    # Restart -> abort must settle both proactive_ledger (aborted) and intents.sqlite (SUPERSEDED)
+    pool2 = MultiAgentRuntimePool(tmp_path / "agents", mr_mem_in_process=False)
+    try:
+        client2 = TestClient(create_app(pool2))
+        r_abort = client2.post(
+            "/v1/proactive/abort",
+            json={
+                "agent_id": "xiyue",
+                "wake_id": wake_id,
+                "reason": "delivery_channel_failed",
+            },
+        )
+        assert r_abort.status_code == 200, r_abort.text
+        assert r_abort.json()["ok"] is True
+        assert r_abort.json()["status"] == "aborted"
+
+        slot2 = pool2.get_slot("xiyue")
+        auth_row = slot2.run(lambda: slot2.proactive_ledger.get_authorization(wake_id))
+        assert auth_row is not None and auth_row["status"] == "aborted"
+        hist_after = slot2.run(
+            lambda: slot2.intent_lifecycle.backend.history(slot2.user_scope, intent_id)
+        )
+        assert hist_after[-1].status is IntentStatus.SUPERSEDED
+
+        # Idempotent replay of abort stays 200 already_processed and commit is rejected with 409
+        r_abort2 = client2.post(
+            "/v1/proactive/abort",
+            json={
+                "agent_id": "xiyue",
+                "wake_id": wake_id,
+                "reason": "delivery_channel_failed",
+            },
+        )
+        assert r_abort2.status_code == 200
+        assert r_abort2.json()["status"] == "already_processed"
+
+        r_commit_after_abort = client2.post(
+            "/v1/proactive/commit",
+            json={
+                "agent_id": "xiyue",
+                "wake_id": wake_id,
+                "delivery_receipt_id": "wb:dlv-b:tg:1:1",
+                "channel": "telegram",
+            },
+        )
+        assert r_commit_after_abort.status_code == 409
+        assert "wake_already_aborted" in r_commit_after_abort.json()["detail"]["reason_codes"]
+    finally:
+        pool2.close()
 
 
 def test_matrix3_memory_disconnect_durable_outbox_and_idempotent_replay(
