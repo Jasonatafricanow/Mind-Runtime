@@ -847,3 +847,121 @@ def test_external_persona_disposition_upgrade_updates_surface_guidance(
         )
     finally:
         pool2.close()
+
+
+def test_truespan_v41_async_write_search_and_agent_scoping(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    received: list[tuple[str, dict[str, object]]] = []
+
+    class _TrueSpanMock(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            body = json.loads(raw) if raw else {}
+            received.append((self.path, body))
+            if self.path == "/v1/memory/add":
+                resp = {
+                    "status": "committed",
+                    "idempotent_hit": False,
+                    "engine_mode": "truespan_v41",
+                    "window_id": "win-1",
+                    "touched_ids": ["sb-1"],
+                }
+            elif self.path == "/v1/memory/search":
+                resp = {
+                    "engine_mode": "truespan_v41",
+                    "data": [
+                        {
+                            "id": "sb:sb-1",
+                            "text": "示例用户周末打算去西湖散步",
+                            "timestamp": "2026-12-13T00:00:00+00:00",
+                        }
+                    ],
+                }
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            out = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    server = HTTPServer(("127.0.0.1", 0), _TrueSpanMock)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    pool = MultiAgentRuntimePool(
+        storage_root=tmp_path / "agents",
+        default_user_id="jason",
+        mr_mem_url=f"http://127.0.0.1:{port}",
+        mr_mem_api_mode="truespan_v41",
+        mr_mem_compile_profile="companion",
+        mr_mem_agents=frozenset({"xiyue"}),
+        mr_mem_async_write=True,
+    )
+    try:
+        client = TestClient(create_app(pool))
+        # 1. Xiyue turn -> searches TrueSpan and commits via async outbox
+        b1 = client.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "这周末想去西湖走走"},
+        ).json()
+        assert "西湖散步" in b1["turn_context_block"]
+        c1 = client.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": b1["interaction_id"],
+                "raw_body_response": "好呀，周末一起去西湖转转！",
+            },
+        ).json()
+        assert c1["ok"] is True
+        assert c1["memory_sync_status"] == "queued"
+
+        # Wait briefly for background outbox drain to finish
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            st = client.get("/v1/agents/xiyue/status").json()
+            if st["memory_sync"]["synced"] >= 1:
+                break
+            time.sleep(0.05)
+        st = client.get("/v1/agents/xiyue/status").json()
+        assert st["memory_sync"]["synced"] == 1
+        assert st["memory_sync"]["pending"] == 0
+
+        adds = [body for path, body in received if path == "/v1/memory/add"]
+        assert len(adds) == 1
+        assert adds[0]["compile_profile"] == "companion"
+        msgs = adds[0]["messages"]
+        assert isinstance(msgs, list) and len(msgs) == 2
+        assert isinstance(msgs[0]["timestamp"], str) and "T" in msgs[0]["timestamp"]
+
+        # 2. Kayla is excluded by mr_mem_agents -> zero calls to TrueSpan
+        before_kayla = len(received)
+        bk = client.post(
+            "/v1/turns/begin",
+            json={"agent_id": "kayla", "message": "hello kayla"},
+        ).json()
+        ck = client.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "kayla",
+                "interaction_id": bk["interaction_id"],
+                "raw_body_response": "hi!",
+            },
+        ).json()
+        assert ck["ok"] is True
+        assert ck["memory_sync_status"] == "disabled"
+        assert len(received) == before_kayla
+    finally:
+        pool.close()
+        server.shutdown()
+        server.server_close()

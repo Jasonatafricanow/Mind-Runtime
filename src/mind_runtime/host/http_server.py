@@ -1050,6 +1050,33 @@ class _AgentSlot:
         self.active_handle: MrTurnHandle | None = None
         self.active_expires_at: float = 0.0
         self.pending_proactive: dict[str, _PendingProactiveTurn] = {}
+        self._outbox_lock = threading.Lock()
+        self._bg_sync_thread: threading.Thread | None = None
+        self._bg_sync_closed = False
+
+    def trigger_async_memory_sync(self, limit: int = 10) -> None:
+        """Drain pending MR-Mem outbox rows on a non-blocking background thread."""
+        if self._bg_sync_closed or (self.mr_mem_client is None and self.mr_mem_binding is None):
+            return
+        with self._outbox_lock:
+            if self._bg_sync_thread is not None and self._bg_sync_thread.is_alive():
+                return
+
+            def _drain() -> None:
+                try:
+                    _flush_memory_sync_outbox(self, limit=limit)
+                except Exception as exc:  # noqa: BLE001 — fail-soft background drain
+                    _logger.warning(
+                        "Background MR-Mem outbox drain failed agent=%s: %s",
+                        self.agent_id,
+                        exc,
+                    )
+
+            t = threading.Thread(
+                target=_drain, name=f"mr-mem-sync-{self.agent_id}", daemon=True
+            )
+            self._bg_sync_thread = t
+            t.start()
 
     def run(self, fn: Callable[[], _T]) -> _T:
         return self._executor.submit(fn).result()
@@ -1075,6 +1102,11 @@ class _AgentSlot:
         return stale.interaction_id
 
     def close(self) -> None:
+        self._bg_sync_closed = True
+        bg = self._bg_sync_thread
+        if bg is not None and bg.is_alive():
+            bg.join(timeout=2.0)
+
         def _abort_and_close() -> None:
             if self.active_handle is not None:
                 handle = self.active_handle
@@ -1107,6 +1139,11 @@ class MultiAgentRuntimePool:
         mr_mem_url: str | None = None,
         mr_mem_token_env: str | None = None,
         mr_mem_admin_token_env: str | None = None,
+        mr_mem_api_mode: str = "legacy",
+        mr_mem_compile_profile: str | None = None,
+        mr_mem_agents: frozenset[str] | None = None,
+        mr_mem_timeout_s: float = 30.0,
+        mr_mem_async_write: bool = False,
         mr_mem_in_process: bool | None = None,
         decision_context_config: DecisionContextConfig | None = None,
         definitions: StateDefinitionRegistry | None = None,
@@ -1128,6 +1165,19 @@ class MultiAgentRuntimePool:
                 self._persona_by_agent.setdefault(pid, prof)
         self._mr_mem_url = mr_mem_url.strip() if mr_mem_url else None
         self._mr_mem_token_env = mr_mem_token_env
+        self._mr_mem_api_mode = mr_mem_api_mode.strip() or "legacy"
+        self._mr_mem_compile_profile = (
+            mr_mem_compile_profile.strip()
+            if mr_mem_compile_profile and mr_mem_compile_profile.strip()
+            else None
+        )
+        self._mr_mem_agents = (
+            frozenset(validate_agent_id(a) for a in mr_mem_agents)
+            if mr_mem_agents is not None
+            else None
+        )
+        self._mr_mem_timeout_s = max(1.0, float(mr_mem_timeout_s))
+        self._mr_mem_async_write = bool(mr_mem_async_write)
         if mr_mem_admin_token_env is not None:
             self._mr_mem_admin_token_env: str | None = mr_mem_admin_token_env.strip() or None
         elif os.environ.get("MR_MEM_ADMIN_TOKEN", "").strip():
@@ -1313,18 +1363,24 @@ class MultiAgentRuntimePool:
             )
             mr_mem: MrMemClient | None = None
             history: HistoricalContextPort | None = None
-            if self._memory_mode == "http" and self._mr_mem_url:
+            agent_uses_mr_mem = (
+                self._mr_mem_agents is None or agent_id in self._mr_mem_agents
+            )
+            if self._memory_mode == "http" and self._mr_mem_url and agent_uses_mr_mem:
                 mr_mem = MrMemClient(
                     self._mr_mem_url,
                     user_id=scoped_user_id,
                     token_env=self._mr_mem_token_env,
                     admin_token_env=self._mr_mem_admin_token_env,
+                    timeout=self._mr_mem_timeout_s,
+                    api_mode=self._mr_mem_api_mode,
+                    compile_profile=self._mr_mem_compile_profile,
                 )
                 history = MrMemCoreHistory(mr_mem)
                 dc_cfg = self._dc_config or _default_decision_context_config(
                     allow_mr_mem_projection=True
                 )
-            elif self._memory_mode == "in_process":
+            elif self._memory_mode == "in_process" and agent_uses_mr_mem:
                 mr_mem_binding = MrMemInProcessBinding(
                     data_dir=agent_dir / "mr_mem_aml",
                     agent_id=agent_id,
@@ -1682,32 +1738,35 @@ def _flush_memory_sync_outbox(
         counts = slot.memory_sync_outbox.counts()
         return {"synced": 0, "pending": counts["pending"], "dead": counts["dead"]}
     flushed = 0
-    rows = slot.memory_sync_outbox.due_pending(limit=limit, ignore_schedule=ignore_schedule)
-    for row in rows:
-        req_id = str(row["request_id"])
-        try:
-            occ_dt = datetime.fromisoformat(str(row["occurred_at"])).astimezone(UTC)
-            _write_turn_to_mr_mem(
-                slot,
-                request_id=req_id,
-                interaction_id=str(row["interaction_id"]),
-                session_id=str(row["session_id"]),
-                user_message=str(row["user_message"]),
-                assistant_prose=str(row["assistant_prose"]),
-                occurred_at=occ_dt,
-                timestamp_ms=int(row["timestamp_ms"]),
-            )
-            slot.memory_sync_outbox.mark_synced(req_id)
-            flushed += 1
-        except Exception as exc:  # noqa: BLE001 — durable retry boundary
-            slot.memory_sync_outbox.mark_attempt_failed(req_id, error=str(exc))
-            _logger.warning(
-                "MR-Mem outbox replay failed agent=%s request_id=%s: %s",
-                slot.agent_id,
-                req_id,
-                exc,
-            )
-    counts = slot.memory_sync_outbox.counts()
+    with slot._outbox_lock:
+        rows = slot.memory_sync_outbox.due_pending(
+            limit=limit, ignore_schedule=ignore_schedule
+        )
+        for row in rows:
+            req_id = str(row["request_id"])
+            try:
+                occ_dt = datetime.fromisoformat(str(row["occurred_at"])).astimezone(UTC)
+                _write_turn_to_mr_mem(
+                    slot,
+                    request_id=req_id,
+                    interaction_id=str(row["interaction_id"]),
+                    session_id=str(row["session_id"]),
+                    user_message=str(row["user_message"]),
+                    assistant_prose=str(row["assistant_prose"]),
+                    occurred_at=occ_dt,
+                    timestamp_ms=int(row["timestamp_ms"]),
+                )
+                slot.memory_sync_outbox.mark_synced(req_id)
+                flushed += 1
+            except Exception as exc:  # noqa: BLE001 — durable retry boundary
+                slot.memory_sync_outbox.mark_attempt_failed(req_id, error=str(exc))
+                _logger.warning(
+                    "MR-Mem outbox replay failed agent=%s request_id=%s: %s",
+                    slot.agent_id,
+                    req_id,
+                    exc,
+                )
+        counts = slot.memory_sync_outbox.counts()
     return {"synced": flushed, "pending": counts["pending"], "dead": counts["dead"]}
 
 
@@ -1985,7 +2044,7 @@ def create_app(
                         receipt_ref=f"turn:{handle.interaction_id}",
                         sent_at=handle.occurred_at or datetime.now(UTC),
                     )
-                if memory_enabled:
+                if memory_enabled and not pool._mr_mem_async_write:
                     _flush_memory_sync_outbox(slot, limit=5)
                 if (
                     memory_enabled
@@ -2000,19 +2059,7 @@ def create_app(
                     request_id = f"mr-turn:{slot.agent_id}:{handle.interaction_id}"
                     memory_request_id = request_id
                     ts_ms = int(effective_at.astimezone(UTC).timestamp() * 1000)
-                    try:
-                        memory_receipts = _write_turn_to_mr_mem(
-                            slot,
-                            request_id=request_id,
-                            interaction_id=handle.interaction_id,
-                            session_id=effective_session,
-                            user_message=handle.user_message,
-                            assistant_prose=ir_result.prose,
-                            occurred_at=effective_at,
-                            timestamp_ms=ts_ms,
-                        )
-                        memory_sync_status = "synced"
-                    except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
+                    if pool._mr_mem_async_write:
                         slot.memory_sync_outbox.enqueue(
                             request_id=request_id,
                             agent_id=slot.agent_id,
@@ -2022,16 +2069,43 @@ def create_app(
                             assistant_prose=ir_result.prose,
                             occurred_at=effective_at,
                             timestamp_ms=ts_ms,
-                            last_error=str(exc),
+                            last_error="async_queued",
                         )
                         memory_sync_status = "queued"
-                        _logger.warning(
-                            "MR-Mem commit queued for durable replay agent=%s "
-                            "interaction=%s: %s",
-                            slot.agent_id,
-                            handle.interaction_id,
-                            exc,
-                        )
+                        slot.trigger_async_memory_sync(limit=10)
+                    else:
+                        try:
+                            memory_receipts = _write_turn_to_mr_mem(
+                                slot,
+                                request_id=request_id,
+                                interaction_id=handle.interaction_id,
+                                session_id=effective_session,
+                                user_message=handle.user_message,
+                                assistant_prose=ir_result.prose,
+                                occurred_at=effective_at,
+                                timestamp_ms=ts_ms,
+                            )
+                            memory_sync_status = "synced"
+                        except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
+                            slot.memory_sync_outbox.enqueue(
+                                request_id=request_id,
+                                agent_id=slot.agent_id,
+                                interaction_id=handle.interaction_id,
+                                session_id=effective_session,
+                                user_message=handle.user_message,
+                                assistant_prose=ir_result.prose,
+                                occurred_at=effective_at,
+                                timestamp_ms=ts_ms,
+                                last_error=str(exc),
+                            )
+                            memory_sync_status = "queued"
+                            _logger.warning(
+                                "MR-Mem commit queued for durable replay agent=%s "
+                                "interaction=%s: %s",
+                                slot.agent_id,
+                                handle.interaction_id,
+                                exc,
+                            )
                 try:
                     wire_live_trace_after_turn(
                         slot.orchestrator, slot.ow_sink, handle.interaction_id
@@ -2750,6 +2824,21 @@ def main(argv: list[str] | None = None) -> None:
         if allowed_raw
         else None
     )
+    mem_agents_raw = os.environ.get("MR_MEM_AGENTS", "").strip()
+    mr_mem_agents = (
+        frozenset(a.strip() for a in mem_agents_raw.split(",") if a.strip())
+        if mem_agents_raw
+        else None
+    )
+    mr_mem_api_mode = os.environ.get("MR_MEM_API_MODE", "legacy").strip() or "legacy"
+    mr_mem_compile_profile = os.environ.get("MR_MEM_COMPILE_PROFILE", "").strip() or None
+    mr_mem_timeout_s = float(os.environ.get("MR_MEM_TIMEOUT_S", "30"))
+    mr_mem_async_write = os.environ.get("MR_MEM_ASYNC_WRITE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
     pool = MultiAgentRuntimePool(
         storage_root=args.storage_root,
@@ -2758,6 +2847,11 @@ def main(argv: list[str] | None = None) -> None:
         mr_mem_url=args.mr_mem_url or None,
         mr_mem_token_env=args.mr_mem_token_env or None,
         mr_mem_admin_token_env=args.mr_mem_admin_token_env or None,
+        mr_mem_api_mode=mr_mem_api_mode,
+        mr_mem_compile_profile=mr_mem_compile_profile,
+        mr_mem_agents=mr_mem_agents,
+        mr_mem_timeout_s=mr_mem_timeout_s,
+        mr_mem_async_write=mr_mem_async_write,
         turn_ttl_s=args.turn_ttl_s,
         max_agents=args.max_agents,
         allowed_agents=allowed_agents,
