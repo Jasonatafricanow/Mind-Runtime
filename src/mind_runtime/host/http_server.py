@@ -53,6 +53,7 @@ from mind_runtime.cognition.tick import (
 )
 from mind_runtime.contracts import (
     AffectiveDimensionProfile,
+    BehavioralDisposition,
     ExpressionDisposition,
     HostTurnStatus,
     IntentStatus,
@@ -314,7 +315,29 @@ def _load_personas_from_dir(personas_dir: Path | str) -> dict[str, PersonaProfil
             )
         else:
             dims = assistant_default_profile().dimensions
-        loaded[agent_key] = PersonaProfile(persona_id=persona_id, dimensions=dims)
+        raw_disp = data.get("behavioral_disposition")
+        raw_ver = data.get("profile_version", data.get("version", 1))
+        profile_version = int(raw_ver) if isinstance(raw_ver, int) and raw_ver >= 1 else 1
+        if isinstance(raw_disp, Mapping):
+            disp = BehavioralDisposition(
+                attachment_approach=float(raw_disp["attachment_approach"]),
+                confrontation_readiness=float(raw_disp["confrontation_readiness"]),
+                expressive_restraint=float(raw_disp["expressive_restraint"]),
+                expressive_warmth_bias=float(raw_disp["expressive_warmth_bias"]),
+            )
+            loaded[agent_key] = PersonaProfile(
+                persona_id=persona_id,
+                dimensions=dims,
+                version=profile_version,
+                behavioral_disposition=disp,
+                schema_version=2,
+            )
+        else:
+            loaded[agent_key] = PersonaProfile(
+                persona_id=persona_id,
+                dimensions=dims,
+                version=profile_version,
+            )
     return loaded
 
 
@@ -678,10 +701,74 @@ def _ensure_surface_persona_binding(
     if not registry_dir.exists() or not any(registry_dir.iterdir()):
         registry.initialize()
 
-    try:
-        revision = registry.resolve_persona_revision(binding_id, environment=env)
-        resolved_persona = publication.resolve(revision).profile
-    except Exception:  # noqa: BLE001
+    def _same_persona_traits(current: PersonaProfile, desired_payload: Mapping[str, Any]) -> bool:
+        if current.persona_id != desired_payload["persona_id"]:
+            return False
+        cur_disp = current.behavioral_disposition
+        des_disp = desired_payload["behavioral_disposition"]
+        if cur_disp is None:
+            return False
+        for key in (
+            "attachment_approach",
+            "confrontation_readiness",
+            "expressive_restraint",
+            "expressive_warmth_bias",
+        ):
+            if abs(float(cur_disp[key]) - float(des_disp[key])) > 1e-9:
+                return False
+        cur_dims = {d.dimension: d for d in current.dimensions}
+        des_dims = desired_payload["dimensions"]
+        if len(cur_dims) != len(des_dims):
+            return False
+        for d in des_dims:
+            cd = cur_dims.get(d["dimension"])
+            if cd is None:
+                return False
+            for field_name in (
+                "baseline",
+                "initial_value",
+                "sensitivity",
+                "recovery_rate",
+                "floor",
+                "ceiling",
+            ):
+                if abs(float(getattr(cd, field_name)) - float(d[field_name])) > 1e-9:
+                    return False
+        return True
+
+    base_binding_id = f"http-{agent_id.replace('_', '-')}"[:56]
+    pinned_binding_id: str | None = None
+    pinned_persona: PersonaProfile | None = None
+    best_version = 0
+    for desc in registry.list_bindings(environment=env):
+        if desc.binding_id != base_binding_id and not desc.binding_id.startswith(
+            f"{base_binding_id}-v"
+        ):
+            continue
+        try:
+            rev = registry.resolve_persona_revision(desc.binding_id, environment=env)
+            prof = publication.resolve(rev).profile
+        except Exception:  # noqa: BLE001
+            continue
+        if prof.version >= best_version:
+            best_version = prof.version
+            pinned_binding_id = desc.binding_id
+            pinned_persona = prof
+
+    if pinned_persona is not None and pinned_binding_id is not None and _same_persona_traits(
+        pinned_persona, payload
+    ):
+        binding_id = pinned_binding_id
+        resolved_persona = pinned_persona
+    else:
+        if pinned_persona is not None:
+            next_ver = max(int(persona.version), int(pinned_persona.version) + 1)
+            payload["profile_version"] = next_ver
+            binding_id = f"{base_binding_id}-v{next_ver}"[:64]
+            storage_ns = f"production/{agent_id}/v{next_ver}"
+        else:
+            binding_id = base_binding_id
+            storage_ns = f"production/{agent_id}"
         profile_path = agent_dir / "persona_profile.json"
         profile_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -695,7 +782,7 @@ def _ensure_surface_persona_binding(
                 persona_id=resolved_persona.persona_id,
                 agent_id=agent_id,
                 runtime_id=agent_id,
-                storage_namespace=f"production/{agent_id}",
+                storage_namespace=storage_ns,
                 environment=env,
             )
             registry.register(binding, binding_id)

@@ -778,3 +778,72 @@ def test_cross_process_agent_directory_lock_returns_503_until_released(
             proc.kill()
             proc.wait(timeout=5)
         pool.close()
+
+
+def test_external_persona_disposition_upgrade_updates_surface_guidance(
+    tmp_path: Path,
+) -> None:
+    storage_root = tmp_path / "agents"
+    personas_dir = tmp_path / "personas"
+    personas_dir.mkdir()
+
+    # Start with default xiyue persona (pinned at v1).
+    pool1 = MultiAgentRuntimePool(storage_root=storage_root, default_user_id="user")
+    try:
+        client1 = TestClient(create_app(pool1))
+        b1 = client1.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "嗨"},
+        ).json()
+        assert "- directness: low" in b1["turn_context_block"]
+        client1.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": b1["interaction_id"],
+                "raw_body_response": "嗨呀！",
+            },
+        )
+    finally:
+        pool1.close()
+
+    # Now supply an external lively xiyue persona with calibrated behavioral_disposition.
+    base_profile = json.loads(
+        (storage_root / "xiyue" / "persona_profile.json").read_text(encoding="utf-8")
+    )
+    base_profile["agent_id"] = "xiyue"
+    base_profile["behavioral_disposition"] = {
+        "attachment_approach": 0.72,
+        "confrontation_readiness": 0.86,
+        "expressive_restraint": 0.26,
+        "expressive_warmth_bias": 0.86,
+    }
+    (personas_dir / "xiyue.json").write_text(
+        json.dumps(base_profile, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    pool2 = MultiAgentRuntimePool(
+        storage_root=storage_root,
+        default_user_id="user",
+        personas_dir=personas_dir,
+    )
+    try:
+        client2 = TestClient(create_app(pool2))
+        b2 = client2.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "今天心情不错"},
+        ).json()
+        blk = b2["turn_context_block"]
+        assert "- directness: moderate" in blk
+        assert "- restraint: low" in blk
+        assert "- warmth: moderate" in blk or "- warmth: high" in blk
+        updated = json.loads(
+            (storage_root / "xiyue" / "persona_profile.json").read_text(encoding="utf-8")
+        )
+        assert updated["profile_version"] == 2
+        client2.post(
+            "/v1/turns/abort",
+            json={"agent_id": "xiyue", "interaction_id": b2["interaction_id"]},
+        )
+    finally:
+        pool2.close()
