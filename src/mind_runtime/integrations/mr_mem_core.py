@@ -232,6 +232,94 @@ class MrMemClient:
     def health(self) -> dict[str, Any]:
         return self._request("/health", None)
 
+    def truespan_search(
+        self,
+        query: str,
+        *,
+        session_id: str | None = None,
+        preset: str = "v4.1_interactive",
+        as_of: str | None = None,
+        include_proposal_context: bool = False,
+        compile_profile: str | None = None,
+    ) -> dict[str, Any]:
+        """TrueSpan v4.1+ `/v1/memory/search` with optional pre-turn proposal context."""
+        if not query.strip() or len(query) > 4096:
+            raise ValueError("MR-Mem TrueSpan query needs 1..4096 characters")
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "query": query.strip(),
+            "preset": preset,
+        }
+        if session_id is not None and session_id.strip():
+            payload["session_id"] = session_id.strip()
+        if as_of is not None:
+            if not isinstance(as_of, str) or not as_of.strip():
+                raise ValueError("MR-Mem as_of must be a nonempty timestamp string")
+            payload["as_of"] = as_of.strip()
+        if include_proposal_context:
+            payload["include_proposal_context"] = True
+        if compile_profile is not None and compile_profile.strip():
+            payload["compile_profile"] = compile_profile.strip()
+        result = self._request("/v1/memory/search", payload)
+        if not isinstance(result.get("summaries"), list) or not isinstance(
+            result.get("spans"), list
+        ):
+            raise MrMemUnavailable("MR-Mem TrueSpan search returned malformed payload")
+        return result
+
+    def truespan_add(
+        self,
+        *,
+        request_id: str,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        inline_proposal: Mapping[str, Any] | None = None,
+        compile_profile: str | None = None,
+        source_kind: str | None = None,
+        window_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """TrueSpan v4.1+ `/v1/memory/add` carrying raw messages and optional `inline_proposal`."""
+        if not request_id.strip() or not session_id.strip() or not messages:
+            raise ValueError("stable request/session IDs and durable messages required")
+        payload: dict[str, Any] = {
+            "request_id": request_id.strip(),
+            "user_id": self.user_id,
+            "session_id": session_id.strip(),
+            "messages": messages,
+        }
+        if inline_proposal is not None:
+            payload["inline_proposal"] = dict(inline_proposal)
+        if compile_profile is not None and compile_profile.strip():
+            payload["compile_profile"] = compile_profile.strip()
+        if source_kind is not None and source_kind.strip():
+            payload["source_kind"] = source_kind.strip()
+        if window_sha256 is not None and window_sha256.strip():
+            payload["window_sha256"] = window_sha256.strip()
+        extra_headers: dict[str, str] | None = (
+            {"X-MRMem-Compile-Profile": compile_profile.strip()}
+            if compile_profile and compile_profile.strip()
+            else None
+        )
+        result = self._request("/v1/memory/add", payload, extra_headers=extra_headers)
+        if result.get("status") not in ("committed", "duplicate_replayed"):
+            raise MrMemUnavailable("MR-Mem TrueSpan Add returned unexpected status")
+        return result
+
+    def truespan_sleep(
+        self,
+        *,
+        as_of: str | None = None,
+        auto_wire_high_conf_after: bool = False,
+    ) -> dict[str, Any]:
+        """TrueSpan v4.1+ `/v1/memory/sleep` zero-LLM consolidation and SQL invariant audit."""
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "auto_wire_high_conf_after": bool(auto_wire_high_conf_after),
+        }
+        if as_of is not None and as_of.strip():
+            payload["as_of"] = as_of.strip()
+        return self._request("/v1/memory/sleep", payload)
+
     def flush(self) -> dict[str, Any]:
         # The current core HTTP flush is instance-wide, even if user_id is supplied.
         if not self.exclusive_instance:
