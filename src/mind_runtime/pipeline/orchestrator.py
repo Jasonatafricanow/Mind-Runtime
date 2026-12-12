@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from dataclasses import replace as _replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -34,6 +34,7 @@ from mind_runtime.contracts import (
     IntentEngineInput,
     IntentStatus,
     Interaction,
+    InteractionStatus,
     Observation,
     PolicyResources,
     ProjectedMindState,
@@ -123,7 +124,7 @@ from mind_runtime.reality.eligibility import (
     evaluate_state_eligibility,
 )
 from mind_runtime.runtime_admission import AdmissionLease, RuntimeTurnAdmission
-from mind_runtime.situation.builder import SituationBuilder
+from mind_runtime.situation.builder import SituationBuilder, SituationCounters
 from mind_runtime.slow_plasticity.writer import SlowPlasticityWriter
 from mind_runtime.state.definitions import StateDefinitionRegistry
 from mind_runtime.state.intents import build_turn_commit_intent
@@ -1117,6 +1118,61 @@ class TurnOrchestrator:
         )
         self.run()
 
+    def _prior_interaction_at(
+        self,
+        *,
+        scope: Scope,
+        current_interaction_id: str,
+        current_evidence_refs: tuple[str, ...],
+        now: datetime,
+    ) -> datetime | None:
+        """Find the latest prior non-aborted user interaction instant for ``scope``."""
+        now_utc = now.astimezone(UTC)
+        current_ev = set(current_evidence_refs)
+        latest: datetime | None = None
+        ignored_sources = frozenset({"settled_action_projection", "system_counter"})
+
+        backend = getattr(self.fact_ingest, "_backend", None)
+        if backend is not None and hasattr(backend, "load_interactions"):
+            aborted_ids: set[str] = set()
+            for inter in backend.load_interactions():
+                if inter.status is InteractionStatus.ABORTED:
+                    aborted_ids.add(inter.interaction_id)
+                    continue
+                if inter.scope != scope or inter.interaction_id == current_interaction_id:
+                    continue
+                if inter.interaction_id.startswith(("operational-", "cognitive-tick-")):
+                    continue
+                ts = inter.started_at.astimezone(UTC)
+                if ts <= now_utc and (latest is None or ts > latest):
+                    latest = ts
+            if hasattr(backend, "load_evidence"):
+                for ev, ev_ix in backend.load_evidence():
+                    if ev.scope != scope or ev.id in current_ev:
+                        continue
+                    if not ev_ix or ev_ix == current_interaction_id or ev_ix in aborted_ids:
+                        continue
+                    if ev.source_type in ignored_sources or ev_ix.startswith(
+                        ("operational-", "cognitive-tick-")
+                    ):
+                        continue
+                    ts = ev.occurred_at.astimezone(UTC)
+                    if ts <= now_utc and (latest is None or ts > latest):
+                        latest = ts
+            return latest
+
+        evidence_store = getattr(self.fact_ingest, "evidence", None)
+        if evidence_store is not None and hasattr(evidence_store, "all"):
+            for ev in evidence_store.all():
+                if ev.scope != scope or ev.id in current_ev:
+                    continue
+                if ev.source_type in ignored_sources:
+                    continue
+                ts = ev.occurred_at.astimezone(UTC)
+                if ts <= now_utc and (latest is None or ts > latest):
+                    latest = ts
+        return latest
+
     def run(self) -> None:
         turn = self._require_turn()
         self.state = TurnState.PROCESSING
@@ -1143,12 +1199,27 @@ class TurnOrchestrator:
         view = EffectiveStateResolver(definitions=self._definitions).resolve(
             self.canonical, now=now
         )
-        situation = self._situation_port.build(
-            interaction=turn.interaction,
-            effective_view=view,
+        prior_interaction_at = self._prior_interaction_at(
             scope=turn.interaction.scope,
-            clock=now,
+            current_interaction_id=turn.interaction.interaction_id,
+            current_evidence_refs=turn.evidence_refs,
+            now=now,
         )
+        if isinstance(self._situation_port, SituationBuilder) and prior_interaction_at is not None:
+            situation = self._situation_port.build(
+                interaction=turn.interaction,
+                effective_view=view,
+                scope=turn.interaction.scope,
+                clock=now,
+                counters=SituationCounters(last_interaction_at=prior_interaction_at),
+            )
+        else:
+            situation = self._situation_port.build(
+                interaction=turn.interaction,
+                effective_view=view,
+                scope=turn.interaction.scope,
+                clock=now,
+            )
         if self._persona is not None:
             if situation.persona_id not in (None, self._persona.persona_id):
                 raise ValueError("Situation Persona conflicts with turn Persona")
