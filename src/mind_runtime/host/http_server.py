@@ -34,6 +34,7 @@ import re
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -82,6 +83,11 @@ from mind_runtime.facts.persistence import SqliteFactBackend
 from mind_runtime.homeostasis.policy import (
     FixedSalienceThresholdConfig,
     SalienceThresholdPolicy,
+)
+from mind_runtime.host.context_projection import (
+    HostInjectionConfig,
+    compute_baseline_guidance,
+    project_turn_context,
 )
 from mind_runtime.host.interaction_quantification import (
     compute_outer_interaction_quantification,
@@ -878,6 +884,61 @@ class AgentAccessForbiddenError(Exception):
     """Raised when an agent_id is outside the pool's allowed_agents policy."""
 
 
+class _TurnHistoryContext:
+    """Slot-local short-term turn context used to deduplicate [HISTORY] recall."""
+
+    def __init__(self, *, max_entries: int = 32) -> None:
+        self._active_session_id: str | None = None
+        self._active_recent_texts: tuple[str, ...] = ()
+        self._committed: deque[tuple[datetime, str, str]] = deque(maxlen=max_entries)
+
+    def set_active(self, session_id: str | None, recent_texts: tuple[str, ...]) -> None:
+        cleaned_sid = (
+            session_id.strip()
+            if isinstance(session_id, str) and session_id.strip()
+            else None
+        )
+        self._active_session_id = cleaned_sid
+        self._active_recent_texts = tuple(
+            s.strip() for s in recent_texts if isinstance(s, str) and s.strip()
+        )
+
+    def clear_active(self) -> None:
+        self._active_session_id = None
+        self._active_recent_texts = ()
+
+    def record_committed(self, *, occurred_at: datetime, session_id: str, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        self._committed.append((occurred_at.astimezone(UTC), session_id.strip(), cleaned))
+
+    def snapshot(
+        self,
+        *,
+        clock: _SlotClock,
+        same_session_window: timedelta,
+        global_window: timedelta,
+    ) -> tuple[str | None, tuple[str, ...]]:
+        now = clock.now().astimezone(UTC)
+        sid = self._active_session_id
+        texts: list[str] = list(self._active_recent_texts)
+        for ts, rec_sid, text in self._committed:
+            age = now - ts
+            if age < timedelta(0):
+                continue
+            if (
+                sid
+                and rec_sid == sid
+                and same_session_window > timedelta(0)
+                and age <= same_session_window
+            ):
+                texts.append(text)
+            elif global_window > timedelta(0) and age <= global_window:
+                texts.append(text)
+        return sid, tuple(dict.fromkeys(texts))
+
+
 @dataclass(frozen=True)
 class _SlotBundle:
     adapter: XiyueMRAdapter
@@ -895,6 +956,8 @@ class _SlotBundle:
     memory_sync_outbox: MemorySyncOutbox
     ticker: CognitiveTicker
     intent_lifecycle: IntentLifecycleService
+    baseline_guidance: Mapping[str, str]
+    history_context: _TurnHistoryContext
     closeables: tuple[_Closeable, ...]
 
 
@@ -1046,6 +1109,8 @@ class _AgentSlot:
         self.memory_sync_outbox = bundle.memory_sync_outbox
         self.ticker = bundle.ticker
         self.intent_lifecycle = bundle.intent_lifecycle
+        self.baseline_guidance = dict(bundle.baseline_guidance)
+        self.history_context = bundle.history_context
         self._closeables = bundle.closeables
         self.active_handle: MrTurnHandle | None = None
         self.active_expires_at: float = 0.0
@@ -1153,6 +1218,9 @@ class MultiAgentRuntimePool:
         turn_ttl_s: float = 120.0,
         max_agents: int = 16,
         allowed_agents: frozenset[str] | None = None,
+        injection_config: HostInjectionConfig | None = None,
+        history_same_session_window_minutes: int = 60,
+        history_recent_window_minutes: int = 10,
     ) -> None:
         self._storage_root = Path(storage_root).resolve()
         self._storage_root.mkdir(parents=True, exist_ok=True)
@@ -1208,6 +1276,13 @@ class MultiAgentRuntimePool:
             frozenset(validate_agent_id(a) for a in allowed_agents)
             if allowed_agents is not None
             else None
+        )
+        self._injection_config = injection_config or HostInjectionConfig(profile="full")
+        self._history_same_session_window = timedelta(
+            minutes=max(0, int(history_same_session_window_minutes))
+        )
+        self._history_recent_window = timedelta(
+            minutes=max(0, int(history_recent_window_minutes))
         )
         self._lock = threading.Lock()
         self._slots: dict[str, _AgentSlot] = {}
@@ -1363,6 +1438,8 @@ class MultiAgentRuntimePool:
             )
             mr_mem: MrMemClient | None = None
             history: HistoricalContextPort | None = None
+            history_context = _TurnHistoryContext()
+            baseline_guidance = compute_baseline_guidance(published_persona, runtime_id=agent_id)
             agent_uses_mr_mem = (
                 self._mr_mem_agents is None or agent_id in self._mr_mem_agents
             )
@@ -1376,7 +1453,16 @@ class MultiAgentRuntimePool:
                     api_mode=self._mr_mem_api_mode,
                     compile_profile=self._mr_mem_compile_profile,
                 )
-                history = MrMemCoreHistory(mr_mem)
+                history = MrMemCoreHistory(
+                    mr_mem,
+                    same_session_recent_window=self._history_same_session_window,
+                    global_recent_window=self._history_recent_window,
+                    recent_context_provider=lambda: history_context.snapshot(
+                        clock=slot_clock,
+                        same_session_window=self._history_same_session_window,
+                        global_window=self._history_recent_window,
+                    ),
+                )
                 dc_cfg = self._dc_config or _default_decision_context_config(
                     allow_mr_mem_projection=True
                 )
@@ -1554,6 +1640,8 @@ class MultiAgentRuntimePool:
                 memory_sync_outbox=memory_sync_outbox,
                 ticker=ticker,
                 intent_lifecycle=intent_lifecycle,
+                baseline_guidance=baseline_guidance,
+                history_context=history_context,
                 closeables=closeables,
             )
         except Exception:
@@ -1581,6 +1669,7 @@ class BeginTurnPayload(BaseModel):
     session_id: str = Field(default="default")
     message_id: str = Field(default="")
     occurred_at: datetime | None = None
+    recent_messages: list[str] = Field(default_factory=list)
 
 
 class CommitTurnPayload(BaseModel):
@@ -1944,6 +2033,10 @@ def create_app(
             if slot.active_handle is not None:
                 return "busy", None
             slot.clock.set(effective_occurred_at)
+            slot.history_context.set_active(
+                payload.session_id,
+                tuple(payload.recent_messages),
+            )
             try:
                 h = slot.adapter.begin_turn(
                     message=payload.message,
@@ -1953,6 +2046,7 @@ def create_app(
                     occurred_at=effective_occurred_at,
                 )
             finally:
+                slot.history_context.clear_active()
                 slot.clock.set(None)
             if h is not None:
                 slot.active_handle = h
@@ -1966,7 +2060,13 @@ def create_app(
         if handle is None:
             raise HTTPException(status_code=503, detail="begin_turn_failed")
 
-        rendered = render_bounded_context(handle.bounded_context) or ""
+        raw_rendered = render_bounded_context(handle.bounded_context) or ""
+        rendered = project_turn_context(
+            raw_rendered,
+            config=pool._injection_config,
+            baseline_guidance=slot.baseline_guidance,
+            is_proactive=False,
+        )
         prompt_block = (
             f"{rendered}\n\n{BODY_IR_INSTRUCTION}" if rendered else BODY_IR_INSTRUCTION
         )
@@ -1979,6 +2079,7 @@ def create_app(
             "static_system_instruction": BODY_IR_INSTRUCTION,
             "static_instruction_sha256": _STATIC_INSTRUCTION_SHA256,
             "turn_context_block": rendered,
+            "raw_turn_context_block": raw_rendered,
         }
 
     @app.post("/v1/turns/commit")
@@ -2037,12 +2138,25 @@ def create_app(
             memory_sync_status = "disabled" if not memory_enabled else "skipped"
             memory_request_id: str | None = None
             if committed:
+                effective_commit_at = handle.occurred_at or datetime.now(UTC)
+                effective_commit_session = handle.session_id.strip() or f"default:{slot.agent_id}"
+                if handle.user_message.strip():
+                    slot.history_context.record_committed(
+                        occurred_at=effective_commit_at,
+                        session_id=effective_commit_session,
+                        text=handle.user_message,
+                    )
                 if ir_result.prose.strip():
+                    slot.history_context.record_committed(
+                        occurred_at=effective_commit_at,
+                        session_id=effective_commit_session,
+                        text=ir_result.prose,
+                    )
                     slot.proactive_ledger.record_sent_expression(
                         expression_id=f"reply-{handle.interaction_id}",
                         prose=ir_result.prose,
                         receipt_ref=f"turn:{handle.interaction_id}",
-                        sent_at=handle.occurred_at or datetime.now(UTC),
+                        sent_at=effective_commit_at,
                     )
                 if memory_enabled and not pool._mr_mem_async_write:
                     _flush_memory_sync_outbox(slot, limit=5)
@@ -2304,7 +2418,13 @@ def create_app(
                         else None
                     ),
                 )
-            rendered = render_bounded_context(result.bounded_context) or ""
+            raw_rendered = render_bounded_context(result.bounded_context) or ""
+            rendered = project_turn_context(
+                raw_rendered,
+                config=pool._injection_config,
+                baseline_guidance=slot.baseline_guidance,
+                is_proactive=True,
+            )
             return 200, {
                 "ok": True,
                 "agent_id": slot.agent_id,
@@ -2313,6 +2433,7 @@ def create_app(
                 "action_type": wake.action_type,
                 "status": result.status.value,
                 "turn_context_block": rendered,
+                "raw_turn_context_block": raw_rendered,
             }
 
         code, body = slot.run(_do_proactive_begin)
@@ -2839,6 +2960,13 @@ def main(argv: list[str] | None = None) -> None:
         "yes",
         "on",
     }
+    injection_config = HostInjectionConfig.from_env(default_profile="lean")
+    history_same_session_window_minutes = int(
+        os.environ.get("MR_HISTORY_SAME_SESSION_WINDOW_MINUTES", "60")
+    )
+    history_recent_window_minutes = int(
+        os.environ.get("MR_HISTORY_RECENT_WINDOW_MINUTES", "10")
+    )
 
     pool = MultiAgentRuntimePool(
         storage_root=args.storage_root,
@@ -2855,6 +2983,9 @@ def main(argv: list[str] | None = None) -> None:
         turn_ttl_s=args.turn_ttl_s,
         max_agents=args.max_agents,
         allowed_agents=allowed_agents,
+        injection_config=injection_config,
+        history_same_session_window_minutes=history_same_session_window_minutes,
+        history_recent_window_minutes=history_recent_window_minutes,
     )
     token = os.environ.get("MR_HTTP_TOKEN") or None
     admin_token = os.environ.get("MR_HTTP_ADMIN_TOKEN") or None

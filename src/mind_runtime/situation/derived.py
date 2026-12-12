@@ -26,14 +26,34 @@ def recently_awake(
     return False
 
 
+INTERACTIVE_CHAT_CHANNELS: frozenset[str] = frozenset(
+    {
+        "chat",
+        "telegram",
+        "lan",
+        "web",
+        "wechat",
+        "whatsapp",
+        "console",
+        "im",
+        "dm",
+        "sms",
+        "signal",
+        "slack",
+        "discord",
+    }
+)
+
+
 def conversation_active(
     interaction: Interaction,
     *,
     now: datetime,
     idle_window: timedelta,
+    chat_channels: frozenset[str] = INTERACTIVE_CHAT_CHANNELS,
 ) -> bool:
-    """True when a chat interaction is within the idle window."""
-    if interaction.channel != "chat":
+    """True when an interactive chat interaction is within the idle window."""
+    if interaction.channel.strip().lower() not in chat_channels:
         return False
     return now - interaction.started_at <= idle_window
 

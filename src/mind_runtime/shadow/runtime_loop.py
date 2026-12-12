@@ -357,14 +357,21 @@ def build_runtime_stack(
     if appraisal_producer is not None:
         state_backend.enable_application_receipts()
     marker_store = SqliteCommitMarkerStore(state_db, connection=state_backend.connection)
+    default_tz = (
+        action_policy_config.timezone_name if action_policy_config is not None else "UTC"
+    )
     if situation is None:
-        bound_situation = SituationBuilder(runtime_id=origin_runtime_id)
+        bound_situation = SituationBuilder(
+            runtime_id=origin_runtime_id,
+            timezone_name=default_tz,
+        )
     else:
         bound_situation = SituationBuilder(
             runtime_id=origin_runtime_id,
             recently_awake_window=situation._awake_window,
             conversation_idle_window=situation._idle_window,
             interaction_recent_window=situation._recent_window,
+            timezone_name=situation._timezone_name,
         )
     # Online turns no longer mount the C10 SlowPlasticityWriter: slow numeric
     # state is retained solely as an outer-layer shallow interaction readout
