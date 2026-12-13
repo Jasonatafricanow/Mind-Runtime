@@ -240,6 +240,7 @@ class MrMemClient:
         preset: str = "v4.1_interactive",
         as_of: str | None = None,
         include_proposal_context: bool = False,
+        include_inspiration_piggyback: bool = False,
         compile_profile: str | None = None,
     ) -> dict[str, Any]:
         """TrueSpan v4.1+ `/v1/memory/search` with optional pre-turn proposal context."""
@@ -258,6 +259,8 @@ class MrMemClient:
             payload["as_of"] = as_of.strip()
         if include_proposal_context:
             payload["include_proposal_context"] = True
+        if include_inspiration_piggyback:
+            payload["include_inspiration_piggyback"] = True
         if compile_profile is not None and compile_profile.strip():
             payload["compile_profile"] = compile_profile.strip()
         result = self._request("/v1/memory/search", payload)
@@ -310,15 +313,128 @@ class MrMemClient:
         *,
         as_of: str | None = None,
         auto_wire_high_conf_after: bool = False,
+        discover_inspirations: bool = False,
+        inspiration_mode: str = "dream",
     ) -> dict[str, Any]:
-        """TrueSpan v4.1+ `/v1/memory/sleep` zero-LLM consolidation and SQL invariant audit."""
+        """TrueSpan v4.1+ `/v1/memory/sleep` consolidation, audit & inspiration discovery."""
         payload: dict[str, Any] = {
             "user_id": self.user_id,
             "auto_wire_high_conf_after": bool(auto_wire_high_conf_after),
         }
         if as_of is not None and as_of.strip():
             payload["as_of"] = as_of.strip()
+        if discover_inspirations:
+            mode_norm = inspiration_mode.strip().lower()
+            if mode_norm not in {"daydream", "dream"}:
+                raise ValueError("MR-Mem inspiration_mode must be 'daydream' or 'dream'")
+            payload["discover_inspirations"] = True
+            payload["inspiration_mode"] = mode_norm
         return self._request("/v1/memory/sleep", payload)
+
+    def sleep(
+        self,
+        *,
+        as_of: str | None = None,
+        auto_wire_high_conf_after: bool = False,
+        discover_inspirations: bool = False,
+        inspiration_mode: str = "dream",
+    ) -> dict[str, Any]:
+        """Alias forwarding to TrueSpan `/v1/memory/sleep`."""
+        return self.truespan_sleep(
+            as_of=as_of,
+            auto_wire_high_conf_after=auto_wire_high_conf_after,
+            discover_inspirations=discover_inspirations,
+            inspiration_mode=inspiration_mode,
+        )
+
+    def reserve_inspiration(
+        self,
+        wake_id: str,
+        *,
+        lease_ttl_minutes: int = 30,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically reserve one pending TrueSpan inspiration material for ``wake_id``."""
+        if not isinstance(wake_id, str) or not wake_id.strip():
+            raise ValueError("MR-Mem wake_id must be a nonempty string")
+        if (
+            isinstance(lease_ttl_minutes, bool)
+            or not isinstance(lease_ttl_minutes, int)
+            or lease_ttl_minutes < 1
+        ):
+            raise ValueError("MR-Mem lease_ttl_minutes must be a positive integer")
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "wake_id": wake_id.strip(),
+            "lease_ttl_minutes": lease_ttl_minutes,
+        }
+        if now is not None and now.strip():
+            payload["now"] = now.strip()
+        result = self._request("/v1/memory/inspirations/reserve", payload)
+        if result.get("ok") is not True:
+            raise MrMemUnavailable("MR-Mem inspiration reserve returned unexpected status")
+        mat = result.get("material")
+        if mat is not None and (
+            not isinstance(mat, dict)
+            or not isinstance(mat.get("material_id"), str)
+            or not mat["material_id"].strip()
+            or not isinstance(mat.get("content"), str)
+            or not mat["content"].strip()
+        ):
+            raise MrMemUnavailable("MR-Mem inspiration reserve returned malformed material")
+        return result
+
+    def consume_inspiration_for_wake(
+        self,
+        wake_id: str,
+        *,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently consume the TrueSpan inspiration lease held by ``wake_id``."""
+        if not isinstance(wake_id, str) or not wake_id.strip():
+            raise ValueError("MR-Mem wake_id must be a nonempty string")
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "wake_id": wake_id.strip(),
+        }
+        if now is not None and now.strip():
+            payload["now"] = now.strip()
+        result = self._request("/v1/memory/inspirations/consume", payload)
+        if result.get("ok") is not True:
+            raise MrMemUnavailable("MR-Mem inspiration consume returned unexpected status")
+        return result
+
+    def release_inspiration_for_wake(self, wake_id: str) -> dict[str, Any]:
+        """Release a reserved TrueSpan inspiration lease held by ``wake_id`` back to PENDING."""
+        if not isinstance(wake_id, str) or not wake_id.strip():
+            raise ValueError("MR-Mem wake_id must be a nonempty string")
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "wake_id": wake_id.strip(),
+        }
+        result = self._request("/v1/memory/inspirations/release", payload)
+        if result.get("ok") is not True:
+            raise MrMemUnavailable("MR-Mem inspiration release returned unexpected status")
+        return result
+
+    def dismiss_inspiration(
+        self,
+        material_id: str,
+        *,
+        reason: str = "user_dismissed",
+    ) -> dict[str, Any]:
+        """Dismiss a TrueSpan inspiration material (PENDING/RESERVED/CONSUMED -> DISMISSED)."""
+        if not isinstance(material_id, str) or not material_id.strip():
+            raise ValueError("MR-Mem material_id must be a nonempty string")
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "material_id": material_id.strip(),
+            "reason": reason.strip() or "user_dismissed",
+        }
+        result = self._request("/v1/memory/inspirations/dismiss", payload)
+        if result.get("ok") is not True:
+            raise MrMemUnavailable("MR-Mem inspiration dismiss returned unexpected status")
+        return result
 
     def flush(self) -> dict[str, Any]:
         # The current core HTTP flush is instance-wide, even if user_id is supplied.

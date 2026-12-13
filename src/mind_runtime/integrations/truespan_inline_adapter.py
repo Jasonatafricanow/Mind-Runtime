@@ -129,6 +129,16 @@ def strip_body_inline_proposal(raw_reply: str) -> StrippedInlineProposal:
     )
 
 
+def build_proactive_inspiration_dismiss_hint(material_id: str) -> str:
+    """Single-line (<= 35 tok) rebuttal instruction for the turn after a proactive inspiration."""
+    clean_id = (material_id or "").strip()
+    if not clean_id:
+        return ""
+    return (
+        f'否定上轮推演时在<mr_mem_proposal>填"dismissed_inspiration_ids":["{clean_id}"]'
+    )
+
+
 def _split_static_prefix(instruction: str) -> tuple[str, str]:
     if _STATIC_PREFIX_MARKER in instruction:
         head, tail = instruction.split(_STATIC_PREFIX_MARKER, 1)
@@ -326,6 +336,8 @@ class TrueSpanInlineMemoryEngine:
         compile_profile: str | None = None,
         preset: str = "v4.1_interactive",
         as_of: datetime | str | None = None,
+        include_inspiration_piggyback: bool = False,
+        pending_proactive_inspiration_id: str | None = None,
     ) -> TrueSpanTurnContext:
         """Pull ``wakeup_candidates + open_frontier`` and build Body's piggyback instruction."""
         eff_session = session_id.strip() or f"default:{self.agent_id}"
@@ -344,6 +356,7 @@ class TrueSpanInlineMemoryEngine:
                 preset=preset,
                 as_of=as_of_str,
                 include_proposal_context=True,
+                include_inspiration_piggyback=include_inspiration_piggyback,
                 compile_profile=eff_profile,
             )
         else:
@@ -355,6 +368,8 @@ class TrueSpanInlineMemoryEngine:
                 "preset": preset,
                 "include_proposal_context": True,
             }
+            if include_inspiration_piggyback:
+                payload["include_inspiration_piggyback"] = True
             if as_of_str is not None:
                 payload["as_of"] = as_of_str
             if eff_profile is not None:
@@ -392,6 +407,13 @@ class TrueSpanInlineMemoryEngine:
         dynamic_tail = str(raw.get("body_piggyback_dynamic_tail") or "").strip()
         if not static_prefix:
             static_prefix, dynamic_tail = _split_static_prefix(instruction)
+
+        dismiss_hint = build_proactive_inspiration_dismiss_hint(
+            pending_proactive_inspiration_id or ""
+        )
+        if dismiss_hint:
+            instruction = f"{instruction}\n{dismiss_hint}" if instruction else dismiss_hint
+            dynamic_tail = f"{dynamic_tail}\n{dismiss_hint}" if dynamic_tail else dismiss_hint
 
         return TrueSpanTurnContext(
             user_id=self.user_id,
@@ -545,5 +567,6 @@ __all__ = [
     "TrueSpanInlineMemoryEngine",
     "TrueSpanPostTurnReceipt",
     "TrueSpanTurnContext",
+    "build_proactive_inspiration_dismiss_hint",
     "strip_body_inline_proposal",
 ]

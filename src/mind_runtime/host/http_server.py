@@ -46,6 +46,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from mind_runtime.binding_registry import BindingRegistry
+from mind_runtime.cognition.modes import CognitiveMode
 from mind_runtime.cognition.tick import (
     CognitiveTicker,
     PolicyFactReader,
@@ -55,6 +56,7 @@ from mind_runtime.contracts import (
     AffectiveDimensionProfile,
     ExpressionDisposition,
     HostTurnStatus,
+    InspirationMaterial,
     IntentStatus,
     PreviousExpression,
     Scope,
@@ -102,6 +104,15 @@ from mind_runtime.integrations.mr_mem_core_history import MrMemCoreHistory
 from mind_runtime.integrations.mr_mem_host_seam import (
     MrMemInProcessBinding,
     is_mr_mem_available,
+)
+from mind_runtime.integrations.truespan_inline_adapter import (
+    TrueSpanInlineMemoryEngine,
+    build_proactive_inspiration_dismiss_hint,
+    strip_body_inline_proposal,
+)
+from mind_runtime.integrations.truespan_inspiration import (
+    TrueSpanCoreHistory,
+    TrueSpanInspirationBackgroundWorker,
 )
 from mind_runtime.intents.engine import DeterministicIntentEngine, IntentRule
 from mind_runtime.intents.lifecycle import IntentLifecycleService
@@ -774,6 +785,7 @@ class _PendingProactiveTurn:
     wake: WakeSignal
     transition_result: EmotionalTransitionResult | None = None
     clean_prose: str = ""
+    inspiration_material_id: str | None = None
 
 
 class _HttpAgentStatusProvider:
@@ -809,6 +821,8 @@ class _SlotBundle:
     ticker: CognitiveTicker
     intent_lifecycle: IntentLifecycleService
     closeables: tuple[_Closeable, ...]
+    truespan_inline_engine: TrueSpanInlineMemoryEngine | None = None
+    truespan_inspiration_worker: TrueSpanInspirationBackgroundWorker | None = None
 
 
 def validate_agent_id(agent_id: str) -> str:
@@ -960,6 +974,8 @@ class _AgentSlot:
         self.ticker = bundle.ticker
         self.intent_lifecycle = bundle.intent_lifecycle
         self._closeables = bundle.closeables
+        self.truespan_inline_engine = bundle.truespan_inline_engine
+        self.truespan_inspiration_worker = bundle.truespan_inspiration_worker
         self.active_handle: MrTurnHandle | None = None
         self.active_expires_at: float = 0.0
         self.pending_proactive: dict[str, _PendingProactiveTurn] = {}
@@ -1029,6 +1045,10 @@ class MultiAgentRuntimePool:
         turn_ttl_s: float = 120.0,
         max_agents: int = 16,
         allowed_agents: frozenset[str] | None = None,
+        truespan_inspiration_enabled: bool | None = None,
+        truespan_inspiration_tick_refresh_mode: str | None = None,
+        truespan_inspiration_daydream_cooldown_minutes: int = 60,
+        truespan_inspiration_lease_ttl_minutes: int = 30,
     ) -> None:
         self._storage_root = Path(storage_root).resolve()
         self._storage_root.mkdir(parents=True, exist_ok=True)
@@ -1071,6 +1091,22 @@ class MultiAgentRuntimePool:
             frozenset(validate_agent_id(a) for a in allowed_agents)
             if allowed_agents is not None
             else None
+        )
+        if truespan_inspiration_enabled is not None:
+            self._truespan_inspiration_enabled = bool(truespan_inspiration_enabled)
+        else:
+            raw_insp_env = os.environ.get("MR_TRUESPAN_INSPIRATION_ENABLED", "").strip().lower()
+            self._truespan_inspiration_enabled = raw_insp_env in {"1", "true", "yes", "on"}
+        self._truespan_inspiration_tick_refresh_mode = (
+            truespan_inspiration_tick_refresh_mode
+            or os.environ.get("MR_TRUESPAN_INSPIRATION_TICK_REFRESH_MODE", "")
+            or "queue_only"
+        ).strip().lower()
+        self._truespan_inspiration_daydream_cooldown_minutes = max(
+            1, int(truespan_inspiration_daydream_cooldown_minutes)
+        )
+        self._truespan_inspiration_lease_ttl_minutes = max(
+            1, int(truespan_inspiration_lease_ttl_minutes)
         )
         self._lock = threading.Lock()
         self._slots: dict[str, _AgentSlot] = {}
@@ -1184,6 +1220,8 @@ class MultiAgentRuntimePool:
         proactive_ledger: ProactiveDeliveryLedger | None = None
         memory_sync_outbox: MemorySyncOutbox | None = None
         mr_mem_binding: MrMemInProcessBinding | None = None
+        truespan_inline_engine: TrueSpanInlineMemoryEngine | None = None
+        truespan_inspiration_worker: TrueSpanInspirationBackgroundWorker | None = None
         ow_state_be: SqliteStateBackend | None = None
         ow_cm_be: SqliteCommitMarkerStore | None = None
         try:
@@ -1233,17 +1271,56 @@ class MultiAgentRuntimePool:
                     token_env=self._mr_mem_token_env,
                     admin_token_env=self._mr_mem_admin_token_env,
                 )
-                history = MrMemCoreHistory(mr_mem)
+                if self._truespan_inspiration_enabled:
+                    truespan_inline_engine = TrueSpanInlineMemoryEngine.from_http(
+                        mr_mem,
+                        agent_id=agent_id,
+                    )
+                    truespan_inspiration_worker = TrueSpanInspirationBackgroundWorker.from_http(
+                        mr_mem,
+                        lease_ttl_minutes=self._truespan_inspiration_lease_ttl_minutes,
+                        tick_refresh_mode=self._truespan_inspiration_tick_refresh_mode,
+                        daydream_cooldown_minutes=(
+                            self._truespan_inspiration_daydream_cooldown_minutes
+                        ),
+                        clock=slot_clock.now,
+                    )
+                    history = TrueSpanCoreHistory(user_id=scoped_user_id, client=mr_mem)
+                else:
+                    history = MrMemCoreHistory(mr_mem)
                 dc_cfg = self._dc_config or _default_decision_context_config(
                     allow_mr_mem_projection=True
                 )
             elif self._memory_mode == "in_process":
-                mr_mem_binding = MrMemInProcessBinding(
-                    data_dir=agent_dir / "mr_mem_aml",
-                    agent_id=agent_id,
-                    user_id=scoped_user_id,
-                )
-                history = mr_mem_binding.history_provider()
+                if self._truespan_inspiration_enabled:
+                    truespan_inline_engine = TrueSpanInlineMemoryEngine.from_in_process(
+                        agent_dir / "truespan_v41.sqlite",
+                        user_id=scoped_user_id,
+                        agent_id=agent_id,
+                    )
+                    truespan_inspiration_worker = (
+                        TrueSpanInspirationBackgroundWorker.from_in_process(
+                            truespan_inline_engine._service,
+                            user_id=scoped_user_id,
+                            lease_ttl_minutes=self._truespan_inspiration_lease_ttl_minutes,
+                            tick_refresh_mode=self._truespan_inspiration_tick_refresh_mode,
+                            daydream_cooldown_minutes=(
+                                self._truespan_inspiration_daydream_cooldown_minutes
+                            ),
+                            clock=slot_clock.now,
+                        )
+                    )
+                    history = TrueSpanCoreHistory(
+                        user_id=scoped_user_id,
+                        in_process_service=truespan_inline_engine._service,
+                    )
+                else:
+                    mr_mem_binding = MrMemInProcessBinding(
+                        data_dir=agent_dir / "mr_mem_aml",
+                        agent_id=agent_id,
+                        user_id=scoped_user_id,
+                    )
+                    history = mr_mem_binding.history_provider()
                 dc_cfg = self._dc_config or _default_decision_context_config(
                     allow_mr_mem_projection=True
                 )
@@ -1306,6 +1383,15 @@ class MultiAgentRuntimePool:
                 tick_components["engine"] = proactive_engine
             if turn_rules:
                 orchestrator.intent_engine = DeterministicIntentEngine(turn_rules, agent_id)
+
+            if truespan_inspiration_worker is not None:
+                inspiration_kinds = tuple(
+                    r.kind for r in proactive_rules if r.minimum_initiative is not None
+                )
+                tick_components["inspiration_worker"] = truespan_inspiration_worker
+                tick_components["inspiration_intent_kinds"] = inspiration_kinds
+                ticker._inspiration_queue = truespan_inspiration_worker
+                ticker._inspiration_intent_kinds = frozenset(inspiration_kinds)
 
             def _has_active_turn() -> bool:
                 slot_ref = self._slots.get(agent_id)
@@ -1375,18 +1461,13 @@ class MultiAgentRuntimePool:
             ow_app.include_router(build_router(ow_sources, ow_context))
             ow_app.state.observation_context = ow_context
 
-            closeables: tuple[_Closeable, ...] = (
+            closeable_list: list[_Closeable] = []
+            if truespan_inline_engine is not None:
+                closeable_list.append(truespan_inline_engine)
+            if mr_mem_binding is not None:
+                closeable_list.append(mr_mem_binding)
+            closeable_list.extend(
                 (
-                    mr_mem_binding,
-                    memory_sync_outbox,
-                    proactive_ledger,
-                    ow_cm_be,
-                    ow_state_be,
-                    ow_fact_be,
-                    dir_lock,
-                )
-                if mr_mem_binding is not None
-                else (
                     memory_sync_outbox,
                     proactive_ledger,
                     ow_cm_be,
@@ -1395,6 +1476,7 @@ class MultiAgentRuntimePool:
                     dir_lock,
                 )
             )
+            closeables: tuple[_Closeable, ...] = tuple(closeable_list)
             return _SlotBundle(
                 adapter=adapter,
                 storage_dir=agent_dir,
@@ -1412,9 +1494,12 @@ class MultiAgentRuntimePool:
                 ticker=ticker,
                 intent_lifecycle=intent_lifecycle,
                 closeables=closeables,
+                truespan_inline_engine=truespan_inline_engine,
+                truespan_inspiration_worker=truespan_inspiration_worker,
             )
         except Exception:
             for resource in (
+                truespan_inline_engine,
                 mr_mem_binding,
                 memory_sync_outbox,
                 proactive_ledger,
@@ -1510,8 +1595,28 @@ def _write_turn_to_mr_mem(
     assistant_prose: str,
     occurred_at: datetime,
     timestamp_ms: int,
+    raw_assistant_reply: str | None = None,
 ) -> list[dict[str, Any]]:
     effective_session = session_id.strip() or f"default:{slot.agent_id}"
+    if slot.truespan_inline_engine is not None:
+        receipt = slot.truespan_inline_engine.post_turn(
+            interaction_id=interaction_id,
+            session_id=effective_session,
+            user_message=user_message,
+            raw_assistant_reply=(
+                raw_assistant_reply if raw_assistant_reply is not None else assistant_prose
+            ),
+            occurred_at=occurred_at,
+        )
+        return [
+            {
+                "request_id": request_id,
+                "session_id": effective_session,
+                "window_id": receipt.window_id,
+                "touched_ids": list(receipt.touched_ids),
+                "admission_path": receipt.admission_path,
+            }
+        ]
     if slot.mr_mem_binding is not None:
         return slot.mr_mem_binding.commit_turn_messages(
             interaction_id=interaction_id,
@@ -1591,7 +1696,11 @@ def _flush_memory_sync_outbox(
     limit: int = 5,
     ignore_schedule: bool = False,
 ) -> dict[str, int]:
-    if slot.mr_mem_binding is None and slot.mr_mem_client is None:
+    if (
+        slot.truespan_inline_engine is None
+        and slot.mr_mem_binding is None
+        and slot.mr_mem_client is None
+    ):
         counts = slot.memory_sync_outbox.counts()
         return {"synced": 0, "pending": counts["pending"], "dead": counts["dead"]}
     flushed = 0
@@ -1793,10 +1902,10 @@ def create_app(
         slot = _resolve_slot(payload.agent_id)
         effective_message_id = payload.message_id.strip() or f"srv-{uuid.uuid4().hex[:12]}"
 
-        def _do_begin() -> tuple[str, MrTurnHandle | None]:
+        def _do_begin() -> tuple[str, MrTurnHandle | None, str | None, str]:
             slot.expire_stale_handle_locked()
             if slot.active_handle is not None:
-                return "busy", None
+                return "busy", None, None, ""
             slot.clock.set(effective_occurred_at)
             try:
                 h = slot.adapter.begin_turn(
@@ -1811,10 +1920,35 @@ def create_app(
             if h is not None:
                 slot.active_handle = h
                 slot.active_expires_at = time.monotonic() + slot.turn_ttl_s
-                return "ok", h
-            return "failed", None
+                pending_insp_id: str | None = None
+                proposal_instruction = ""
+                if slot.truespan_inline_engine is not None:
+                    pending_insp_id = slot.proactive_ledger.get_pending_proactive_inspiration(
+                        agent_id=slot.agent_id,
+                        now=effective_occurred_at,
+                    )
+                    try:
+                        turn_ctx = slot.truespan_inline_engine.pre_turn(
+                            session_id=payload.session_id,
+                            user_message=payload.message,
+                            as_of=effective_occurred_at,
+                            pending_proactive_inspiration_id=pending_insp_id,
+                        )
+                        proposal_instruction = turn_ctx.body_piggyback_instruction
+                    except Exception as exc:  # noqa: BLE001 — fail-soft TrueSpan pre-turn
+                        _logger.warning(
+                            "TrueSpan pre_turn failed (fail-soft) agent=%s: %s",
+                            slot.agent_id,
+                            exc,
+                        )
+                        if pending_insp_id:
+                            proposal_instruction = build_proactive_inspiration_dismiss_hint(
+                                pending_insp_id
+                            )
+                return "ok", h, pending_insp_id, proposal_instruction
+            return "failed", None, None, ""
 
-        status, handle = slot.run(_do_begin)
+        status, handle, pending_insp_id, proposal_instruction = slot.run(_do_begin)
         if status == "busy":
             raise HTTPException(status_code=409, detail="agent_turn_in_progress")
         if handle is None:
@@ -1824,7 +1958,9 @@ def create_app(
         prompt_block = (
             f"{rendered}\n\n{BODY_IR_INSTRUCTION}" if rendered else BODY_IR_INSTRUCTION
         )
-        return {
+        if proposal_instruction:
+            prompt_block = f"{prompt_block}\n\n{proposal_instruction}"
+        resp_body: dict[str, Any] = {
             "ok": True,
             "agent_id": validate_agent_id(payload.agent_id),
             "interaction_id": handle.interaction_id,
@@ -1834,6 +1970,10 @@ def create_app(
             "static_instruction_sha256": _STATIC_INSTRUCTION_SHA256,
             "turn_context_block": rendered,
         }
+        if slot.truespan_inline_engine is not None:
+            resp_body["truespan_proposal_instruction"] = proposal_instruction
+            resp_body["pending_proactive_inspiration_id"] = pending_insp_id
+        return resp_body
 
     @app.post("/v1/turns/commit")
     def commit_turn(
@@ -1870,6 +2010,16 @@ def create_app(
                 }
             slot.active_handle = None
             slot.active_expires_at = 0.0
+            stripped_proposal = (
+                strip_body_inline_proposal(payload.raw_body_response)
+                if slot.truespan_inline_engine is not None
+                else None
+            )
+            ir_input_reply = (
+                stripped_proposal.clean_reply
+                if stripped_proposal is not None
+                else payload.raw_body_response
+            )
             # Stage Body <mr_ir> proposals INSIDE the active turn lease first,
             # run ExpressionGuard on the clean prose (required by SURFACE_V1),
             # then commit atomically through TurnOrchestrator.commit_turn().
@@ -1877,7 +2027,7 @@ def create_app(
             try:
                 ir_result = slot.adapter.apply_body_semantic_ir(
                     handle,
-                    payload.raw_body_response,
+                    ir_input_reply,
                     occurred_at=handle.occurred_at,
                 )
                 guard_ok = slot.adapter.guard_turn_prose(handle, ir_result.prose)
@@ -1886,11 +2036,17 @@ def create_app(
                 slot.clock.set(None)
             memory_receipts: list[dict[str, Any]] = []
             memory_enabled = (
-                slot.mr_mem_binding is not None or slot.mr_mem_client is not None
+                slot.truespan_inline_engine is not None
+                or slot.mr_mem_binding is not None
+                or slot.mr_mem_client is not None
             )
             memory_sync_status = "disabled" if not memory_enabled else "skipped"
             memory_request_id: str | None = None
             if committed:
+                if slot.truespan_inline_engine is not None:
+                    slot.proactive_ledger.clear_pending_proactive_inspiration(
+                        agent_id=slot.agent_id
+                    )
                 if ir_result.prose.strip():
                     slot.proactive_ledger.record_sent_expression(
                         expression_id=f"reply-{handle.interaction_id}",
@@ -1923,6 +2079,7 @@ def create_app(
                             assistant_prose=ir_result.prose,
                             occurred_at=effective_at,
                             timestamp_ms=ts_ms,
+                            raw_assistant_reply=payload.raw_body_response,
                         )
                         memory_sync_status = "synced"
                     except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
@@ -1944,6 +2101,26 @@ def create_app(
                             slot.agent_id,
                             handle.interaction_id,
                             exc,
+                        )
+                if (
+                    memory_sync_status != "synced"
+                    and stripped_proposal is not None
+                    and isinstance(stripped_proposal.proposal, Mapping)
+                    and slot.truespan_inspiration_worker is not None
+                ):
+                    raw_dismissed = stripped_proposal.proposal.get("dismissed_inspiration_ids")
+                    dismissed_ids: list[str] = []
+                    if isinstance(raw_dismissed, str) and raw_dismissed.strip():
+                        dismissed_ids.append(raw_dismissed.strip())
+                    elif isinstance(raw_dismissed, (list, tuple)):
+                        dismissed_ids.extend(
+                            str(mid).strip()
+                            for mid in raw_dismissed
+                            if isinstance(mid, str) and mid.strip()
+                        )
+                    for mid in dismissed_ids:
+                        slot.truespan_inspiration_worker.dismiss_material(
+                            mid, reason="user_dismissed"
                         )
                 try:
                     wire_live_trace_after_turn(
@@ -2051,6 +2228,34 @@ def create_app(
                                 effective_now,
                                 f"tick-reconsider-{existing.intent_id}-{effective_now.isoformat()}",
                             )
+                if slot.truespan_inspiration_worker is not None:
+                    try:
+                        bg_report = slot.truespan_inspiration_worker.refresh(
+                            mode=CognitiveMode.DAYDREAM,
+                            now=effective_now,
+                        )
+                        if bg_report.refreshed or (
+                            bg_report.skipped_reason
+                            and bg_report.skipped_reason.startswith("error:")
+                        ):
+                            slot.orchestrator.trace.record(
+                                f"cognitive-tick-{effective_now.isoformat()}",
+                                "background_truespan_inspiration",
+                                outcome=(
+                                    f"refreshed={bg_report.refreshed};"
+                                    f"new={bg_report.new_memory_ids};"
+                                    f"discovered={bg_report.discovered_materials};"
+                                    f"pending={bg_report.pending_materials};"
+                                    f"skip={bg_report.skipped_reason or 'none'}"
+                                ),
+                                at=effective_now,
+                            )
+                    except Exception as exc:  # noqa: BLE001 — fail-soft tick refresh
+                        _logger.warning(
+                            "TrueSpan background refresh failed (fail-soft) agent=%s: %s",
+                            slot.agent_id,
+                            exc,
+                        )
                 report = slot.ticker.tick(scope=slot.user_scope, now=effective_now)
                 deferred_reasons: list[str] = []
                 for current_intent in slot.intent_lifecycle.backend.current(slot.user_scope):
@@ -2135,6 +2340,15 @@ def create_app(
                 }
 
             if wake.wake_id not in slot.pending_proactive:
+                insp_mat_id: str | None = None
+                if isinstance(pending_ctx, dict):
+                    insp_obj = pending_ctx.get("inspiration_material")
+                    if isinstance(insp_obj, InspirationMaterial):
+                        insp_mat_id = insp_obj.material_id
+                if insp_mat_id is None and slot.truespan_inspiration_worker is not None:
+                    insp_mat_id = slot.truespan_inspiration_worker.get_material_id_for_wake(
+                        wake.wake_id
+                    )
                 slot.pending_proactive[wake.wake_id] = _PendingProactiveTurn(
                     wake=wake,
                     transition_result=(
@@ -2142,6 +2356,7 @@ def create_app(
                         if isinstance(transition_result, EmotionalTransitionResult)
                         else None
                     ),
+                    inspiration_material_id=insp_mat_id,
                 )
             rendered = render_bounded_context(result.bounded_context) or ""
             return 200, {
@@ -2186,6 +2401,8 @@ def create_app(
                     "reason_codes": list(result.reason_codes),
                 }
             accepted = result.disposition is ExpressionDisposition.ACCEPT
+            if result.disposition is ExpressionDisposition.REJECT:
+                slot.pending_proactive.pop(payload.wake_id, None)
             if accepted and pending is not None:
                 pending.clean_prose = clean_prose
                 try:
@@ -2197,6 +2414,7 @@ def create_app(
                         action_type=pending.wake.action_type,
                         woken_at=pending.wake.woken_at,
                         clean_prose=clean_prose,
+                        inspiration_material_id=pending.inspiration_material_id,
                     )
                 except ValueError as exc:
                     return 409, {
@@ -2262,6 +2480,8 @@ def create_app(
                             slot.adapter.commit_proactive_turn(payload.wake_id)
                         finally:
                             slot.clock.set(None)
+                    elif slot.truespan_inspiration_worker is not None:
+                        slot.truespan_inspiration_worker.consume_for_wake(payload.wake_id)
                     _settle_recovered_intent(
                         slot,
                         existing_receipt["intent_id"],
@@ -2323,6 +2543,9 @@ def create_app(
                 prose = pending.clean_prose
                 interaction_id = result.interaction_id
                 status_str = result.status.value
+                insp_mat_id = pending.inspiration_material_id or (
+                    auth.get("inspiration_material_id") if auth is not None else None
+                )
             elif (
                 auth is not None
                 and auth["agent_id"] == slot.agent_id
@@ -2337,6 +2560,7 @@ def create_app(
                 prose = auth["clean_prose"]
                 interaction_id = auth["interaction_id"]
                 status_str = HostTurnStatus.COMMITTED.value
+                insp_mat_id = auth.get("inspiration_material_id")
             else:
                 return 409, {
                     "ok": False,
@@ -2354,6 +2578,7 @@ def create_app(
                     delivery_receipt_id=receipt_id,
                     channel=channel,
                     committed_at=committed_at,
+                    inspiration_material_id=insp_mat_id,
                 )
             except ValueError as exc:
                 return 409, {"ok": False, "wake_id": payload.wake_id, "detail": str(exc)}
@@ -2367,6 +2592,8 @@ def create_app(
                     occurred_at=committed_at,
                     idempotency_prefix="proactive-commit",
                 )
+                if slot.truespan_inspiration_worker is not None:
+                    slot.truespan_inspiration_worker.consume_for_wake(payload.wake_id)
 
             # Fail-open OW real-time stream push (never writes MR-Mem).
             if pending is not None and pending.transition_result is not None:
@@ -2432,6 +2659,8 @@ def create_app(
             finally:
                 slot.clock.set(None)
             if pending is None and ledger_status in ("aborted", "already_aborted"):
+                if slot.truespan_inspiration_worker is not None:
+                    slot.truespan_inspiration_worker.release_for_wake(payload.wake_id)
                 auth_row = slot.proactive_ledger.get_authorization(payload.wake_id)
                 if auth_row is not None:
                     _settle_recovered_intent(

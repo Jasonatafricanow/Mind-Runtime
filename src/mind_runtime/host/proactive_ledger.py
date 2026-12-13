@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS proactive_receipts (
     prose TEXT NOT NULL,
     delivery_receipt_id TEXT NOT NULL UNIQUE,
     channel TEXT NOT NULL,
-    committed_at TEXT NOT NULL
+    committed_at TEXT NOT NULL,
+    inspiration_material_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_proactive_receipts_committed_at
     ON proactive_receipts (committed_at);
@@ -56,7 +57,14 @@ CREATE TABLE IF NOT EXISTS proactive_authorizations (
     status TEXT NOT NULL DEFAULT 'authorized'
         CHECK (status IN ('authorized', 'committed', 'aborted')),
     abort_reason TEXT,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    inspiration_material_id TEXT
+);
+CREATE TABLE IF NOT EXISTS pending_proactive_inspirations (
+    agent_id TEXT PRIMARY KEY,
+    wake_id TEXT NOT NULL,
+    material_id TEXT NOT NULL,
+    committed_at TEXT NOT NULL
 );
 """
 
@@ -76,6 +84,19 @@ class ProactiveDeliveryLedger:
         self._conn = sqlite3.connect(str(self._path), check_same_thread=check_same_thread)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
+        self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        for table in ("proactive_authorizations", "proactive_receipts"):
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if "inspiration_material_id" not in cols:
+                with self._conn:
+                    self._conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN inspiration_material_id TEXT"
+                    )
 
     def close(self) -> None:
         self._conn.close()
@@ -91,6 +112,7 @@ class ProactiveDeliveryLedger:
         delivery_receipt_id: str,
         channel: str,
         committed_at: datetime,
+        inspiration_material_id: str | None = None,
     ) -> bool:
         """Idempotently record a settled external proactive delivery receipt.
 
@@ -106,6 +128,11 @@ class ProactiveDeliveryLedger:
         require_non_empty(delivery_receipt_id, "delivery_receipt_id")
         require_non_empty(channel, "channel")
         committed_utc = _require_aware_utc(committed_at, "committed_at")
+        clean_mat_id = (
+            inspiration_material_id.strip()
+            if isinstance(inspiration_material_id, str) and inspiration_material_id.strip()
+            else None
+        )
 
         existing = self._conn.execute(
             "SELECT delivery_receipt_id FROM proactive_receipts WHERE wake_id = ?",
@@ -123,8 +150,8 @@ class ProactiveDeliveryLedger:
                 self._conn.execute(
                     "INSERT INTO proactive_receipts ("
                     "wake_id, agent_id, intent_id, action_type, prose, "
-                    "delivery_receipt_id, channel, committed_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "delivery_receipt_id, channel, committed_at, inspiration_material_id"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         wake_id,
                         agent_id,
@@ -134,6 +161,7 @@ class ProactiveDeliveryLedger:
                         delivery_receipt_id,
                         channel,
                         committed_utc.isoformat(),
+                        clean_mat_id,
                     ),
                 )
                 normalized = " ".join(prose.split())
@@ -151,10 +179,23 @@ class ProactiveDeliveryLedger:
                     )
                 self._conn.execute(
                     "UPDATE proactive_authorizations "
-                    "SET status = 'committed', updated_at = ? "
+                    "SET status = 'committed', updated_at = ?, "
+                    "    inspiration_material_id = COALESCE(inspiration_material_id, ?) "
                     "WHERE wake_id = ?",
-                    (committed_utc.isoformat(), wake_id),
+                    (committed_utc.isoformat(), clean_mat_id, wake_id),
                 )
+                if clean_mat_id is not None:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO pending_proactive_inspirations ("
+                        "agent_id, wake_id, material_id, committed_at"
+                        ") VALUES (?, ?, ?, ?)",
+                        (
+                            agent_id,
+                            wake_id,
+                            clean_mat_id,
+                            committed_utc.isoformat(),
+                        ),
+                    )
             return True
         except sqlite3.IntegrityError as exc:
             raise ValueError(
@@ -164,7 +205,7 @@ class ProactiveDeliveryLedger:
     def get_receipt(self, wake_id: str) -> dict[str, str] | None:
         row = self._conn.execute(
             "SELECT wake_id, agent_id, intent_id, action_type, prose, "
-            "delivery_receipt_id, channel, committed_at "
+            "delivery_receipt_id, channel, committed_at, inspiration_material_id "
             "FROM proactive_receipts WHERE wake_id = ?",
             (wake_id,),
         ).fetchone()
@@ -173,7 +214,8 @@ class ProactiveDeliveryLedger:
     def get_authorization(self, wake_id: str) -> dict[str, str] | None:
         row = self._conn.execute(
             "SELECT wake_id, agent_id, interaction_id, intent_id, action_type, "
-            "woken_at, clean_prose, status, abort_reason, updated_at "
+            "woken_at, clean_prose, status, abort_reason, updated_at, "
+            "inspiration_material_id "
             "FROM proactive_authorizations WHERE wake_id = ?",
             (wake_id,),
         ).fetchone()
@@ -190,6 +232,7 @@ class ProactiveDeliveryLedger:
         woken_at: datetime,
         clean_prose: str,
         updated_at: datetime | None = None,
+        inspiration_material_id: str | None = None,
     ) -> None:
         """Persist a guard-accepted proactive wake authorization stub."""
         require_non_empty(wake_id, "wake_id")
@@ -199,6 +242,11 @@ class ProactiveDeliveryLedger:
         require_non_empty(action_type, "action_type")
         woken_utc = _require_aware_utc(woken_at, "woken_at")
         updated_utc = _require_aware_utc(updated_at or datetime.now(UTC), "updated_at")
+        clean_mat_id = (
+            inspiration_material_id.strip()
+            if isinstance(inspiration_material_id, str) and inspiration_material_id.strip()
+            else None
+        )
         existing = self.get_authorization(wake_id)
         if existing is not None:
             if existing["status"] in ("committed", "aborted"):
@@ -208,17 +256,19 @@ class ProactiveDeliveryLedger:
             with self._conn:
                 self._conn.execute(
                     "UPDATE proactive_authorizations "
-                    "SET clean_prose = ?, updated_at = ? "
+                    "SET clean_prose = ?, updated_at = ?, "
+                    "    inspiration_material_id = COALESCE(?, inspiration_material_id) "
                     "WHERE wake_id = ? AND status = 'authorized'",
-                    (clean_prose, updated_utc.isoformat(), wake_id),
+                    (clean_prose, updated_utc.isoformat(), clean_mat_id, wake_id),
                 )
             return
         with self._conn:
             self._conn.execute(
                 "INSERT INTO proactive_authorizations ("
                 "wake_id, agent_id, interaction_id, intent_id, action_type, "
-                "woken_at, clean_prose, status, abort_reason, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, 'authorized', NULL, ?)",
+                "woken_at, clean_prose, status, abort_reason, updated_at, "
+                "inspiration_material_id"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 'authorized', NULL, ?, ?)",
                 (
                     wake_id,
                     agent_id,
@@ -228,7 +278,45 @@ class ProactiveDeliveryLedger:
                     woken_utc.isoformat(),
                     clean_prose,
                     updated_utc.isoformat(),
+                    clean_mat_id,
                 ),
+            )
+
+    def get_pending_proactive_inspiration(
+        self,
+        *,
+        agent_id: str,
+        now: datetime,
+        ttl_hours: int = 24,
+    ) -> str | None:
+        """Return the latest unanswered proactive inspiration ID for ``agent_id`` within TTL."""
+        require_non_empty(agent_id, "agent_id")
+        now_utc = _require_aware_utc(now, "now")
+        row = self._conn.execute(
+            "SELECT material_id, committed_at FROM pending_proactive_inspirations "
+            "WHERE agent_id = ?",
+            (agent_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        committed_utc = datetime.fromisoformat(str(row["committed_at"])).astimezone(UTC)
+        if (now_utc - committed_utc) > timedelta(hours=max(1, int(ttl_hours))):
+            with self._conn:
+                self._conn.execute(
+                    "DELETE FROM pending_proactive_inspirations WHERE agent_id = ?",
+                    (agent_id,),
+                )
+            return None
+        mat_id = str(row["material_id"]).strip()
+        return mat_id or None
+
+    def clear_pending_proactive_inspiration(self, *, agent_id: str) -> None:
+        """Clear the pending unanswered proactive inspiration marker after a normal user turn."""
+        require_non_empty(agent_id, "agent_id")
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM pending_proactive_inspirations WHERE agent_id = ?",
+                (agent_id,),
             )
 
     def mark_aborted(
