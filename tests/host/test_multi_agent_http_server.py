@@ -965,3 +965,140 @@ def test_truespan_v41_async_write_search_and_agent_scoping(tmp_path: Path) -> No
         pool.close()
         server.shutdown()
         server.server_close()
+
+
+def test_outer_interaction_quantification_historical_baseline_merges_without_double_counting(
+    tmp_path: Path,
+) -> None:
+    """Historical baseline merges cumulative stats read-only without affecting 7d decay."""
+    from datetime import UTC, datetime
+
+    from mind_runtime.contracts import Interaction, InteractionStatus, Scope, ScopeDomain
+    from mind_runtime.facts.persistence import SqliteFactBackend
+    from mind_runtime.host.interaction_quantification import (
+        compute_outer_interaction_quantification,
+    )
+
+    backend = SqliteFactBackend(tmp_path / "facts.sqlite")
+    scope = Scope(domain=ScopeDomain.AGENT, agent_id="xiyue", persona_id="xiyue")
+    # Overlap day (2026-11-29 Shanghai) after cutoff + recent live turn (2026-12-13 Shanghai)
+    backend.save_interaction(
+        Interaction(
+            interaction_id="ix-cutoff-day",
+            scope=scope,
+            channel="telegram",
+            session_id="sess-1",
+            turn_id="t-1",
+            started_at=datetime(2026, 11, 29, 6, 0, tzinfo=UTC),
+            committed_at=datetime(2026, 11, 29, 6, 1, tzinfo=UTC),
+            status=InteractionStatus.COMMITTED,
+        )
+    )
+    backend.save_interaction(
+        Interaction(
+            interaction_id="ix-recent",
+            scope=scope,
+            channel="telegram",
+            session_id="sess-1",
+            turn_id="t-2",
+            started_at=datetime(2026, 12, 13, 12, 0, tzinfo=UTC),
+            committed_at=datetime(2026, 12, 13, 12, 1, tzinfo=UTC),
+            status=InteractionStatus.COMMITTED,
+        )
+    )
+    now = datetime(2026, 12, 13, 13, 0, tzinfo=UTC)
+
+    no_base = compute_outer_interaction_quantification(backend, scope_id="xiyue", now=now)
+    no_base_dims = dict(no_base.dimensions)
+    assert set(no_base_dims) == {
+        "window_days",
+        "total_interactions",
+        "interactions_24h",
+        "hours_since_last",
+    }
+    assert no_base_dims["total_interactions"] == 2.0
+    assert no_base.interaction_count == 1
+
+    baseline = {
+        "prior_interactions": 6721,
+        "prior_active_days": 131,
+        "prior_last_active_day": "2026-11-29",
+        "first_interaction_at": "2026-06-04T19:36:14.826810+00:00",
+        "cutoff_at": "2026-11-29T05:34:00.153661+00:00",
+    }
+    with_base = compute_outer_interaction_quantification(
+        backend,
+        scope_id="xiyue",
+        now=now,
+        historical_baseline=baseline,
+        timezone_name="Asia/Shanghai",
+    )
+    dims = dict(with_base.dimensions)
+    assert with_base.interaction_count == no_base.interaction_count == 1
+    assert with_base.recent_activity_score == no_base.recent_activity_score
+    assert dims["total_interactions"] == 6723.0
+    assert dims["live_interactions"] == 2.0
+    assert dims["historical_interactions"] == 6721.0
+    # 131 prior + 2 live days (2026-11-29, 2026-12-13) - 1 overlap (2026-11-29) = 132
+    assert dims["active_days"] == 132.0
+    # 2026-06-05 -> 2026-12-13 inclusive in Asia/Shanghai = 192 days
+    assert dims["companion_days"] == 192.0
+
+
+def test_http_interaction_quantification_reads_optional_baseline_file(
+    tmp_path: Path,
+) -> None:
+    """GET /interaction-quantification reads <agent_dir>/interaction_baseline.json read-only."""
+    storage_root = tmp_path / "agents"
+    xiyue_dir = storage_root / "xiyue"
+    xiyue_dir.mkdir(parents=True, exist_ok=True)
+    (xiyue_dir / "interaction_baseline.json").write_text(
+        json.dumps(
+            {
+                "prior_interactions": 6721,
+                "prior_active_days": 131,
+                "prior_last_active_day": "2026-11-29",
+                "first_interaction_at": "2026-06-04T19:36:14.826810+00:00",
+                "cutoff_at": "2026-11-29T05:34:00.153661+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pool = MultiAgentRuntimePool(storage_root=storage_root, default_user_id="jason")
+    try:
+        client = TestClient(create_app(pool))
+        b1 = client.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "今晚吃点好的"},
+        ).json()
+        c1 = client.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": b1["interaction_id"],
+                "raw_body_response": "好呀，想吃什么？",
+            },
+        ).json()
+        assert c1["ok"] is True
+
+        qx = client.get("/v1/agents/xiyue/interaction-quantification").json()
+        qk = client.get("/v1/agents/kayla/interaction-quantification").json()
+
+        assert qx["interaction_count"] == 1
+        assert qx["first_interaction_at"] == "2026-06-04T19:36:14.826810+00:00"
+        assert qx["dimensions"]["total_interactions"] == 6722.0
+        assert qx["dimensions"]["historical_interactions"] == 6721.0
+        assert qx["dimensions"]["live_interactions"] == 1.0
+        assert qx["dimensions"]["active_days"] >= 131.0
+        assert qx["dimensions"]["companion_days"] >= 1.0
+
+        assert "first_interaction_at" not in qk
+        assert "historical_interactions" not in qk["dimensions"]
+        assert qk["dimensions"]["total_interactions"] == 0.0
+
+        # Strictly read-only: OW slow_dimensions remain untouched.
+        overview = client.get("/ow/xiyue/api/overview").json()
+        assert overview["state_surface"]["slow_dimensions"] == []
+    finally:
+        pool.close()
