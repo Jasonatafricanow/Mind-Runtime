@@ -778,3 +778,403 @@ def test_cross_process_agent_directory_lock_returns_503_until_released(
             proc.kill()
             proc.wait(timeout=5)
         pool.close()
+
+
+def test_external_persona_disposition_upgrade_updates_surface_guidance(
+    tmp_path: Path,
+) -> None:
+    storage_root = tmp_path / "agents"
+    personas_dir = tmp_path / "personas"
+    personas_dir.mkdir()
+
+    # Start with default xiyue persona (pinned at v1).
+    pool1 = MultiAgentRuntimePool(storage_root=storage_root, default_user_id="user")
+    try:
+        client1 = TestClient(create_app(pool1))
+        b1 = client1.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "嗨"},
+        ).json()
+        assert "- directness: low" in b1["turn_context_block"]
+        client1.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": b1["interaction_id"],
+                "raw_body_response": "嗨呀！",
+            },
+        )
+    finally:
+        pool1.close()
+
+    # Now supply an external lively xiyue persona with calibrated behavioral_disposition.
+    base_profile = json.loads(
+        (storage_root / "xiyue" / "persona_profile.json").read_text(encoding="utf-8")
+    )
+    base_profile["agent_id"] = "xiyue"
+    base_profile["behavioral_disposition"] = {
+        "attachment_approach": 0.72,
+        "confrontation_readiness": 0.86,
+        "expressive_restraint": 0.26,
+        "expressive_warmth_bias": 0.86,
+    }
+    (personas_dir / "xiyue.json").write_text(
+        json.dumps(base_profile, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    pool2 = MultiAgentRuntimePool(
+        storage_root=storage_root,
+        default_user_id="user",
+        personas_dir=personas_dir,
+    )
+    try:
+        client2 = TestClient(create_app(pool2))
+        b2 = client2.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "今天心情不错"},
+        ).json()
+        blk = b2["turn_context_block"]
+        assert "- directness: moderate" in blk
+        assert "- restraint: low" in blk
+        assert "- warmth: moderate" in blk or "- warmth: high" in blk
+        updated = json.loads(
+            (storage_root / "xiyue" / "persona_profile.json").read_text(encoding="utf-8")
+        )
+        assert updated["profile_version"] == 2
+        client2.post(
+            "/v1/turns/abort",
+            json={"agent_id": "xiyue", "interaction_id": b2["interaction_id"]},
+        )
+    finally:
+        pool2.close()
+
+
+def test_truespan_v41_async_write_search_and_agent_scoping(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    received: list[tuple[str, dict[str, object]]] = []
+
+    class _TrueSpanMock(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            body = json.loads(raw) if raw else {}
+            received.append((self.path, body))
+            if self.path == "/v1/memory/add":
+                resp = {
+                    "status": "committed",
+                    "idempotent_hit": False,
+                    "engine_mode": "truespan_v41",
+                    "window_id": "win-1",
+                    "touched_ids": ["sb-1"],
+                }
+            elif self.path == "/v1/memory/search":
+                resp = {
+                    "engine_mode": "truespan_v41",
+                    "data": [
+                        {
+                            "id": "sb:sb-1",
+                            "text": "示例用户周末打算去西湖散步",
+                            "timestamp": "2026-12-13T00:00:00+00:00",
+                        }
+                    ],
+                }
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            out = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    server = HTTPServer(("127.0.0.1", 0), _TrueSpanMock)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    pool = MultiAgentRuntimePool(
+        storage_root=tmp_path / "agents",
+        default_user_id="jason",
+        mr_mem_url=f"http://127.0.0.1:{port}",
+        mr_mem_api_mode="truespan_v41",
+        mr_mem_compile_profile="companion",
+        mr_mem_agents=frozenset({"xiyue"}),
+        mr_mem_async_write=True,
+    )
+    try:
+        client = TestClient(create_app(pool))
+        # 1. Xiyue turn -> searches TrueSpan and commits via async outbox
+        b1 = client.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "这周末想去西湖走走"},
+        ).json()
+        assert "西湖散步" in b1["turn_context_block"]
+        c1 = client.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": b1["interaction_id"],
+                "raw_body_response": "好呀，周末一起去西湖转转！",
+            },
+        ).json()
+        assert c1["ok"] is True
+        assert c1["memory_sync_status"] == "queued"
+
+        # Wait briefly for background outbox drain to finish
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            st = client.get("/v1/agents/xiyue/status").json()
+            if st["memory_sync"]["synced"] >= 1:
+                break
+            time.sleep(0.05)
+        st = client.get("/v1/agents/xiyue/status").json()
+        assert st["memory_sync"]["synced"] == 1
+        assert st["memory_sync"]["pending"] == 0
+
+        adds = [body for path, body in received if path == "/v1/memory/add"]
+        assert len(adds) == 1
+        assert adds[0]["compile_profile"] == "companion"
+        msgs = adds[0]["messages"]
+        assert isinstance(msgs, list) and len(msgs) == 2
+        assert isinstance(msgs[0]["timestamp"], str) and "T" in msgs[0]["timestamp"]
+
+        # 2. Kayla is excluded by mr_mem_agents -> zero calls to TrueSpan
+        before_kayla = len(received)
+        bk = client.post(
+            "/v1/turns/begin",
+            json={"agent_id": "kayla", "message": "hello kayla"},
+        ).json()
+        ck = client.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "kayla",
+                "interaction_id": bk["interaction_id"],
+                "raw_body_response": "hi!",
+            },
+        ).json()
+        assert ck["ok"] is True
+        assert ck["memory_sync_status"] == "disabled"
+        assert len(received) == before_kayla
+    finally:
+        pool.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_v031_merge_seam_truespan_v41_persona_v2_silent_gate_and_restart_stub(
+    tmp_path: Path,
+) -> None:
+    """Verify v0.3.1 merge seam: truespan_v41, agent scope, async write, persona v2, restart."""
+    received: list[tuple[str, dict[str, object]]] = []
+
+    class _TrueSpanMock(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            body = json.loads(raw) if raw else {}
+            received.append((self.path, body))
+            if self.path == "/v1/memory/add":
+                resp: dict[str, object] = {
+                    "status": "committed",
+                    "idempotent_hit": False,
+                    "engine_mode": "truespan_v41",
+                    "window_id": "win-v031",
+                    "touched_ids": ["sb-v031"],
+                }
+            elif self.path == "/v1/memory/search":
+                resp = {"engine_mode": "truespan_v41", "data": []}
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            out = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    server = HTTPServer(("127.0.0.1", 0), _TrueSpanMock)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    storage_root = tmp_path / "agents"
+    personas_dir = tmp_path / "personas"
+    personas_dir.mkdir()
+    xiyue_persona: dict[str, Any] = {
+        "agent_id": "xiyue",
+        "persona_id": "xiyue_v0",
+        "schema_version": 2,
+        "profile_version": 2,
+        "dimensions": [
+            {
+                "dimension": "agent.affect.longing",
+                "initial_value": 0.32,
+                "baseline": 0.62,
+                "floor": 0.0,
+                "ceiling": 1.0,
+                "sensitivity": 0.85,
+                "recovery_rate": 0.06,
+            },
+            {
+                "dimension": "agent.affect.curiosity",
+                "initial_value": 0.22,
+                "baseline": 0.22,
+                "floor": 0.0,
+                "ceiling": 1.0,
+                "sensitivity": 0.85,
+                "recovery_rate": 0.06,
+            },
+        ],
+        "behavioral_disposition": {
+            "attachment_approach": 0.72,
+            "confrontation_readiness": 0.86,
+            "expressive_restraint": 0.26,
+            "expressive_warmth_bias": 0.86,
+        },
+    }
+    (personas_dir / "xiyue.json").write_text(
+        json.dumps(xiyue_persona, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    def _make_pool() -> MultiAgentRuntimePool:
+        return MultiAgentRuntimePool(
+            storage_root=storage_root,
+            default_user_id="jason",
+            personas_dir=personas_dir,
+            mr_mem_url=f"http://127.0.0.1:{port}",
+            mr_mem_api_mode="truespan_v41",
+            mr_mem_compile_profile="companion",
+            mr_mem_agents=frozenset({"xiyue"}),
+            mr_mem_async_write=True,
+        )
+
+    wake_id: str
+    pool1 = _make_pool()
+    try:
+        client1 = TestClient(create_app(pool1))
+        b1 = client1.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "刚聊完舒服多了，这周末去西湖散步吧",
+                "session_id": "s-v031",
+                "occurred_at": "2026-12-08T02:00:00+00:00",
+            },
+        ).json()
+        assert "- directness: moderate" in b1["turn_context_block"]
+        assert "- restraint: low" in b1["turn_context_block"]
+
+        # Default silent gate: inspiration worker & inline engine remain disabled without opt-in env
+        slot1 = pool1.get_slot("xiyue")
+        assert slot1.truespan_inline_engine is None
+        assert slot1.truespan_inspiration_worker is None
+
+        c1 = client1.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": b1["interaction_id"],
+                "raw_body_response": "好呀，周末一起去西湖散步。",
+            },
+        ).json()
+        assert c1["ok"] is True
+        assert c1["memory_sync_status"] == "queued"
+
+        # Wait for async outbox drain
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            h = client1.get("/health").json()
+            if (
+                "xiyue" in h["agent_status"]
+                and h["agent_status"]["xiyue"]["pending_memory_sync_count"] == 0
+                and any(path == "/v1/memory/add" for path, _ in received)
+            ):
+                break
+            time.sleep(0.05)
+
+        # Kayla stays isolated from TrueSpan HTTP calls
+        before_kayla = len(received)
+        bk = client1.post(
+            "/v1/turns/begin",
+            json={"agent_id": "kayla", "message": "hi kayla"},
+        ).json()
+        ck = client1.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "kayla",
+                "interaction_id": bk["interaction_id"],
+                "raw_body_response": "hello there.",
+            },
+        ).json()
+        assert ck["ok"] is True
+        assert ck["memory_sync_status"] == "disabled"
+        assert len(received) == before_kayla
+        assert not any("/inspirations/" in path for path, _ in received)
+
+        health1 = client1.get("/health").json()
+        assert health1["status"] == "ok"
+        assert health1["body_semantic_ir"] is True
+        assert health1["memory_mode"] == "http"
+        assert set(health1["agents"]) >= {"kayla", "xiyue"}
+        assert health1["agent_status"]["xiyue"]["active_turn"] is False
+        assert health1["agent_status"]["xiyue"]["pending_memory_sync_count"] == 0
+
+        # Create a proactive wake authorization stub right before simulated restart
+        r_tick = client1.post(
+            "/v1/ticks",
+            json={"agent_id": "xiyue", "now": "2026-12-09T12:00:00+00:00"},
+        )
+        assert r_tick.status_code == 200
+        wake = r_tick.json()["wake"]
+        assert wake is not None
+        wake_id = wake["wake_id"]
+        r_pbegin = client1.post(
+            "/v1/proactive/begin",
+            json={"agent_id": "xiyue", "wake": wake},
+        )
+        assert r_pbegin.status_code == 200
+        r_pguard = client1.post(
+            "/v1/proactive/guard",
+            json={
+                "agent_id": "xiyue",
+                "wake_id": wake_id,
+                "raw_body_response": "这周末去西湖的话记得带件薄外套呀。",
+            },
+        )
+        assert r_pguard.status_code == 200, r_pguard.text
+        assert r_pguard.json()["ok"] is True
+    finally:
+        pool1.close()
+
+    # Simulated restart: settle persisted proactive stub & confirm persona_version remains 2
+    pool2 = _make_pool()
+    try:
+        client2 = TestClient(create_app(pool2))
+        r_pabort = client2.post(
+            "/v1/proactive/abort",
+            json={"agent_id": "xiyue", "wake_id": wake_id, "reason": "restart_recovery_check"},
+        )
+        assert r_pabort.status_code == 200, r_pabort.text
+        slot2 = pool2.get_slot("xiyue")
+        auth_row = slot2.run(lambda: slot2.proactive_ledger.get_authorization(wake_id))
+        assert auth_row is not None and auth_row["status"] == "aborted"
+        persisted_persona = json.loads(
+            (storage_root / "xiyue" / "persona_profile.json").read_text(encoding="utf-8")
+        )
+        assert persisted_persona["profile_version"] == 2
+        assert not any("/inspirations/" in path for path, _ in received)
+    finally:
+        pool2.close()
+        server.shutdown()
+        server.server_close()

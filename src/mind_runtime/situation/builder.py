@@ -7,6 +7,7 @@ dumped into the Situation. Derived facts are projections only.
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from mind_runtime.contracts import Interaction, Scope, Situation
 from mind_runtime.situation.derived import (
@@ -39,11 +40,14 @@ class SituationBuilder:
         recently_awake_window: timedelta = timedelta(minutes=30),
         conversation_idle_window: timedelta = timedelta(minutes=5),
         interaction_recent_window: timedelta = timedelta(hours=1),
+        timezone_name: str = "UTC",
     ) -> None:
+        ZoneInfo(timezone_name)
         self._runtime_id = runtime_id
         self._awake_window = recently_awake_window
         self._idle_window = conversation_idle_window
         self._recent_window = interaction_recent_window
+        self._timezone_name = timezone_name
 
     def build(
         self,
@@ -55,7 +59,7 @@ class SituationBuilder:
         counters: SituationCounters | None = None,
     ) -> Situation:
         counters = counters or SituationCounters()
-        semantics = TemporalSemantics.at(clock)
+        semantics = TemporalSemantics.at(clock, timezone_name=self._timezone_name)
         awake = recently_awake(effective_view, now=clock, window=self._awake_window)
         active = conversation_active(interaction, now=clock, idle_window=self._idle_window)
         norm = sleep_norm_relevance(
