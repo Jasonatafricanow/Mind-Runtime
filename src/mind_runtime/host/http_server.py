@@ -2340,7 +2340,10 @@ def create_app(
                 slot.clock.set(None)
 
             wake = report.wake_signal
-            _flush_memory_sync_outbox(slot, limit=5)
+            if pool._mr_mem_async_write:
+                slot.trigger_async_memory_sync(limit=5)
+            else:
+                _flush_memory_sync_outbox(slot, limit=5)
             return {
                 "ok": True,
                 "agent_id": slot.agent_id,
