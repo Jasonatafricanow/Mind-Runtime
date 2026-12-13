@@ -196,7 +196,7 @@ def test_full_end_to_end_body_ir_slow_plasticity_mr_mem_and_restart(
             ]
             assert len(anxiety_rows) == 1
             assert anxiety_rows[0].version == 1
-            assert anxiety_rows[0].value == pytest.approx(0.3634, abs=1e-3)
+            assert anxiety_rows[0].value == pytest.approx(0.4075, abs=1e-3)
             slow_rows = [
                 row
                 for row in check_db.load_states()

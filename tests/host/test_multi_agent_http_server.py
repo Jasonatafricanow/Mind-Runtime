@@ -1313,5 +1313,77 @@ def test_http_interaction_quantification_reads_optional_baseline_file(
         # Strictly read-only: OW slow_dimensions remain untouched.
         overview = client.get("/ow/xiyue/api/overview").json()
         assert overview["state_surface"]["slow_dimensions"] == []
+
+        # OW visual quantification endpoint returns smooth score, tier, and 7-day bars.
+        ow_iq = client.get("/ow/xiyue/api/interaction-quantification")
+        assert ow_iq.status_code == 200
+        ow_iq_data = ow_iq.json()
+        assert 0.0 < ow_iq_data["recent_activity_score"] < 0.5
+        assert ow_iq_data["activity_tier"] in {"light", "steady", "warm", "vivid"}
+        assert isinstance(ow_iq_data["activity_label_zh"], str) and ow_iq_data["activity_label_zh"]
+        assert len(ow_iq_data["daily_counts_7d"]) == 7
+        assert sum(d["count"] for d in ow_iq_data["daily_counts_7d"]) >= 1
+    finally:
+        pool.close()
+
+
+def test_xiyue_fast_state_persists_across_minutes_and_emits_mood_tone(
+    tmp_path: Path,
+) -> None:
+    """Calibrated recovery_rate + impulse scale carry affect across 10m turns into [MOOD_TONE]."""
+    from mind_runtime.expression.renderer import DeterministicContextRenderer
+
+    pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", default_user_id="jason")
+    try:
+        client = TestClient(create_app(pool))
+        # Turn 1 at T0: warm closeness turn
+        b1 = client.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "今晚想带你去江边吃好吃的",
+                "occurred_at": "2026-12-13T12:00:00+00:00",
+            },
+        ).json()
+        c1 = client.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": b1["interaction_id"],
+                "raw_body_response": "太开心了！",
+                "semantic_ir_json": json.dumps(
+                    [
+                        {
+                            "quote": "今晚想带你去江边吃好吃的",
+                            "kind": "interpersonal",
+                            "status": "settled",
+                            "durable": False,
+                            "summary": "约江边晚饭",
+                            "relational_signal": {
+                                "polarity": "warm",
+                                "intensity": "high",
+                                "facet": "closeness",
+                            },
+                        }
+                    ]
+                ),
+            },
+        ).json()
+        assert c1["ok"] is True
+
+        # Turn 2 at T0 + 10 minutes: emotion MUST NOT have decayed to baseline in 600s!
+        b2 = client.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "还想顺路看个夜景",
+                "occurred_at": "2026-12-13T12:10:00+00:00",
+            },
+        ).json()
+        ctx2 = b2["turn_context_block"]
+        assert "[MOOD_TONE]" in ctx2
+        assert "- mood_shift:" in ctx2
+        # Must strictly pass provider information isolation (zero floats / forbidden names).
+        assert DeterministicContextRenderer.verify_provider_information_isolation(ctx2) is True
     finally:
         pool.close()
