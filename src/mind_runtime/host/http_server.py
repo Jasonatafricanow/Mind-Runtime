@@ -88,6 +88,7 @@ from mind_runtime.homeostasis.policy import (
 )
 from mind_runtime.host.context_projection import (
     HostInjectionConfig,
+    compute_affect_behavior_signals,
     compute_affect_shift_cues,
     compute_baseline_guidance,
     project_turn_context,
@@ -172,7 +173,7 @@ def xiyue_v0_profile() -> PersonaProfile:
 
     ``recovery_rate`` is in s^-1 (consumed by ContinuousReturnToBaselinePolicy
     as ``exp(-recovery_rate * elapsed_seconds)``), calibrated for realistic
-    35m–4h half-lives rather than sub-minute decay.
+    3h–24h half-lives suited to normal multi-hour gaps between chat sessions.
     """
     return PersonaProfile(
         persona_id="xiyue_v0",
@@ -184,7 +185,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.85,
-                recovery_rate=0.000048,
+                recovery_rate=0.000008,  # ~24h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -195,7 +196,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.75,
-                recovery_rate=0.000065,
+                recovery_rate=0.000012,  # ~16h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -206,7 +207,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.85,
-                recovery_rate=0.00010,
+                recovery_rate=0.000024,  # ~8h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -217,7 +218,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.80,
-                recovery_rate=0.00010,
+                recovery_rate=0.000024,  # ~8h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -228,7 +229,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.75,
-                recovery_rate=0.00010,
+                recovery_rate=0.000016,  # ~12h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -239,7 +240,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.55,
-                recovery_rate=0.00019,
+                recovery_rate=0.000032,  # ~6h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -250,7 +251,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.65,
-                recovery_rate=0.00010,
+                recovery_rate=0.000019,  # ~10h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -261,7 +262,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.52,
-                recovery_rate=0.00033,
+                recovery_rate=0.000064,  # ~3h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -272,7 +273,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.68,
-                recovery_rate=0.00013,
+                recovery_rate=0.000024,  # ~8h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -283,7 +284,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.85,
-                recovery_rate=0.00025,
+                recovery_rate=0.000048,  # ~4h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -984,8 +985,8 @@ class _SlotBundle:
     truespan_inspiration_worker: TrueSpanInspirationBackgroundWorker | None = None
 
 
-def _slot_affect_shift_cues(slot: _AgentSlot, now: datetime) -> tuple[str, ...]:
-    """Read live committed fast-affect states and project significant shift cues."""
+def _slot_affect_snapshots(slot: _AgentSlot) -> dict[str, tuple[float, datetime]]:
+    """Load latest committed fast-affect scalar values and timestamps for ``slot``."""
     latest: dict[str, tuple[int, float, datetime]] = {}
     for st in slot.state_backend.load_states():
         if not st.dimension.startswith("agent.affect."):
@@ -997,10 +998,65 @@ def _slot_affect_shift_cues(slot: _AgentSlot, now: datetime) -> tuple[str, ...]:
             st.version == prev[0] and st.updated_at > prev[2]
         ):
             latest[st.dimension] = (st.version, float(st.value), st.updated_at)
-    if not latest:
+    return {dim: (val, upd) for dim, (_, val, upd) in latest.items()}
+
+
+def _slot_affect_shift_cues(slot: _AgentSlot, now: datetime) -> tuple[str, ...]:
+    """Read live committed fast-affect states and project significant shift cues."""
+    snapshots = _slot_affect_snapshots(slot)
+    if not snapshots:
         return ()
-    snapshots = {dim: (val, upd) for dim, (_, val, upd) in latest.items()}
     return compute_affect_shift_cues(snapshots, slot.persona, now=now)
+
+
+def _slot_behavior_signals(slot: _AgentSlot, now: datetime) -> dict[str, Any]:
+    """Derive qualitative behavioral action hints from decayed fast affect states."""
+    snapshots = _slot_affect_snapshots(slot)
+    return compute_affect_behavior_signals(snapshots, slot.persona, now=now)
+
+
+_MOOD_RECALL_QUERIES: dict[str, str] = {
+    "warm_memories": "温暖 开心 回忆 一起 约定 喜欢",
+    "boundary_context": "介意 边界 担心 顾虑 约定",
+}
+
+
+def _recall_mood_memories(
+    slot: _AgentSlot,
+    recall_bias: str | None,
+    *,
+    limit: int = 2,
+) -> list[str]:
+    """Fail-soft mood-congruent memory snippet lookup via configured MR-Mem client."""
+    if not recall_bias or slot.mr_mem_client is None:
+        return []
+    query = _MOOD_RECALL_QUERIES.get(recall_bias)
+    if not query:
+        return []
+    try:
+        raw = slot.mr_mem_client.search(query, top_k=max(limit * 2, 4))
+    except Exception as exc:  # noqa: BLE001 — fail-soft recall bias
+        _logger.debug("mood recall skipped agent=%s bias=%s: %s", slot.agent_id, recall_bias, exc)
+        return []
+    rows = raw.get("results") or raw.get("memories") or raw.get("items") or []
+    snippets: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        text = str(
+            row.get("content") or row.get("memory") or row.get("text") or row.get("summary") or ""
+        ).strip()
+        if not text:
+            continue
+        compact = " ".join(text.split())[:160]
+        if compact in seen:
+            continue
+        seen.add(compact)
+        snippets.append(compact)
+        if len(snippets) >= limit:
+            break
+    return snippets
 
 
 def validate_agent_id(agent_id: str) -> str:
@@ -1849,6 +1905,12 @@ class MemoryPurgePayload(BaseModel):
     record_ids: list[str] | None = None
 
 
+class ReflectionPayload(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1200)
+    mood_tag: str = Field(default="sadness", min_length=1, max_length=64)
+    occurred_at: datetime | None = None
+
+
 def _write_turn_to_mr_mem(
     slot: _AgentSlot,
     *,
@@ -2169,10 +2231,12 @@ def create_app(
         slot = _resolve_slot(payload.agent_id)
         effective_message_id = payload.message_id.strip() or f"srv-{uuid.uuid4().hex[:12]}"
 
-        def _do_begin() -> tuple[str, MrTurnHandle | None, str | None, str, tuple[str, ...]]:
+        def _do_begin() -> tuple[
+            str, MrTurnHandle | None, str | None, str, tuple[str, ...], dict[str, Any]
+        ]:
             slot.expire_stale_handle_locked()
             if slot.active_handle is not None:
-                return "busy", None, None, "", ()
+                return "busy", None, None, "", (), {}
             slot.clock.set(effective_occurred_at)
             slot.history_context.set_active(
                 payload.session_id,
@@ -2218,10 +2282,13 @@ def create_app(
                                 pending_insp_id
                             )
                 cues = _slot_affect_shift_cues(slot, effective_occurred_at)
-                return "ok", h, pending_insp_id, proposal_instruction, cues
-            return "failed", None, None, "", ()
+                signals = _slot_behavior_signals(slot, effective_occurred_at)
+                return "ok", h, pending_insp_id, proposal_instruction, cues, signals
+            return "failed", None, None, "", (), {}
 
-        status, handle, pending_insp_id, proposal_instruction, affect_cues = slot.run(_do_begin)
+        status, handle, pending_insp_id, proposal_instruction, affect_cues, signals = slot.run(
+            _do_begin
+        )
         if status == "busy":
             raise HTTPException(status_code=409, detail="agent_turn_in_progress")
         if handle is None:
@@ -2233,6 +2300,7 @@ def create_app(
             config=pool._injection_config,
             baseline_guidance=slot.baseline_guidance,
             affect_shift_cues=affect_cues,
+            cadence_style=str(signals.get("cadence_style", "normal")),
             is_proactive=False,
         )
         prompt_block = (
@@ -2250,6 +2318,7 @@ def create_app(
             "static_instruction_sha256": _STATIC_INSTRUCTION_SHA256,
             "turn_context_block": rendered,
             "raw_turn_context_block": raw_rendered,
+            "behavior_signals": signals,
         }
         if slot.truespan_inline_engine is not None:
             resp_body["truespan_proposal_instruction"] = proposal_instruction
@@ -2578,16 +2647,26 @@ def create_app(
             finally:
                 slot.clock.set(None)
 
+            signals = _slot_behavior_signals(slot, effective_now)
             wake = report.wake_signal
+            if wake is not None and signals.get("cooling_off"):
+                wake = None
+                if "affect_cooling_off" not in deferred_reasons:
+                    deferred_reasons.append("affect_cooling_off")
             _flush_memory_sync_outbox(slot, limit=5)
             return {
                 "ok": True,
                 "agent_id": slot.agent_id,
                 "tick_ref": report.tick_ref,
-                "allowed": report.policy_allowed,
-                "deferred": report.policy_deferred,
+                "allowed": 0 if signals.get("cooling_off") else report.policy_allowed,
+                "deferred": (
+                    report.policy_deferred + (1 if report.wake_signal is not None else 0)
+                    if signals.get("cooling_off")
+                    else report.policy_deferred
+                ),
                 "denied": report.policy_denied,
                 "deferred_reasons": deferred_reasons,
+                "behavior_signals": signals,
                 "wake": wake.as_dict() if wake is not None else None,
                 "workbench_dedupe_key": (
                     f"mr-proactive:{slot.agent_id}:{wake.wake_id}"
@@ -2669,11 +2748,14 @@ def create_app(
                 )
             raw_rendered = render_bounded_context(result.bounded_context) or ""
             affect_cues = _slot_affect_shift_cues(slot, wake.woken_at)
+            signals = _slot_behavior_signals(slot, wake.woken_at)
+            recalled_memories = _recall_mood_memories(slot, signals.get("recall_bias"), limit=2)
             rendered = project_turn_context(
                 raw_rendered,
                 config=pool._injection_config,
                 baseline_guidance=slot.baseline_guidance,
                 affect_shift_cues=affect_cues,
+                cadence_style=str(signals.get("cadence_style", "normal")),
                 is_proactive=True,
             )
             return 200, {
@@ -2685,6 +2767,8 @@ def create_app(
                 "status": result.status.value,
                 "turn_context_block": rendered,
                 "raw_turn_context_block": raw_rendered,
+                "behavior_signals": signals,
+                "recalled_memories": recalled_memories,
             }
 
         code, body = slot.run(_do_proactive_begin)
@@ -3089,6 +3173,49 @@ def create_app(
                 "memory_sync": slot.memory_sync_outbox.counts(),
             }
         )
+
+    @app.post("/v1/agents/{agent_id}/reflection")
+    def record_private_reflection(
+        agent_id: str,
+        payload: ReflectionPayload,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization, required_capability="proactive", agent_id=agent_id)
+        slot = _resolve_slot(agent_id)
+        effective_at = (
+            _require_aware_utc(payload.occurred_at, "occurred_at")
+            if payload.occurred_at is not None
+            else datetime.now(UTC)
+        )
+        clean_text = payload.text.strip()
+        if not clean_text:
+            raise HTTPException(status_code=400, detail="reflection text must be non-empty")
+
+        def _do_reflect() -> dict[str, Any]:
+            if slot.mr_mem_client is None:
+                return {"ok": True, "agent_id": slot.agent_id, "status": "memory_disabled"}
+            req_id = f"reflect-{slot.agent_id}-{uuid.uuid4().hex[:12]}"
+            ts_ms = int(effective_at.timestamp() * 1000)
+            slot.memory_sync_outbox.enqueue(
+                request_id=req_id,
+                agent_id=slot.agent_id,
+                interaction_id=req_id,
+                session_id=f"reflection:{slot.agent_id}",
+                user_message=f"[离线心情独白 · {payload.mood_tag}]",
+                assistant_prose=clean_text,
+                occurred_at=effective_at,
+                timestamp_ms=ts_ms,
+                last_error="reflection_queued",
+            )
+            _flush_memory_sync_outbox(slot, limit=1)
+            return {
+                "ok": True,
+                "agent_id": slot.agent_id,
+                "status": "queued",
+                "request_id": req_id,
+            }
+
+        return slot.run(_do_reflect)
 
     @app.get("/v1/agents/{agent_id}/interaction-quantification")
     def get_interaction_quantification(

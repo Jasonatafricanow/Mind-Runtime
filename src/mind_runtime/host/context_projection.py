@@ -18,6 +18,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from mind_runtime.contracts import (
     ProjectedMindState,
@@ -81,6 +82,89 @@ _AFFECT_SHIFT_CUES: dict[str, dict[str, str]] = {
         "strong_high": "对未完成约定牵挂较深，可以主动提醒或推进落实",
     },
 }
+
+
+_CADENCE_CUES: dict[str, str] = {
+    "lively_burst": "回复节奏可以轻快些，适合拆成两三句短话带点随想",
+    "restrained_brief": "回复保持克制简短，单段直说即可，不必强撑热闹",
+}
+
+
+def compute_affect_behavior_signals(
+    state_snapshots: Mapping[str, tuple[float, datetime]],
+    persona: PersonaProfile,
+    *,
+    now: datetime,
+) -> dict[str, Any]:
+    """Derive qualitative behavioral action hints from decayed fast affect states.
+
+    Strictly returns discrete flags/labels (never raw floats) so hosts can
+    trigger cooling-off restraint, mood-congruent memory recall, voice/cadence
+    variation, background curiosity/diligence checks, or private reflection.
+    """
+    policy = ContinuousReturnToBaselinePolicy()
+    deltas: dict[str, float] = {}
+    for profile in persona.dimensions:
+        snap = state_snapshots.get(profile.dimension)
+        if snap is None:
+            deltas[profile.dimension] = 0.0
+            continue
+        raw_val, updated_at = snap
+        elapsed = now - updated_at
+        if elapsed < timedelta(0):
+            elapsed = timedelta(0)
+        decayed = policy.apply(profile.dimension, profile, raw_val, elapsed)
+        deltas[profile.dimension] = decayed - profile.baseline
+
+    d_anger = deltas.get("agent.affect.anger", 0.0)
+    d_irrit = deltas.get("agent.affect.irritation", 0.0)
+    d_sad = deltas.get("agent.affect.sadness", 0.0)
+    d_anx = deltas.get("agent.affect.anxiety", 0.0)
+    d_excite = deltas.get("agent.affect.excitement", 0.0)
+    d_close = deltas.get("agent.affect.closeness_craving", 0.0)
+    d_long = deltas.get("agent.affect.longing", 0.0)
+    d_curious = deltas.get("agent.affect.curiosity", 0.0)
+    d_share = deltas.get("agent.affect.sharing_urge", 0.0)
+    d_dilig = deltas.get("agent.affect.diligence_pressure", 0.0)
+
+    cooling_off = (d_anger >= 0.22) or (d_irrit >= 0.22)
+    negative_high = cooling_off or (d_sad >= 0.18) or (d_anger >= 0.16) or (d_irrit >= 0.16)
+
+    prefer_voice = (
+        not negative_high
+        and (d_close >= 0.14 or d_long >= 0.14 or d_excite >= 0.15)
+    )
+
+    if negative_high:
+        cadence_style = "restrained_brief"
+    elif d_excite >= 0.18 or d_share >= 0.18:
+        cadence_style = "lively_burst"
+    else:
+        cadence_style = "normal"
+
+    recall_bias: str | None = None
+    if d_anger >= 0.16 or d_anx >= 0.18:
+        recall_bias = "boundary_context"
+    elif d_long >= 0.14 or d_close >= 0.14:
+        recall_bias = "warm_memories"
+
+    proactive_hooks: list[str] = []
+    if d_curious >= 0.18:
+        proactive_hooks.append("curiosity_explore")
+    if d_dilig >= 0.14:
+        proactive_hooks.append("diligence_followup")
+    if d_anx >= 0.16:
+        proactive_hooks.append("anxiety_care_check")
+    if d_sad >= 0.20:
+        proactive_hooks.append("sadness_private_journal")
+
+    return {
+        "cooling_off": cooling_off,
+        "prefer_voice": prefer_voice,
+        "cadence_style": cadence_style,
+        "recall_bias": recall_bias,
+        "proactive_hooks": proactive_hooks,
+    }
 
 
 def compute_affect_shift_cues(
@@ -305,11 +389,15 @@ def project_turn_context(
     config: HostInjectionConfig,
     baseline_guidance: Mapping[str, str] | None = None,
     affect_shift_cues: tuple[str, ...] = (),
+    cadence_style: str = "normal",
     is_proactive: bool = False,
 ) -> str:
     """Filter low-gain boilerplate sections from a rendered ``turn_context_block``."""
     text = (rendered_text or "").strip()
-    include_shifts = bool(affect_shift_cues) and config.effective_guidance_mode != "off"
+    cadence_cue = _CADENCE_CUES.get(cadence_style, "")
+    include_shifts = (bool(affect_shift_cues) or bool(cadence_cue)) and (
+        config.effective_guidance_mode != "off"
+    )
     if not text and not include_shifts:
         return ""
     if (
@@ -371,6 +459,8 @@ def project_turn_context(
         out_lines.append("[MOOD_TONE]")
         for cue in affect_shift_cues:
             out_lines.append(f"- mood_shift: {cue}")
+        if cadence_cue:
+            out_lines.append(f"- reply_cadence: {cadence_cue}")
 
     result = "\n".join(out_lines).strip()
     if result:
