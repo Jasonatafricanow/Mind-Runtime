@@ -1345,45 +1345,116 @@ def test_xiyue_fast_state_persists_across_minutes_and_emits_mood_tone(
                 "occurred_at": "2026-12-13T12:00:00+00:00",
             },
         ).json()
+        warm_ir = json.dumps(
+            {
+                "schema_version": "semantic_ir_v1",
+                "units": [
+                    {
+                        "quote": "今晚想带你去江边吃好吃的",
+                        "kind": "interpersonal",
+                        "status": "settled",
+                        "durable": False,
+                        "summary": "约江边晚饭",
+                        "relational_signal": {
+                            "polarity": "warm",
+                            "intensity": "high",
+                            "facet": "closeness",
+                        },
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
         c1 = client.post(
             "/v1/turns/commit",
             json={
                 "agent_id": "xiyue",
                 "interaction_id": b1["interaction_id"],
-                "raw_body_response": "太开心了！",
-                "semantic_ir_json": json.dumps(
-                    [
-                        {
-                            "quote": "今晚想带你去江边吃好吃的",
-                            "kind": "interpersonal",
-                            "status": "settled",
-                            "durable": False,
-                            "summary": "约江边晚饭",
-                            "relational_signal": {
-                                "polarity": "warm",
-                                "intensity": "high",
-                                "facet": "closeness",
-                            },
-                        }
-                    ]
-                ),
+                "raw_body_response": f"太开心了！\n<mr_ir>{warm_ir}</mr_ir>",
             },
         ).json()
         assert c1["ok"] is True
 
-        # Turn 2 at T0 + 10 minutes: emotion MUST NOT have decayed to baseline in 600s!
+        # Turn 2 at T0 + 2 hours: with 4h–24h half-lives, excitement & warmth persist cleanly!
         b2 = client.post(
             "/v1/turns/begin",
             json={
                 "agent_id": "xiyue",
                 "message": "还想顺路看个夜景",
-                "occurred_at": "2026-12-13T12:10:00+00:00",
+                "occurred_at": "2026-12-13T14:00:00+00:00",
             },
         ).json()
         ctx2 = b2["turn_context_block"]
         assert "[MOOD_TONE]" in ctx2
         assert "- mood_shift:" in ctx2
-        # Must strictly pass provider information isolation (zero floats / forbidden names).
+        assert b2["behavior_signals"]["cooling_off"] is False
+        assert b2["behavior_signals"]["prefer_voice"] is True
         assert DeterministicContextRenderer.verify_provider_information_isolation(ctx2) is True
+
+        # Private reflection endpoint accepts offline reflection cleanly
+        ref = client.post(
+            "/v1/agents/xiyue/reflection",
+            json={"text": "刚刚有点小失落，歇一会儿就好。", "mood_tag": "sadness"},
+        )
+        assert ref.status_code == 200
+        assert ref.json()["ok"] is True
+    finally:
+        pool.close()
+
+
+def test_anger_cooling_off_suppresses_proactive_wake_in_ticks(tmp_path: Path) -> None:
+    """Elevated anger/irritation triggers cooling_off and suppresses proactive wakes."""
+    pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", default_user_id="jason")
+    try:
+        client = TestClient(create_app(pool))
+        # Drive anger well above baseline (+0.22+) via boundary rupture commit
+        b1 = client.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "你别管我了，真烦",
+                "occurred_at": "2026-12-13T04:00:00+00:00",
+            },
+        ).json()
+        rupture_ir = json.dumps(
+            {
+                "schema_version": "semantic_ir_v1",
+                "units": [
+                    {
+                        "quote": "你别管我了，真烦",
+                        "kind": "interpersonal",
+                        "status": "settled",
+                        "durable": False,
+                        "summary": "情绪摩擦与边界冲突",
+                        "relational_signal": {
+                            "polarity": "rupture",
+                            "intensity": "high",
+                            "facet": "boundary",
+                        },
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+        c1 = client.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": b1["interaction_id"],
+                "raw_body_response": f"好，那我先安静一会儿。\n<mr_ir>{rupture_ir}</mr_ir>",
+            },
+        ).json()
+        assert c1["ok"] is True
+
+        # Tick 1 hour later (13:00 Asia/Shanghai, daytime): cooling_off suppresses proactive wake!
+        tick = client.post(
+            "/v1/ticks",
+            json={"agent_id": "xiyue", "now": "2026-12-13T05:00:00+00:00"},
+        ).json()
+        assert tick["ok"] is True
+        assert tick["behavior_signals"]["cooling_off"] is True
+        assert tick["behavior_signals"]["prefer_voice"] is False
+        assert tick["behavior_signals"]["cadence_style"] == "restrained_brief"
+        assert tick["wake"] is None
     finally:
         pool.close()
