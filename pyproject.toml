@@ -38,7 +38,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 mind_runtime = ["py.typed"]
-observation_window = ["py.typed"]
+observation_window = ["py.typed", "web/static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
