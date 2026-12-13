@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>MR 观察窗 — 交互</title>
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=20261214">
 <script src="/static/display_zh.js"></script>
 <script src="/static/runtime_scope.js"></script>
 <script src="/static/runtime_selector.js"></script>
@@ -21,31 +21,48 @@
   gap: 8px;
 }
 .badge-delta {
-  background: var(--yellow-soft);
-  color: var(--yellow);
+  background: var(--accent-soft);
+  color: var(--accent);
   font-family: var(--body);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
 }
 .badge-slow {
   background: var(--purple-soft);
   color: var(--purple);
   font-family: var(--body);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
 }
 .badge-no-delta {
-  background: transparent;
+  background: var(--gray-soft);
   color: var(--dim);
-  border: 1px solid var(--border);
-  font-family: var(--mono);
-  font-size: 10px;
-  padding: 1px 6px;
-  border-radius: 3px;
+  font-family: var(--body);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.badge-aborted-soft {
+  background: var(--red-soft);
+  color: var(--red);
+  font-family: var(--body);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.badge-semantic-soft {
+  background: var(--purple-soft);
+  color: var(--purple);
+  font-family: var(--body);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
 }
 </style>
 </head>
@@ -67,40 +84,39 @@
       </div>
     </div>
     <div style="margin-left:auto; display:flex; align-items:center; gap:10px;">
-      <button id="btn-refresh" class="btn" class="btn-refresh" style="background:var(--surface); border:1px solid var(--border); color:var(--text-secondary); font-family:var(--body); font-size:12px; font-weight:500; padding:4px 12px; border-radius:6px; cursor:pointer;" onclick="manualRefresh()">⟳<span class="hide-narrow"> 刷新</span></button>
       <span class="conn-dot ok" id="dot" style="display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--green);"></span>
-      <span class="mono dim" id="status-text" style="font-size:11px;">在线</span>
-      <span class="mono dim" id="clock" style="font-size:11px; margin-left:4px;">--:--:--</span>
-      <span id="live-badge">在线</span>
+      <span id="live-badge" style="margin-left:0;">在线</span>
+      <span class="mono dim" id="status-text" style="display:none;">在线</span>
+      <span class="mono dim" id="clock" style="font-size:11.5px; color:var(--faint);"></span>
+      <button id="btn-refresh" class="btn-refresh" style="background:var(--surface); border:1px solid var(--border); color:var(--text-secondary); font-family:var(--body); font-size:12px; font-weight:500; padding:4px 12px; border-radius:6px; cursor:pointer;" onclick="manualRefresh()">⟳<span class="hide-narrow"> 刷新</span></button>
     </div>
   </div>
 
   <div class="feed-header">
     <div>
-      <div class="card-title" style="margin-bottom:2px; font-size:13px; color:var(--accent);">交互记录</div>
-      <div class="mono dim" style="font-size:11px;">已提交交互的确定性记录：包含状态变化或认知事件。</div>
+      <div class="card-title" style="margin-bottom:2px; font-size:16px;">交互记录</div>
+      <div class="dim" style="font-size:12.5px;">已提交交互中的情绪波动与关键认知事件</div>
     </div>
-    <div class="mono dim" style="font-size:11px;">
-      显示 <span id="visible-count" style="color:var(--text); font-weight:600;">0</span> / 已加载 <span id="total-loaded" style="color:var(--text);">0</span> 条
+    <div class="turn-id-pill">
+      显示 <span id="visible-count" style="color:var(--text); font-weight:600;">0</span> / <span id="total-loaded">0</span> 条
     </div>
   </div>
 
   <!-- User-Controlled Client-Side Filter Bar -->
   <div class="filter-bar">
     <div class="filter-group">
-      <span class="mono dim" style="font-size:11px;">筛选：</span>
       <button class="filter-pill active" id="btn-filter-all" onclick="setFilterMode('all')">全部</button>
-      <button class="filter-pill" id="btn-filter-changes" onclick="setFilterMode('changes')">有变化（|Δ| &gt; 0）</button>
-      <button class="filter-pill" id="btn-filter-major" onclick="setFilterMode('major')">Δ ≥ 0.05</button>
+      <button class="filter-pill" id="btn-filter-changes" onclick="setFilterMode('changes')">有情绪变化</button>
+      <button class="filter-pill" id="btn-filter-major" onclick="setFilterMode('major')">明显波动 ≥0.05</button>
       <button class="filter-pill" id="btn-filter-semantic" onclick="setFilterMode('semantic')">语义事件</button>
-      <button class="filter-pill" id="btn-filter-slow" onclick="setFilterMode('slow')">慢状态写入</button>
+      <button class="filter-pill" id="btn-filter-slow" onclick="setFilterMode('slow')" style="display:none;">慢状态写入</button>
       <button class="filter-pill" id="btn-filter-aborted" onclick="setFilterMode('aborted')">已中止</button>
     </div>
 
     <div class="filter-group" style="margin-left:auto;">
-      <label class="mono dim" style="font-size:11px; display:flex; align-items:center; gap:6px;">
-        <span>最小 |Δ|：</span>
-        <input type="number" id="threshold-input" min="0" max="1" step="0.01" value="0.00" style="width:65px; font-family:var(--mono);" oninput="onThresholdChange(this.value)" />
+      <label class="dim" style="font-size:12px; display:flex; align-items:center; gap:6px;">
+        <span>最小波动</span>
+        <input type="number" id="threshold-input" min="0" max="1" step="0.01" value="0.00" style="width:64px; font-family:var(--mono); font-size:12px; padding:4px 7px;" oninput="onThresholdChange(this.value)" />
       </label>
     </div>
   </div>
@@ -202,57 +218,102 @@ function renderFeed() {
     return;
   }
 
+function esc(s) {
+  if (s == null) return "";
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function shortTurnId(ix) {
+  if (!ix) return "—";
+  const parts = String(ix).split(":");
+  const tail = parts[parts.length - 1];
+  return /^\d+$/.test(tail) ? `#${tail}` : String(ix).slice(-12);
+}
+
+const DIM_COLOR_MAP = {
+  "思念": "#7B5CE0",
+  "亲近渴望": "#E05A7A",
+  "好奇": "#0EA5A4",
+  "分享冲动": "#2F6FED",
+  "悲伤": "#64748B",
+  "愤怒": "#DC4C55",
+  "责任压力": "#0284C7",
+  "烦躁": "#D97706",
+  "焦虑": "#B45309",
+  "兴奋": "#1E9E63",
+};
+
+function parseDeltaChips(summaryText) {
+  if (!summaryText) return [];
+  const translated = OWDisplay.displayDimensionText(summaryText);
+  return translated
+    .split(/[,，]/)
+    .map(part => part.trim())
+    .filter(Boolean)
+    .map(part => {
+      const m = part.match(/^(.+?)\s+([+-]?\d+(?:\.\d+)?)$/);
+      if (!m) return { label: part, num: null, raw: part };
+      const num = parseFloat(m[2]);
+      return { label: m[1].trim(), num: isNaN(num) ? null : num, raw: part };
+    })
+    .filter(item => item.num === null || Math.abs(item.num) >= 5e-4);
+}
+
   let html = '';
   filtered.forEach(turn => {
     const timeStr = OWDisplay.fmtTime(turn.committed_at);
     const isAborted = turn.is_aborted === true;
-    const hasDelta = turn.has_delta === true;
     const hasSlow = turn.has_slow_write === true;
     const hasSemantic = turn.has_semantic_event === true;
+    const chips = isAborted ? [] : parseDeltaChips(turn.delta_summary);
+    const hasVisibleDelta = chips.length > 0;
 
     let badgeHtml = '';
     if (isAborted) {
-      badgeHtml += '<span class="badge-aborted" style="background:#490202; color:#fff; border:1px solid var(--red); font-family:var(--mono); font-size:10px; padding:1px 6px; border-radius:3px; font-weight:600;">已中止</span> ';
+      badgeHtml += '<span class="badge-aborted-soft">已中止</span> ';
     }
     if (hasSlow) {
       badgeHtml += '<span class="badge-slow" title="SLOW WRITE">慢状态写入</span> ';
     }
     if (hasSemantic) {
-      badgeHtml += '<span class="badge-semantic" style="background:#0c2d48; color:#58a6ff; border:1px solid #1f5080; font-family:var(--mono); font-size:10px; padding:1px 6px; border-radius:3px;" title="SEMANTIC EVENT">语义事件</span> ';
+      badgeHtml += '<span class="badge-semantic-soft" title="SEMANTIC EVENT">语义事件</span> ';
     }
-    if (hasDelta) {
-      badgeHtml += '<span class="badge-delta" title="FAST AFFECT">快状态Δ</span> ';
+    if (hasVisibleDelta) {
+      badgeHtml += '<span class="badge-delta" title="FAST AFFECT">情绪变动</span> ';
     } else if (!isAborted) {
-      badgeHtml += '<span class="badge-no-delta" title="NO DELTA">无变化</span> ';
+      badgeHtml += '<span class="badge-no-delta" title="NO DELTA">平稳</span> ';
     }
 
     let deltaHtml = '';
     if (isAborted) {
-      deltaHtml = `<span style="color:var(--red); font-weight:600;">已中止 — 无规范化状态变化</span>`;
+      deltaHtml = `<span style="color:var(--red); font-size:12.5px;">本轮已中止，未写入状态变更</span>`;
+    } else if (!hasVisibleDelta) {
+      deltaHtml = `<span style="color:var(--faint); font-size:12.5px;">无明显情绪波动</span>`;
     } else {
-      deltaHtml = `<span style="color:${hasDelta ? 'var(--text)' : 'var(--dim)'}; font-weight:500;">${turn.delta_summary ? OWDisplay.displayDimensionText(turn.delta_summary) : '无变化'}</span>`;
+      deltaHtml = chips.map(ch => {
+        const dotColor = DIM_COLOR_MAP[ch.label] || 'var(--accent)';
+        const diffColor = ch.num === null ? 'var(--text-secondary)' : (ch.num > 0 ? 'var(--green)' : 'var(--accent)');
+        const fmtNum = ch.num === null ? '' : `${ch.num > 0 ? '+' : ''}${ch.num.toFixed(2)}`;
+        return `<span class="delta-chip" title="${esc(ch.raw)}">
+          <span class="delta-chip-dot" style="background:${dotColor};"></span>
+          <span class="delta-chip-name">${esc(ch.label)}</span>
+          ${fmtNum ? `<span class="delta-chip-diff" style="color:${diffColor};">${fmtNum}</span>` : ''}
+        </span>`;
+      }).join('');
     }
 
     html += `
       <div class="moment-card" style="${isAborted ? 'border-left: 3px solid var(--red);' : ''}">
         <div class="moment-meta">
-          <div style="display:flex; align-items:center; gap:8px;">
-            <span style="color:var(--text); font-weight:600;">${timeStr}</span>
-            <span class="dim">·</span>
-            <span class="dim" style="font-size:11px;">轮次 ${turn.interaction_id}</span>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span style="color:var(--text); font-weight:600;">${esc(timeStr)}</span>
+            <span class="turn-id-pill" title="${esc(turn.interaction_id)}">${esc(shortTurnId(turn.interaction_id))}</span>
+            <span>${badgeHtml}</span>
           </div>
-          <div style="display:flex; align-items:center; gap:8px;">
-            <div>${badgeHtml}</div>
-            <a href="${OWRuntimeScope.withRuntime('/debug/causal?turn_id=' + encodeURIComponent(turn.interaction_id), runtimeSelection)}" class="btn" style="background:var(--accent-soft); border:1px solid transparent; color:var(--accent); text-decoration:none; padding:3px 10px; border-radius:6px; font-size:12px; font-weight:500; white-space:nowrap;">查看因果链 →</a>
-          </div>
+          <a href="${OWRuntimeScope.withRuntime('/debug/causal?turn_id=' + encodeURIComponent(turn.interaction_id), runtimeSelection)}" class="btn" style="background:var(--accent-soft); border:1px solid transparent; color:var(--accent); text-decoration:none; padding:4px 11px; border-radius:7px; font-size:12px; font-weight:500; white-space:nowrap;">查看因果链 →</a>
         </div>
-        <div class="moment-user">用户："${turn.user_preview || '—'}"</div>
-        <div style="display:flex; justify-content:space-between; align-items:center; font-family:var(--mono); font-size:11px;">
-          <div>
-            <span class="dim">状态变化：</span>
-            ${deltaHtml}
-          </div>
-        </div>
+        <div class="moment-user">${esc(turn.user_preview || '—')}</div>
+        <div class="delta-chips">${deltaHtml}</div>
       </div>
     `;
   });
@@ -349,11 +410,14 @@ function stopPolling() {
   }
 }
 
-// Clock tick
-setInterval(() => {
-  const d = new Date();
-  document.getElementById("clock").textContent = d.toISOString().slice(11, 19);
-}, 1000);
+// Local clock tick (immediate, no --:--:-- flash)
+function updateClock() {
+  const el = document.getElementById("clock");
+  if (!el) return;
+  el.textContent = new Date().toTimeString().slice(0, 5);
+}
+updateClock();
+setInterval(updateClock, 15000);
 
 // Page lifecycle hygiene
 window.addEventListener("pagehide", () => {
@@ -366,7 +430,8 @@ window.addEventListener("beforeunload", () => {
   stopPolling();
   if (fetchAbortController) fetchAbortController.abort();
 });
-window.addEventListener("pageshow", () => {
+window.addEventListener("pageshow", (e) => {
+  if (!e.persisted) return;
   isPageActive = true;
   if (runtimeSelection.mode !== "INVALID") {
     fetchTurns(null, true);
