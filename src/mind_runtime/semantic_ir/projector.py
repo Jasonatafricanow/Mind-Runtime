@@ -17,9 +17,9 @@ from mind_runtime.semantic_ir.contracts import (
 
 # Deterministic ordinal -> numeric magnitude table (owned by MR, never by LLM).
 _INTENSITY_SCALE: dict[str, float] = {
-    "low": 0.08,
-    "medium": 0.18,
-    "high": 0.30,
+    "low": 0.12,
+    "medium": 0.25,
+    "high": 0.42,
 }
 
 # Deterministic (polarity, facet) -> affect dimension weights (includes SURFACE_V1 roots).
@@ -171,14 +171,22 @@ def project_to_impulses(
                     source_ref=f"semantic_ir:{gu.evidence_id}:u{idx}:kind/question",
                 )
             )
+        if gu.unit.kind == "commitment" and gu.unit.status == "settled":
+            raw_impulses.append(
+                Impulse(
+                    dimension="agent.affect.diligence_pressure",
+                    amount=0.20,
+                    source_ref=f"semantic_ir:{gu.evidence_id}:u{idx}:kind/commitment",
+                )
+            )
         if (
             gu.unit.kind in ("fact", "interpersonal")
             and sig is not None
             and sig.polarity == "warm"
         ):
             share_amount = round(
-                0.22
-                * (_INTENSITY_SCALE[sig.intensity] / 0.18)
+                0.24
+                * (_INTENSITY_SCALE[sig.intensity] / 0.25)
                 * _STATUS_DAMPING[gu.unit.status],
                 4,
             )

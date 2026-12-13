@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from mind_runtime.binding_registry import BindingRegistry
@@ -88,11 +88,12 @@ from mind_runtime.homeostasis.policy import (
 )
 from mind_runtime.host.context_projection import (
     HostInjectionConfig,
+    compute_affect_shift_cues,
     compute_baseline_guidance,
     project_turn_context,
 )
 from mind_runtime.host.interaction_quantification import (
-    compute_outer_interaction_quantification,
+    build_interaction_quantification_payload,
     load_interaction_baseline,
 )
 from mind_runtime.host.memory_sync_outbox import MemorySyncOutbox
@@ -167,7 +168,12 @@ MemoryMode = Literal["in_process", "http", "disabled"]
 
 
 def xiyue_v0_profile() -> PersonaProfile:
-    """Distinct baseline persona trait profile for Xiyue (separate from Kayla)."""
+    """Distinct baseline persona trait profile for Xiyue (separate from Kayla).
+
+    ``recovery_rate`` is in s^-1 (consumed by ContinuousReturnToBaselinePolicy
+    as ``exp(-recovery_rate * elapsed_seconds)``), calibrated for realistic
+    35m–4h half-lives rather than sub-minute decay.
+    """
     return PersonaProfile(
         persona_id="xiyue_v0",
         dimensions=(
@@ -178,7 +184,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.85,
-                recovery_rate=0.06,
+                recovery_rate=0.000048,
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -189,7 +195,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.75,
-                recovery_rate=0.08,
+                recovery_rate=0.000065,
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -200,7 +206,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.85,
-                recovery_rate=0.06,
+                recovery_rate=0.00010,
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -211,7 +217,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.80,
-                recovery_rate=0.07,
+                recovery_rate=0.00010,
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -222,7 +228,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.75,
-                recovery_rate=0.09,
+                recovery_rate=0.00010,
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -233,7 +239,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.55,
-                recovery_rate=0.14,
+                recovery_rate=0.00019,
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -244,7 +250,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.65,
-                recovery_rate=0.10,
+                recovery_rate=0.00010,
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -255,7 +261,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.52,
-                recovery_rate=0.14,
+                recovery_rate=0.00033,
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -266,7 +272,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.68,
-                recovery_rate=0.11,
+                recovery_rate=0.00013,
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -277,7 +283,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.85,
-                recovery_rate=0.12,
+                recovery_rate=0.00025,
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -957,8 +963,10 @@ class _SlotBundle:
     adapter: XiyueMRAdapter
     storage_dir: Path
     persona_id: str
+    persona: PersonaProfile
     orchestrator: TurnOrchestrator
     fact_backend: SqliteFactBackend
+    state_backend: SqliteStateBackend
     ow_sink: OrchestratorLiveTraceSink
     ow_app: FastAPI
     mr_mem_client: MrMemClient | None
@@ -974,6 +982,25 @@ class _SlotBundle:
     closeables: tuple[_Closeable, ...]
     truespan_inline_engine: TrueSpanInlineMemoryEngine | None = None
     truespan_inspiration_worker: TrueSpanInspirationBackgroundWorker | None = None
+
+
+def _slot_affect_shift_cues(slot: _AgentSlot, now: datetime) -> tuple[str, ...]:
+    """Read live committed fast-affect states and project significant shift cues."""
+    latest: dict[str, tuple[int, float, datetime]] = {}
+    for st in slot.state_backend.load_states():
+        if not st.dimension.startswith("agent.affect."):
+            continue
+        if isinstance(st.value, bool) or not isinstance(st.value, (int, float)):
+            continue
+        prev = latest.get(st.dimension)
+        if prev is None or st.version > prev[0] or (
+            st.version == prev[0] and st.updated_at > prev[2]
+        ):
+            latest[st.dimension] = (st.version, float(st.value), st.updated_at)
+    if not latest:
+        return ()
+    snapshots = {dim: (val, upd) for dim, (_, val, upd) in latest.items()}
+    return compute_affect_shift_cues(snapshots, slot.persona, now=now)
 
 
 def validate_agent_id(agent_id: str) -> str:
@@ -1112,8 +1139,10 @@ class _AgentSlot:
         self.adapter = bundle.adapter
         self.storage_dir = bundle.storage_dir
         self.persona_id = bundle.persona_id
+        self.persona = bundle.persona
         self.orchestrator = bundle.orchestrator
         self.fact_backend = bundle.fact_backend
+        self.state_backend = bundle.state_backend
         self.ow_sink = bundle.ow_sink
         self.ow_app = bundle.ow_app
         self.mr_mem_client = bundle.mr_mem_client
@@ -1711,8 +1740,10 @@ class MultiAgentRuntimePool:
                 adapter=adapter,
                 storage_dir=agent_dir,
                 persona_id=published_persona.persona_id,
+                persona=published_persona,
                 orchestrator=orchestrator,
                 fact_backend=ow_fact_be,
+                state_backend=ow_state_be,
                 ow_sink=ow_sink,
                 ow_app=ow_app,
                 mr_mem_client=mr_mem,
@@ -2138,10 +2169,10 @@ def create_app(
         slot = _resolve_slot(payload.agent_id)
         effective_message_id = payload.message_id.strip() or f"srv-{uuid.uuid4().hex[:12]}"
 
-        def _do_begin() -> tuple[str, MrTurnHandle | None, str | None, str]:
+        def _do_begin() -> tuple[str, MrTurnHandle | None, str | None, str, tuple[str, ...]]:
             slot.expire_stale_handle_locked()
             if slot.active_handle is not None:
-                return "busy", None, None, ""
+                return "busy", None, None, "", ()
             slot.clock.set(effective_occurred_at)
             slot.history_context.set_active(
                 payload.session_id,
@@ -2186,10 +2217,11 @@ def create_app(
                             proposal_instruction = build_proactive_inspiration_dismiss_hint(
                                 pending_insp_id
                             )
-                return "ok", h, pending_insp_id, proposal_instruction
-            return "failed", None, None, ""
+                cues = _slot_affect_shift_cues(slot, effective_occurred_at)
+                return "ok", h, pending_insp_id, proposal_instruction, cues
+            return "failed", None, None, "", ()
 
-        status, handle, pending_insp_id, proposal_instruction = slot.run(_do_begin)
+        status, handle, pending_insp_id, proposal_instruction, affect_cues = slot.run(_do_begin)
         if status == "busy":
             raise HTTPException(status_code=409, detail="agent_turn_in_progress")
         if handle is None:
@@ -2200,6 +2232,7 @@ def create_app(
             raw_rendered,
             config=pool._injection_config,
             baseline_guidance=slot.baseline_guidance,
+            affect_shift_cues=affect_cues,
             is_proactive=False,
         )
         prompt_block = (
@@ -2635,10 +2668,12 @@ def create_app(
                     inspiration_material_id=insp_mat_id,
                 )
             raw_rendered = render_bounded_context(result.bounded_context) or ""
+            affect_cues = _slot_affect_shift_cues(slot, wake.woken_at)
             rendered = project_turn_context(
                 raw_rendered,
                 config=pool._injection_config,
                 baseline_guidance=slot.baseline_guidance,
+                affect_shift_cues=affect_cues,
                 is_proactive=True,
             )
             return 200, {
@@ -3065,9 +3100,9 @@ def create_app(
         slot = _resolve_slot(agent_id)
         tz_name = os.environ.get("MR_USER_TZ", "Asia/Shanghai")
 
-        def _compute() -> tuple[Any, dict[str, Any] | None]:
+        def _compute() -> dict[str, Any]:
             baseline = load_interaction_baseline(slot.storage_dir)
-            snap = compute_outer_interaction_quantification(
+            return build_interaction_quantification_payload(
                 slot.fact_backend,
                 scope_id=slot.agent_id,
                 now=datetime.now(UTC),
@@ -3075,21 +3110,8 @@ def create_app(
                 historical_baseline=baseline,
                 timezone_name=tz_name,
             )
-            return snap, baseline
 
-        snapshot, baseline = slot.run(_compute)
-        response: dict[str, Any] = {
-            "scope_id": snapshot.scope_id,
-            "interaction_count": snapshot.interaction_count,
-            "recent_activity_score": snapshot.recent_activity_score,
-            "dimensions": dict(snapshot.dimensions),
-            "observed_at": snapshot.observed_at,
-        }
-        if baseline and isinstance(baseline.get("first_interaction_at"), str):
-            first_at = baseline["first_interaction_at"].strip()
-            if first_at:
-                response["first_interaction_at"] = first_at
-        return response
+        return slot.run(_compute)
 
     @app.get("/ow")
     def ow_index(authorization: str | None = Header(default=None)) -> dict[str, Any]:
@@ -3129,6 +3151,21 @@ def create_app(
     ) -> Response:
         _check_auth(authorization, required_capability="chat", agent_id=agent_id)
         slot = _resolve_slot(agent_id)
+        if subpath == "api/interaction-quantification":
+            tz_name = os.environ.get("MR_USER_TZ", "Asia/Shanghai")
+
+            def _compute_ow_quant() -> dict[str, Any]:
+                baseline = load_interaction_baseline(slot.storage_dir)
+                return build_interaction_quantification_payload(
+                    slot.fact_backend,
+                    scope_id=slot.agent_id,
+                    now=datetime.now(UTC),
+                    window_days=7,
+                    historical_baseline=baseline,
+                    timezone_name=tz_name,
+                )
+
+            return JSONResponse(slot.run(_compute_ow_quant))
         return await _forward_to_ow_app(slot.ow_app, request, subpath, slot.agent_id)
 
     return app

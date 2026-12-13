@@ -176,6 +176,83 @@
   align-items: center;
   gap: 5px;
 }
+/* Companion / interaction quantification visual card */
+.iq-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.iq-kpi {
+  background: #12161c;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+.iq-kpi-label {
+  font-size: 10px;
+  color: var(--dim);
+}
+.iq-kpi-val {
+  font-size: 16px;
+  font-weight: 600;
+  font-family: var(--mono);
+  margin-top: 2px;
+}
+.iq-meter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--mono);
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+.iq-meter-track {
+  height: 8px;
+  background: #1c2128;
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  margin-bottom: 10px;
+}
+.iq-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3b82f6 0%, #22c55e 45%, #f59e0b 75%, #ef4444 100%);
+  transition: width 0.35s ease;
+}
+.iq-bars {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 6px;
+  align-items: end;
+  height: 68px;
+  padding-top: 8px;
+}
+.iq-bar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  height: 100%;
+  gap: 2px;
+  font-family: var(--mono);
+}
+.iq-bar-count {
+  font-size: 10px;
+  color: var(--dim);
+}
+.iq-bar-rect {
+  width: 100%;
+  max-width: 26px;
+  min-height: 2px;
+  border-radius: 3px 3px 0 0;
+  background: var(--accent);
+}
+.iq-bar-date {
+  font-size: 9px;
+  color: var(--dim);
+}
 </style>
 </head>
 <body>
@@ -247,8 +324,15 @@
     </div>
   </div>
 
-  <!-- Right: Turn Stats + Last Turn Details -->
+  <!-- Right: Companion Activity + Turn Stats + Last Turn Details -->
   <div style="display: flex; flex-direction: column; gap: 8px;">
+    <div class="card" id="iq-card" style="display: none;">
+      <div class="states-header">
+        <div class="card-title" style="margin-bottom: 0;">陪伴与近期互动热度</div>
+        <span class="dim" style="font-size: 10px; font-family: var(--mono);">外层只读展示</span>
+      </div>
+      <div id="iq-body"></div>
+    </div>
     <div class="card">
       <div class="card-title">轮次统计</div>
       <div class="turn-stats-grid">
@@ -294,7 +378,61 @@ let pollTimer = null;
 let cachedStates = [];
 
 async function load() {
-  await Promise.all([loadOverview()]);
+  await Promise.all([loadOverview(), loadInteractionQuantification()]);
+}
+
+async function loadInteractionQuantification() {
+  try {
+    const r = await fetch(API + '/api/interaction-quantification');
+    if (!r.ok) return;
+    const data = await r.json();
+    renderInteractionQuantification(data);
+  } catch (e) {
+    // Optional in standalone OW mode without host server
+  }
+}
+
+function renderInteractionQuantification(q) {
+  const card = document.getElementById('iq-card');
+  const body = document.getElementById('iq-body');
+  if (!card || !body || !q || !q.dimensions) return;
+  card.style.display = '';
+  const dims = q.dimensions;
+  const score = Number(q.recent_activity_score || 0);
+  const pct = Math.max(0, Math.min(100, Math.round(score * 1000) / 10));
+  const tier = q.activity_label_zh || q.activity_tier || '—';
+  const totalIx = Math.round(dims.total_interactions || 0);
+  const ix24 = Math.round(dims.interactions_24h || 0);
+  const activeDays = dims.active_days != null ? Math.round(dims.active_days) + ' 天' : '—';
+  const compDays = dims.companion_days != null ? Math.round(dims.companion_days) + ' 天' : '—';
+  const daily = Array.isArray(q.daily_counts_7d) ? q.daily_counts_7d : [];
+  const maxC = Math.max(1, ...daily.map(d => Number(d.count || 0)));
+
+  const barsHtml = daily.map(d => {
+    const c = Number(d.count || 0);
+    const h = c > 0 ? Math.max(6, Math.round((c / maxC) * 40)) : 2;
+    const label = String(d.date || '').slice(5);
+    return `<div class="iq-bar-col" title="${esc(d.date)}: ${c} 轮">
+      <div class="iq-bar-count">${c}</div>
+      <div class="iq-bar-rect" style="height:${h}px;opacity:${c > 0 ? 0.9 : 0.25}"></div>
+      <div class="iq-bar-date">${esc(label)}</div>
+    </div>`;
+  }).join('');
+
+  body.innerHTML = `
+    <div class="iq-kpi-grid">
+      <div class="iq-kpi"><div class="iq-kpi-label">相伴天数</div><div class="iq-kpi-val">${esc(compDays)}</div></div>
+      <div class="iq-kpi"><div class="iq-kpi-label">活跃天数</div><div class="iq-kpi-val">${esc(activeDays)}</div></div>
+      <div class="iq-kpi"><div class="iq-kpi-label">累计互动</div><div class="iq-kpi-val">${totalIx.toLocaleString()}</div></div>
+      <div class="iq-kpi"><div class="iq-kpi-label">近 24h</div><div class="iq-kpi-val">${ix24}</div></div>
+    </div>
+    <div class="iq-meter-row">
+      <span>近 7 天热度（72h 衰减，${q.interaction_count || 0} 轮）</span>
+      <span class="badge badge-ready">${esc(tier)} · ${pct.toFixed(1)}%</span>
+    </div>
+    <div class="iq-meter-track"><div class="iq-meter-fill" style="width:${pct}%"></div></div>
+    <div class="iq-bars">${barsHtml}</div>
+  `;
 }
 
 async function loadOverview() {
