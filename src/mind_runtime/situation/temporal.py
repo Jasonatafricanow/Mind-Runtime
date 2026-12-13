@@ -8,6 +8,7 @@ The same inputs + the same Clock always produce the same derivation
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
+from zoneinfo import ZoneInfo
 
 
 class Daypart(StrEnum):
@@ -19,11 +20,12 @@ class Daypart(StrEnum):
     EVENING = "evening"
 
 
-def daypart(now: datetime) -> Daypart:
-    """Derive the daypart from an aware-UTC instant (replayable)."""
+def daypart(now: datetime, *, timezone_name: str = "UTC") -> Daypart:
+    """Derive the daypart from an aware-UTC instant in ``timezone_name`` (replayable)."""
     if now.tzinfo is None or now.utcoffset() != timedelta(0):
         raise ValueError("daypart requires an aware UTC instant")
-    hour = now.hour
+    tz = ZoneInfo(timezone_name)
+    hour = now.astimezone(tz).hour
     if hour < 6:
         return Daypart.NIGHT
     if hour < 12:
@@ -47,6 +49,6 @@ class TemporalSemantics:
         return self.now - then
 
     @classmethod
-    def at(cls, now: datetime) -> "TemporalSemantics":
+    def at(cls, now: datetime, *, timezone_name: str = "UTC") -> "TemporalSemantics":
         """Build the semantics at one instant (pure, replayable)."""
-        return cls(now=now, daypart=daypart(now))
+        return cls(now=now, daypart=daypart(now, timezone_name=timezone_name))

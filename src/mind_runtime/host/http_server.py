@@ -34,6 +34,7 @@ import re
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -54,6 +55,7 @@ from mind_runtime.cognition.tick import (
 )
 from mind_runtime.contracts import (
     AffectiveDimensionProfile,
+    BehavioralDisposition,
     ExpressionDisposition,
     HostTurnStatus,
     InspirationMaterial,
@@ -83,6 +85,11 @@ from mind_runtime.facts.persistence import SqliteFactBackend
 from mind_runtime.homeostasis.policy import (
     FixedSalienceThresholdConfig,
     SalienceThresholdPolicy,
+)
+from mind_runtime.host.context_projection import (
+    HostInjectionConfig,
+    compute_baseline_guidance,
+    project_turn_context,
 )
 from mind_runtime.host.interaction_quantification import (
     compute_outer_interaction_quantification,
@@ -325,7 +332,29 @@ def _load_personas_from_dir(personas_dir: Path | str) -> dict[str, PersonaProfil
             )
         else:
             dims = assistant_default_profile().dimensions
-        loaded[agent_key] = PersonaProfile(persona_id=persona_id, dimensions=dims)
+        raw_disp = data.get("behavioral_disposition")
+        raw_ver = data.get("profile_version", data.get("version", 1))
+        profile_version = int(raw_ver) if isinstance(raw_ver, int) and raw_ver >= 1 else 1
+        if isinstance(raw_disp, Mapping):
+            disp = BehavioralDisposition(
+                attachment_approach=float(raw_disp["attachment_approach"]),
+                confrontation_readiness=float(raw_disp["confrontation_readiness"]),
+                expressive_restraint=float(raw_disp["expressive_restraint"]),
+                expressive_warmth_bias=float(raw_disp["expressive_warmth_bias"]),
+            )
+            loaded[agent_key] = PersonaProfile(
+                persona_id=persona_id,
+                dimensions=dims,
+                version=profile_version,
+                behavioral_disposition=disp,
+                schema_version=2,
+            )
+        else:
+            loaded[agent_key] = PersonaProfile(
+                persona_id=persona_id,
+                dimensions=dims,
+                version=profile_version,
+            )
     return loaded
 
 
@@ -689,10 +718,74 @@ def _ensure_surface_persona_binding(
     if not registry_dir.exists() or not any(registry_dir.iterdir()):
         registry.initialize()
 
-    try:
-        revision = registry.resolve_persona_revision(binding_id, environment=env)
-        resolved_persona = publication.resolve(revision).profile
-    except Exception:  # noqa: BLE001
+    def _same_persona_traits(current: PersonaProfile, desired_payload: Mapping[str, Any]) -> bool:
+        if current.persona_id != desired_payload["persona_id"]:
+            return False
+        cur_disp = current.behavioral_disposition
+        des_disp = desired_payload["behavioral_disposition"]
+        if cur_disp is None:
+            return False
+        for key in (
+            "attachment_approach",
+            "confrontation_readiness",
+            "expressive_restraint",
+            "expressive_warmth_bias",
+        ):
+            if abs(float(cur_disp[key]) - float(des_disp[key])) > 1e-9:
+                return False
+        cur_dims = {d.dimension: d for d in current.dimensions}
+        des_dims = desired_payload["dimensions"]
+        if len(cur_dims) != len(des_dims):
+            return False
+        for d in des_dims:
+            cd = cur_dims.get(d["dimension"])
+            if cd is None:
+                return False
+            for field_name in (
+                "baseline",
+                "initial_value",
+                "sensitivity",
+                "recovery_rate",
+                "floor",
+                "ceiling",
+            ):
+                if abs(float(getattr(cd, field_name)) - float(d[field_name])) > 1e-9:
+                    return False
+        return True
+
+    base_binding_id = f"http-{agent_id.replace('_', '-')}"[:56]
+    pinned_binding_id: str | None = None
+    pinned_persona: PersonaProfile | None = None
+    best_version = 0
+    for desc in registry.list_bindings(environment=env):
+        if desc.binding_id != base_binding_id and not desc.binding_id.startswith(
+            f"{base_binding_id}-v"
+        ):
+            continue
+        try:
+            rev = registry.resolve_persona_revision(desc.binding_id, environment=env)
+            prof = publication.resolve(rev).profile
+        except Exception:  # noqa: BLE001
+            continue
+        if prof.version >= best_version:
+            best_version = prof.version
+            pinned_binding_id = desc.binding_id
+            pinned_persona = prof
+
+    if pinned_persona is not None and pinned_binding_id is not None and _same_persona_traits(
+        pinned_persona, payload
+    ):
+        binding_id = pinned_binding_id
+        resolved_persona = pinned_persona
+    else:
+        if pinned_persona is not None:
+            next_ver = max(int(persona.version), int(pinned_persona.version) + 1)
+            payload["profile_version"] = next_ver
+            binding_id = f"{base_binding_id}-v{next_ver}"[:64]
+            storage_ns = f"production/{agent_id}/v{next_ver}"
+        else:
+            binding_id = base_binding_id
+            storage_ns = f"production/{agent_id}"
         profile_path = agent_dir / "persona_profile.json"
         profile_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -706,7 +799,7 @@ def _ensure_surface_persona_binding(
                 persona_id=resolved_persona.persona_id,
                 agent_id=agent_id,
                 runtime_id=agent_id,
-                storage_namespace=f"production/{agent_id}",
+                storage_namespace=storage_ns,
                 environment=env,
             )
             registry.register(binding, binding_id)
@@ -803,6 +896,61 @@ class AgentAccessForbiddenError(Exception):
     """Raised when an agent_id is outside the pool's allowed_agents policy."""
 
 
+class _TurnHistoryContext:
+    """Slot-local short-term turn context used to deduplicate [HISTORY] recall."""
+
+    def __init__(self, *, max_entries: int = 32) -> None:
+        self._active_session_id: str | None = None
+        self._active_recent_texts: tuple[str, ...] = ()
+        self._committed: deque[tuple[datetime, str, str]] = deque(maxlen=max_entries)
+
+    def set_active(self, session_id: str | None, recent_texts: tuple[str, ...]) -> None:
+        cleaned_sid = (
+            session_id.strip()
+            if isinstance(session_id, str) and session_id.strip()
+            else None
+        )
+        self._active_session_id = cleaned_sid
+        self._active_recent_texts = tuple(
+            s.strip() for s in recent_texts if isinstance(s, str) and s.strip()
+        )
+
+    def clear_active(self) -> None:
+        self._active_session_id = None
+        self._active_recent_texts = ()
+
+    def record_committed(self, *, occurred_at: datetime, session_id: str, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        self._committed.append((occurred_at.astimezone(UTC), session_id.strip(), cleaned))
+
+    def snapshot(
+        self,
+        *,
+        clock: _SlotClock,
+        same_session_window: timedelta,
+        global_window: timedelta,
+    ) -> tuple[str | None, tuple[str, ...]]:
+        now = clock.now().astimezone(UTC)
+        sid = self._active_session_id
+        texts: list[str] = list(self._active_recent_texts)
+        for ts, rec_sid, text in self._committed:
+            age = now - ts
+            if age < timedelta(0):
+                continue
+            if (
+                sid
+                and rec_sid == sid
+                and same_session_window > timedelta(0)
+                and age <= same_session_window
+            ):
+                texts.append(text)
+            elif global_window > timedelta(0) and age <= global_window:
+                texts.append(text)
+        return sid, tuple(dict.fromkeys(texts))
+
+
 @dataclass(frozen=True)
 class _SlotBundle:
     adapter: XiyueMRAdapter
@@ -820,6 +968,8 @@ class _SlotBundle:
     memory_sync_outbox: MemorySyncOutbox
     ticker: CognitiveTicker
     intent_lifecycle: IntentLifecycleService
+    baseline_guidance: Mapping[str, str]
+    history_context: _TurnHistoryContext
     closeables: tuple[_Closeable, ...]
     truespan_inline_engine: TrueSpanInlineMemoryEngine | None = None
     truespan_inspiration_worker: TrueSpanInspirationBackgroundWorker | None = None
@@ -973,12 +1123,41 @@ class _AgentSlot:
         self.memory_sync_outbox = bundle.memory_sync_outbox
         self.ticker = bundle.ticker
         self.intent_lifecycle = bundle.intent_lifecycle
+        self.baseline_guidance = dict(bundle.baseline_guidance)
+        self.history_context = bundle.history_context
         self._closeables = bundle.closeables
         self.truespan_inline_engine = bundle.truespan_inline_engine
         self.truespan_inspiration_worker = bundle.truespan_inspiration_worker
         self.active_handle: MrTurnHandle | None = None
         self.active_expires_at: float = 0.0
         self.pending_proactive: dict[str, _PendingProactiveTurn] = {}
+        self._outbox_lock = threading.Lock()
+        self._bg_sync_thread: threading.Thread | None = None
+        self._bg_sync_closed = False
+
+    def trigger_async_memory_sync(self, limit: int = 10) -> None:
+        """Drain pending MR-Mem outbox rows on a non-blocking background thread."""
+        if self._bg_sync_closed or (self.mr_mem_client is None and self.mr_mem_binding is None):
+            return
+        with self._outbox_lock:
+            if self._bg_sync_thread is not None and self._bg_sync_thread.is_alive():
+                return
+
+            def _drain() -> None:
+                try:
+                    _flush_memory_sync_outbox(self, limit=limit)
+                except Exception as exc:  # noqa: BLE001 — fail-soft background drain
+                    _logger.warning(
+                        "Background MR-Mem outbox drain failed agent=%s: %s",
+                        self.agent_id,
+                        exc,
+                    )
+
+            t = threading.Thread(
+                target=_drain, name=f"mr-mem-sync-{self.agent_id}", daemon=True
+            )
+            self._bg_sync_thread = t
+            t.start()
 
     def run(self, fn: Callable[[], _T]) -> _T:
         return self._executor.submit(fn).result()
@@ -1004,6 +1183,11 @@ class _AgentSlot:
         return stale.interaction_id
 
     def close(self) -> None:
+        self._bg_sync_closed = True
+        bg = self._bg_sync_thread
+        if bg is not None and bg.is_alive():
+            bg.join(timeout=2.0)
+
         def _abort_and_close() -> None:
             if self.active_handle is not None:
                 handle = self.active_handle
@@ -1036,6 +1220,11 @@ class MultiAgentRuntimePool:
         mr_mem_url: str | None = None,
         mr_mem_token_env: str | None = None,
         mr_mem_admin_token_env: str | None = None,
+        mr_mem_api_mode: str = "legacy",
+        mr_mem_compile_profile: str | None = None,
+        mr_mem_agents: frozenset[str] | None = None,
+        mr_mem_timeout_s: float = 30.0,
+        mr_mem_async_write: bool = False,
         mr_mem_in_process: bool | None = None,
         decision_context_config: DecisionContextConfig | None = None,
         definitions: StateDefinitionRegistry | None = None,
@@ -1049,6 +1238,9 @@ class MultiAgentRuntimePool:
         truespan_inspiration_tick_refresh_mode: str | None = None,
         truespan_inspiration_daydream_cooldown_minutes: int = 60,
         truespan_inspiration_lease_ttl_minutes: int = 30,
+        injection_config: HostInjectionConfig | None = None,
+        history_same_session_window_minutes: int = 0,
+        history_recent_window_minutes: int = 0,
     ) -> None:
         self._storage_root = Path(storage_root).resolve()
         self._storage_root.mkdir(parents=True, exist_ok=True)
@@ -1061,6 +1253,19 @@ class MultiAgentRuntimePool:
                 self._persona_by_agent.setdefault(pid, prof)
         self._mr_mem_url = mr_mem_url.strip() if mr_mem_url else None
         self._mr_mem_token_env = mr_mem_token_env
+        self._mr_mem_api_mode = mr_mem_api_mode.strip() or "legacy"
+        self._mr_mem_compile_profile = (
+            mr_mem_compile_profile.strip()
+            if mr_mem_compile_profile and mr_mem_compile_profile.strip()
+            else None
+        )
+        self._mr_mem_agents = (
+            frozenset(validate_agent_id(a) for a in mr_mem_agents)
+            if mr_mem_agents is not None
+            else None
+        )
+        self._mr_mem_timeout_s = max(1.0, float(mr_mem_timeout_s))
+        self._mr_mem_async_write = bool(mr_mem_async_write)
         if mr_mem_admin_token_env is not None:
             self._mr_mem_admin_token_env: str | None = mr_mem_admin_token_env.strip() or None
         elif os.environ.get("MR_MEM_ADMIN_TOKEN", "").strip():
@@ -1107,6 +1312,13 @@ class MultiAgentRuntimePool:
         )
         self._truespan_inspiration_lease_ttl_minutes = max(
             1, int(truespan_inspiration_lease_ttl_minutes)
+        )
+        self._injection_config = injection_config or HostInjectionConfig(profile="full")
+        self._history_same_session_window = timedelta(
+            minutes=max(0, int(history_same_session_window_minutes))
+        )
+        self._history_recent_window = timedelta(
+            minutes=max(0, int(history_recent_window_minutes))
         )
         self._lock = threading.Lock()
         self._slots: dict[str, _AgentSlot] = {}
@@ -1264,12 +1476,20 @@ class MultiAgentRuntimePool:
             )
             mr_mem: MrMemClient | None = None
             history: HistoricalContextPort | None = None
-            if self._memory_mode == "http" and self._mr_mem_url:
+            history_context = _TurnHistoryContext()
+            baseline_guidance = compute_baseline_guidance(published_persona, runtime_id=agent_id)
+            agent_uses_mr_mem = (
+                self._mr_mem_agents is None or agent_id in self._mr_mem_agents
+            )
+            if self._memory_mode == "http" and self._mr_mem_url and agent_uses_mr_mem:
                 mr_mem = MrMemClient(
                     self._mr_mem_url,
                     user_id=scoped_user_id,
                     token_env=self._mr_mem_token_env,
                     admin_token_env=self._mr_mem_admin_token_env,
+                    timeout=self._mr_mem_timeout_s,
+                    api_mode=self._mr_mem_api_mode,
+                    compile_profile=self._mr_mem_compile_profile,
                 )
                 if self._truespan_inspiration_enabled:
                     truespan_inline_engine = TrueSpanInlineMemoryEngine.from_http(
@@ -1287,11 +1507,20 @@ class MultiAgentRuntimePool:
                     )
                     history = TrueSpanCoreHistory(user_id=scoped_user_id, client=mr_mem)
                 else:
-                    history = MrMemCoreHistory(mr_mem)
+                    history = MrMemCoreHistory(
+                        mr_mem,
+                        same_session_recent_window=self._history_same_session_window,
+                        global_recent_window=self._history_recent_window,
+                        recent_context_provider=lambda: history_context.snapshot(
+                            clock=slot_clock,
+                            same_session_window=self._history_same_session_window,
+                            global_window=self._history_recent_window,
+                        ),
+                    )
                 dc_cfg = self._dc_config or _default_decision_context_config(
                     allow_mr_mem_projection=True
                 )
-            elif self._memory_mode == "in_process":
+            elif self._memory_mode == "in_process" and agent_uses_mr_mem:
                 if self._truespan_inspiration_enabled:
                     truespan_inline_engine = TrueSpanInlineMemoryEngine.from_in_process(
                         agent_dir / "truespan_v41.sqlite",
@@ -1493,6 +1722,8 @@ class MultiAgentRuntimePool:
                 memory_sync_outbox=memory_sync_outbox,
                 ticker=ticker,
                 intent_lifecycle=intent_lifecycle,
+                baseline_guidance=baseline_guidance,
+                history_context=history_context,
                 closeables=closeables,
                 truespan_inline_engine=truespan_inline_engine,
                 truespan_inspiration_worker=truespan_inspiration_worker,
@@ -1523,6 +1754,7 @@ class BeginTurnPayload(BaseModel):
     session_id: str = Field(default="default")
     message_id: str = Field(default="")
     occurred_at: datetime | None = None
+    recent_messages: list[str] = Field(default_factory=list)
 
 
 class CommitTurnPayload(BaseModel):
@@ -1704,32 +1936,35 @@ def _flush_memory_sync_outbox(
         counts = slot.memory_sync_outbox.counts()
         return {"synced": 0, "pending": counts["pending"], "dead": counts["dead"]}
     flushed = 0
-    rows = slot.memory_sync_outbox.due_pending(limit=limit, ignore_schedule=ignore_schedule)
-    for row in rows:
-        req_id = str(row["request_id"])
-        try:
-            occ_dt = datetime.fromisoformat(str(row["occurred_at"])).astimezone(UTC)
-            _write_turn_to_mr_mem(
-                slot,
-                request_id=req_id,
-                interaction_id=str(row["interaction_id"]),
-                session_id=str(row["session_id"]),
-                user_message=str(row["user_message"]),
-                assistant_prose=str(row["assistant_prose"]),
-                occurred_at=occ_dt,
-                timestamp_ms=int(row["timestamp_ms"]),
-            )
-            slot.memory_sync_outbox.mark_synced(req_id)
-            flushed += 1
-        except Exception as exc:  # noqa: BLE001 — durable retry boundary
-            slot.memory_sync_outbox.mark_attempt_failed(req_id, error=str(exc))
-            _logger.warning(
-                "MR-Mem outbox replay failed agent=%s request_id=%s: %s",
-                slot.agent_id,
-                req_id,
-                exc,
-            )
-    counts = slot.memory_sync_outbox.counts()
+    with slot._outbox_lock:
+        rows = slot.memory_sync_outbox.due_pending(
+            limit=limit, ignore_schedule=ignore_schedule
+        )
+        for row in rows:
+            req_id = str(row["request_id"])
+            try:
+                occ_dt = datetime.fromisoformat(str(row["occurred_at"])).astimezone(UTC)
+                _write_turn_to_mr_mem(
+                    slot,
+                    request_id=req_id,
+                    interaction_id=str(row["interaction_id"]),
+                    session_id=str(row["session_id"]),
+                    user_message=str(row["user_message"]),
+                    assistant_prose=str(row["assistant_prose"]),
+                    occurred_at=occ_dt,
+                    timestamp_ms=int(row["timestamp_ms"]),
+                )
+                slot.memory_sync_outbox.mark_synced(req_id)
+                flushed += 1
+            except Exception as exc:  # noqa: BLE001 — durable retry boundary
+                slot.memory_sync_outbox.mark_attempt_failed(req_id, error=str(exc))
+                _logger.warning(
+                    "MR-Mem outbox replay failed agent=%s request_id=%s: %s",
+                    slot.agent_id,
+                    req_id,
+                    exc,
+                )
+        counts = slot.memory_sync_outbox.counts()
     return {"synced": flushed, "pending": counts["pending"], "dead": counts["dead"]}
 
 
@@ -1907,6 +2142,10 @@ def create_app(
             if slot.active_handle is not None:
                 return "busy", None, None, ""
             slot.clock.set(effective_occurred_at)
+            slot.history_context.set_active(
+                payload.session_id,
+                tuple(payload.recent_messages),
+            )
             try:
                 h = slot.adapter.begin_turn(
                     message=payload.message,
@@ -1916,6 +2155,7 @@ def create_app(
                     occurred_at=effective_occurred_at,
                 )
             finally:
+                slot.history_context.clear_active()
                 slot.clock.set(None)
             if h is not None:
                 slot.active_handle = h
@@ -1954,7 +2194,13 @@ def create_app(
         if handle is None:
             raise HTTPException(status_code=503, detail="begin_turn_failed")
 
-        rendered = render_bounded_context(handle.bounded_context) or ""
+        raw_rendered = render_bounded_context(handle.bounded_context) or ""
+        rendered = project_turn_context(
+            raw_rendered,
+            config=pool._injection_config,
+            baseline_guidance=slot.baseline_guidance,
+            is_proactive=False,
+        )
         prompt_block = (
             f"{rendered}\n\n{BODY_IR_INSTRUCTION}" if rendered else BODY_IR_INSTRUCTION
         )
@@ -1969,6 +2215,7 @@ def create_app(
             "static_system_instruction": BODY_IR_INSTRUCTION,
             "static_instruction_sha256": _STATIC_INSTRUCTION_SHA256,
             "turn_context_block": rendered,
+            "raw_turn_context_block": raw_rendered,
         }
         if slot.truespan_inline_engine is not None:
             resp_body["truespan_proposal_instruction"] = proposal_instruction
@@ -2047,14 +2294,27 @@ def create_app(
                     slot.proactive_ledger.clear_pending_proactive_inspiration(
                         agent_id=slot.agent_id
                     )
+                effective_commit_at = handle.occurred_at or datetime.now(UTC)
+                effective_commit_session = handle.session_id.strip() or f"default:{slot.agent_id}"
+                if handle.user_message.strip():
+                    slot.history_context.record_committed(
+                        occurred_at=effective_commit_at,
+                        session_id=effective_commit_session,
+                        text=handle.user_message,
+                    )
                 if ir_result.prose.strip():
+                    slot.history_context.record_committed(
+                        occurred_at=effective_commit_at,
+                        session_id=effective_commit_session,
+                        text=ir_result.prose,
+                    )
                     slot.proactive_ledger.record_sent_expression(
                         expression_id=f"reply-{handle.interaction_id}",
                         prose=ir_result.prose,
                         receipt_ref=f"turn:{handle.interaction_id}",
-                        sent_at=handle.occurred_at or datetime.now(UTC),
+                        sent_at=effective_commit_at,
                     )
-                if memory_enabled:
+                if memory_enabled and not pool._mr_mem_async_write:
                     _flush_memory_sync_outbox(slot, limit=5)
                 if (
                     memory_enabled
@@ -2069,20 +2329,7 @@ def create_app(
                     request_id = f"mr-turn:{slot.agent_id}:{handle.interaction_id}"
                     memory_request_id = request_id
                     ts_ms = int(effective_at.astimezone(UTC).timestamp() * 1000)
-                    try:
-                        memory_receipts = _write_turn_to_mr_mem(
-                            slot,
-                            request_id=request_id,
-                            interaction_id=handle.interaction_id,
-                            session_id=effective_session,
-                            user_message=handle.user_message,
-                            assistant_prose=ir_result.prose,
-                            occurred_at=effective_at,
-                            timestamp_ms=ts_ms,
-                            raw_assistant_reply=payload.raw_body_response,
-                        )
-                        memory_sync_status = "synced"
-                    except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
+                    if pool._mr_mem_async_write and slot.truespan_inline_engine is None:
                         slot.memory_sync_outbox.enqueue(
                             request_id=request_id,
                             agent_id=slot.agent_id,
@@ -2092,16 +2339,44 @@ def create_app(
                             assistant_prose=ir_result.prose,
                             occurred_at=effective_at,
                             timestamp_ms=ts_ms,
-                            last_error=str(exc),
+                            last_error="async_queued",
                         )
                         memory_sync_status = "queued"
-                        _logger.warning(
-                            "MR-Mem commit queued for durable replay agent=%s "
-                            "interaction=%s: %s",
-                            slot.agent_id,
-                            handle.interaction_id,
-                            exc,
-                        )
+                        slot.trigger_async_memory_sync(limit=10)
+                    else:
+                        try:
+                            memory_receipts = _write_turn_to_mr_mem(
+                                slot,
+                                request_id=request_id,
+                                interaction_id=handle.interaction_id,
+                                session_id=effective_session,
+                                user_message=handle.user_message,
+                                assistant_prose=ir_result.prose,
+                                occurred_at=effective_at,
+                                timestamp_ms=ts_ms,
+                                raw_assistant_reply=payload.raw_body_response,
+                            )
+                            memory_sync_status = "synced"
+                        except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
+                            slot.memory_sync_outbox.enqueue(
+                                request_id=request_id,
+                                agent_id=slot.agent_id,
+                                interaction_id=handle.interaction_id,
+                                session_id=effective_session,
+                                user_message=handle.user_message,
+                                assistant_prose=ir_result.prose,
+                                occurred_at=effective_at,
+                                timestamp_ms=ts_ms,
+                                last_error=str(exc),
+                            )
+                            memory_sync_status = "queued"
+                            _logger.warning(
+                                "MR-Mem commit queued for durable replay agent=%s "
+                                "interaction=%s: %s",
+                                slot.agent_id,
+                                handle.interaction_id,
+                                exc,
+                            )
                 if (
                     memory_sync_status != "synced"
                     and stripped_proposal is not None
@@ -2358,7 +2633,13 @@ def create_app(
                     ),
                     inspiration_material_id=insp_mat_id,
                 )
-            rendered = render_bounded_context(result.bounded_context) or ""
+            raw_rendered = render_bounded_context(result.bounded_context) or ""
+            rendered = project_turn_context(
+                raw_rendered,
+                config=pool._injection_config,
+                baseline_guidance=slot.baseline_guidance,
+                is_proactive=True,
+            )
             return 200, {
                 "ok": True,
                 "agent_id": slot.agent_id,
@@ -2367,6 +2648,7 @@ def create_app(
                 "action_type": wake.action_type,
                 "status": result.status.value,
                 "turn_context_block": rendered,
+                "raw_turn_context_block": raw_rendered,
             }
 
         code, body = slot.run(_do_proactive_begin)
@@ -2892,6 +3174,28 @@ def main(argv: list[str] | None = None) -> None:
         if allowed_raw
         else None
     )
+    mem_agents_raw = os.environ.get("MR_MEM_AGENTS", "").strip()
+    mr_mem_agents = (
+        frozenset(a.strip() for a in mem_agents_raw.split(",") if a.strip())
+        if mem_agents_raw
+        else None
+    )
+    mr_mem_api_mode = os.environ.get("MR_MEM_API_MODE", "legacy").strip() or "legacy"
+    mr_mem_compile_profile = os.environ.get("MR_MEM_COMPILE_PROFILE", "").strip() or None
+    mr_mem_timeout_s = float(os.environ.get("MR_MEM_TIMEOUT_S", "30"))
+    mr_mem_async_write = os.environ.get("MR_MEM_ASYNC_WRITE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    injection_config = HostInjectionConfig.from_env(default_profile="lean")
+    history_same_session_window_minutes = int(
+        os.environ.get("MR_HISTORY_SAME_SESSION_WINDOW_MINUTES", "60")
+    )
+    history_recent_window_minutes = int(
+        os.environ.get("MR_HISTORY_RECENT_WINDOW_MINUTES", "10")
+    )
 
     pool = MultiAgentRuntimePool(
         storage_root=args.storage_root,
@@ -2900,9 +3204,17 @@ def main(argv: list[str] | None = None) -> None:
         mr_mem_url=args.mr_mem_url or None,
         mr_mem_token_env=args.mr_mem_token_env or None,
         mr_mem_admin_token_env=args.mr_mem_admin_token_env or None,
+        mr_mem_api_mode=mr_mem_api_mode,
+        mr_mem_compile_profile=mr_mem_compile_profile,
+        mr_mem_agents=mr_mem_agents,
+        mr_mem_timeout_s=mr_mem_timeout_s,
+        mr_mem_async_write=mr_mem_async_write,
         turn_ttl_s=args.turn_ttl_s,
         max_agents=args.max_agents,
         allowed_agents=allowed_agents,
+        injection_config=injection_config,
+        history_same_session_window_minutes=history_same_session_window_minutes,
+        history_recent_window_minutes=history_recent_window_minutes,
     )
     token = os.environ.get("MR_HTTP_TOKEN") or None
     admin_token = os.environ.get("MR_HTTP_ADMIN_TOKEN") or None

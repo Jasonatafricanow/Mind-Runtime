@@ -12,6 +12,7 @@ import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -26,6 +27,7 @@ from urllib.request import (
 _VALID_POLICY_PROFILES = frozenset({"production_assistant", "aml_benchmark"})
 _VALID_SEARCH_MODES = frozenset({"path_a", "baseline"})
 _VALID_READ_PROFILES = frozenset({"elastic", "aml", "compact"})
+_VALID_API_MODES = frozenset({"legacy", "truespan_v41"})
 
 
 class MrMemUnavailable(RuntimeError):
@@ -70,6 +72,8 @@ class MrMemClient:
     search_mode: str = "path_a"
     read_profile: str | None = "elastic"
     admin_token_env: str | None = None
+    api_mode: str = "legacy"
+    compile_profile: str | None = None
 
     def __post_init__(self) -> None:
         parsed = urlsplit(self.base_url)
@@ -95,6 +99,8 @@ class MrMemClient:
             raise ValueError(
                 "MR-Mem read_profile must be 'elastic', 'aml', 'compact', or None"
             )
+        if self.api_mode not in _VALID_API_MODES:
+            raise ValueError("MR-Mem api_mode must be 'legacy' or 'truespan_v41'")
 
     def _request(
         self,
@@ -138,6 +144,33 @@ class MrMemClient:
             messages: list[dict[str, Any]]) -> dict[str, Any]:
         if not request_id.strip() or not session_id.strip() or not messages:
             raise ValueError("stable request/session IDs and durable messages required")
+        if self.api_mode == "truespan_v41":
+            norm_messages: list[dict[str, Any]] = []
+            for item in messages:
+                msg = dict(item)
+                ts = msg.get("timestamp")
+                if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                    secs = float(ts) / 1000.0 if abs(float(ts)) > 1e11 else float(ts)
+                    msg["timestamp"] = datetime.fromtimestamp(secs, tz=UTC).isoformat()
+                norm_messages.append(msg)
+            payload: dict[str, Any] = {
+                "request_id": request_id,
+                "user_id": self.user_id,
+                "session_id": session_id,
+                "messages": norm_messages,
+            }
+            if self.compile_profile:
+                payload["compile_profile"] = self.compile_profile
+            result = self._request("/v1/memory/add", payload)
+            if result.get("status") not in {"committed", "duplicate_replayed"}:
+                raise MrMemUnavailable("MR-Mem TrueSpan Add returned unexpected status")
+            return {
+                "success": True,
+                "request_id": request_id,
+                "user_id": self.user_id,
+                "session_id": session_id,
+                **result,
+            }
         result = self._request("/add", {"request_id": request_id, "user_id": self.user_id,
                                       "session_id": session_id, "messages": messages})
         if (result.get("success") is not True or any(result.get(k) != v for k, v in
@@ -156,6 +189,36 @@ class MrMemClient:
         if (not query.strip() or len(query) > 4096
                 or type(top_k) is not int or not 1 <= top_k <= 100):
             raise ValueError("MR-Mem query needs 1..4096 characters and top_k in 1..100")
+        if self.api_mode == "truespan_v41":
+            ts_payload: dict[str, Any] = {
+                "user_id": self.user_id,
+                "query": query,
+                "top_k": top_k,
+            }
+            if as_of is not None:
+                if not isinstance(as_of, str) or not as_of.strip():
+                    raise ValueError("MR-Mem as_of must be a nonempty timestamp string")
+                ts_payload["as_of"] = as_of.strip()
+            result = self._request("/v1/memory/search", ts_payload)
+            raw_data = result.get("data")
+            if not isinstance(raw_data, list):
+                raise MrMemUnavailable("MR-Mem TrueSpan Search returned malformed items")
+            normalized_data: list[dict[str, Any]] = []
+            for row in raw_data:
+                if not isinstance(row, dict):
+                    raise MrMemUnavailable("MR-Mem TrueSpan Search returned malformed items")
+                raw_id = row.get("id")
+                raw_content = row.get("content") if "content" in row else row.get("text")
+                if (
+                    not isinstance(raw_id, str)
+                    or not raw_id.strip()
+                    or not isinstance(raw_content, str)
+                ):
+                    raise MrMemUnavailable("MR-Mem TrueSpan Search returned malformed items")
+                normalized_data.append({**row, "id": raw_id, "content": raw_content})
+                if len(normalized_data) >= top_k:
+                    break
+            return {**result, "data": normalized_data}
         payload: dict[str, Any] = {
             "user_id": self.user_id,
             "query": query,

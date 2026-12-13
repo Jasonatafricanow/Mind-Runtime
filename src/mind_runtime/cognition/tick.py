@@ -267,6 +267,8 @@ class CognitiveTicker:
         self._scheduler = IntentScheduler(intent_lifecycle)
         self._intent_engine = intent_engine
         self._action_policy = action_policy
+        policy_cfg = getattr(action_policy, "_config", None)
+        self._timezone_name = getattr(policy_cfg, "timezone_name", "UTC") or "UTC"
         self._policy_resources = policy_resources
         self._runtime_id = runtime_id
         self._fact_reader = fact_reader
@@ -600,7 +602,7 @@ class CognitiveTicker:
         facts.append(("time.tick_ref", interaction_id))
         # D6 temporal owner reuse: the guard chain's temporal grounding and
         # the bounded provider view consume the frozen daypart vocabulary.
-        facts.append(("time.daypart", daypart(now).value))
+        facts.append(("time.daypart", daypart(now, timezone_name=self._timezone_name).value))
         # C6B legacy gap #6 read half: derive photo cadence eligibility from
         # the host-owned settled-action counter. Read-only; a missing or
         # unreadable counter fails closed ("false") and nothing is fabricated.
