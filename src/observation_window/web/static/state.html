@@ -244,6 +244,88 @@
 .slow-spark {
   max-width: 260px;
 }
+/* Companion / outer interaction quantification visual card (read-only) */
+.iq-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  margin-bottom: 12px;
+}
+@media (max-width: 767px) {
+  .iq-kpi-grid { grid-template-columns: repeat(2, 1fr); }
+}
+.iq-kpi {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.iq-kpi-label {
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.iq-kpi-val {
+  font-size: 20px;
+  font-weight: 600;
+  font-family: var(--mono);
+  color: var(--text);
+  margin-top: 2px;
+}
+.iq-meter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+.iq-meter-track {
+  height: 10px;
+  background: var(--border-soft);
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  margin-bottom: 14px;
+}
+.iq-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3b82f6 0%, #22c55e 45%, #f59e0b 75%, #ef4444 100%);
+  transition: width 0.35s ease;
+}
+.iq-bars {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 8px;
+  align-items: end;
+  height: 82px;
+  padding-top: 10px;
+}
+.iq-bar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  height: 100%;
+  gap: 3px;
+  font-family: var(--mono);
+}
+.iq-bar-count {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.iq-bar-rect {
+  width: 100%;
+  max-width: 34px;
+  min-height: 3px;
+  border-radius: 4px 4px 0 0;
+  background: var(--accent);
+}
+.iq-bar-date {
+  font-size: 10.5px;
+  color: var(--dim);
+}
 /* Selected Moment stacks on phone; raw interaction id wraps (§14) */
 @media (max-width: 767px) {
   .selected-moment-head { flex-direction: column; align-items: flex-start; gap: 8px; }
@@ -346,6 +428,16 @@
       <div id="prev-delta-summary" style="color:var(--text-secondary);">—</div>
       <span class="mono dim" id="prev-turn-id" style="font-size:10px;" title="原始交互标识">—</span>
     </div>
+  </div>
+
+  <!-- Surface 1 Zone D: Outer Read-Only Companion / Activity Visual Card -->
+  <div class="card" id="iq-card" style="margin-top:16px; display:none;">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+      <div class="card-title" style="margin-bottom:0;">陪伴与近期互动热度</div>
+      <span class="dim" style="font-size:11.5px;">外层只读展示 · 不参与对话决策</span>
+    </div>
+    <div class="card-subtitle" style="margin-bottom:12px;">累计互动里程碑 + 近 7 天每日活跃柱状图（72h 衰减平滑热度）</div>
+    <div id="iq-body"></div>
   </div>
 
   <!-- Surface 1 Zone D: Long-term State — rendered from the binding's
@@ -922,6 +1014,56 @@ async function loadTrends() {
   }
 }
 
+async function loadInteractionQuantification() {
+  try {
+    const r = await fetch("/api/interaction-quantification", { signal: fetchAbortController.signal });
+    if (!r.ok) return;
+    const q = await r.json();
+    const card = document.getElementById("iq-card");
+    const body = document.getElementById("iq-body");
+    if (!card || !body || !q || !q.dimensions) return;
+    card.style.display = "";
+    const dims = q.dimensions;
+    const score = Number(q.recent_activity_score || 0);
+    const pct = Math.max(0, Math.min(100, Math.round(score * 1000) / 10));
+    const tier = q.activity_label_zh || q.activity_tier || "—";
+    const totalIx = Math.round(dims.total_interactions || 0);
+    const ix24 = Math.round(dims.interactions_24h || 0);
+    const activeDays = dims.active_days != null ? Math.round(dims.active_days) + " 天" : "—";
+    const compDays = dims.companion_days != null ? Math.round(dims.companion_days) + " 天" : "—";
+    const daily = Array.isArray(q.daily_counts_7d) ? q.daily_counts_7d : [];
+    const maxC = Math.max(1, ...daily.map(d => Number(d.count || 0)));
+
+    const barsHtml = daily.map(d => {
+      const c = Number(d.count || 0);
+      const h = c > 0 ? Math.max(6, Math.round((c / maxC) * 48)) : 3;
+      const label = String(d.date || "").slice(5);
+      return `<div class="iq-bar-col" title="${esc(d.date)}: ${c} 轮">
+        <div class="iq-bar-count">${c}</div>
+        <div class="iq-bar-rect" style="height:${h}px;opacity:${c > 0 ? 0.92 : 0.22}"></div>
+        <div class="iq-bar-date">${esc(label)}</div>
+      </div>`;
+    }).join("");
+
+    body.innerHTML = `
+      <div class="iq-kpi-grid">
+        <div class="iq-kpi"><div class="iq-kpi-label">相伴天数</div><div class="iq-kpi-val">${esc(compDays)}</div></div>
+        <div class="iq-kpi"><div class="iq-kpi-label">活跃天数</div><div class="iq-kpi-val">${esc(activeDays)}</div></div>
+        <div class="iq-kpi"><div class="iq-kpi-label">累计互动</div><div class="iq-kpi-val">${totalIx.toLocaleString()}</div></div>
+        <div class="iq-kpi"><div class="iq-kpi-label">近 24h</div><div class="iq-kpi-val">${ix24}</div></div>
+      </div>
+      <div class="iq-meter-row">
+        <span>近 7 天热度（${q.interaction_count || 0} 轮）</span>
+        <span class="badge-active">${esc(tier)} · ${pct.toFixed(1)}%</span>
+      </div>
+      <div class="iq-meter-track"><div class="iq-meter-fill" style="width:${pct}%"></div></div>
+      <div class="iq-bars">${barsHtml}</div>
+    `;
+  } catch (e) {
+    // Optional in standalone OW mode without host server
+  }
+}
+
 async function refreshAll() {
   if (!isPageActive || runtimeSelection.mode === "INVALID") return;
   if (fetchAbortController) {
@@ -930,6 +1072,7 @@ async function refreshAll() {
   fetchAbortController = new AbortController();
   await loadHeader();
   await loadTrends();
+  await loadInteractionQuantification();
 }
 
 function manualRefresh() {
