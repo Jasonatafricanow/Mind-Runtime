@@ -93,6 +93,7 @@ from mind_runtime.host.context_projection import (
 )
 from mind_runtime.host.interaction_quantification import (
     compute_outer_interaction_quantification,
+    load_interaction_baseline,
 )
 from mind_runtime.host.memory_sync_outbox import MemorySyncOutbox
 from mind_runtime.host.proactive_ledger import ProactiveDeliveryLedger
@@ -3062,21 +3063,33 @@ def create_app(
     ) -> dict[str, Any]:
         _check_auth(authorization, required_capability="chat", agent_id=agent_id)
         slot = _resolve_slot(agent_id)
-        snapshot = slot.run(
-            lambda: compute_outer_interaction_quantification(
+        tz_name = os.environ.get("MR_USER_TZ", "Asia/Shanghai")
+
+        def _compute() -> tuple[Any, dict[str, Any] | None]:
+            baseline = load_interaction_baseline(slot.storage_dir)
+            snap = compute_outer_interaction_quantification(
                 slot.fact_backend,
                 scope_id=slot.agent_id,
                 now=datetime.now(UTC),
                 window_days=window_days,
+                historical_baseline=baseline,
+                timezone_name=tz_name,
             )
-        )
-        return {
+            return snap, baseline
+
+        snapshot, baseline = slot.run(_compute)
+        response: dict[str, Any] = {
             "scope_id": snapshot.scope_id,
             "interaction_count": snapshot.interaction_count,
             "recent_activity_score": snapshot.recent_activity_score,
             "dimensions": dict(snapshot.dimensions),
             "observed_at": snapshot.observed_at,
         }
+        if baseline and isinstance(baseline.get("first_interaction_at"), str):
+            first_at = baseline["first_interaction_at"].strip()
+            if first_at:
+                response["first_interaction_at"] = first_at
+        return response
 
     @app.get("/ow")
     def ow_index(authorization: str | None = Header(default=None)) -> dict[str, Any]:
