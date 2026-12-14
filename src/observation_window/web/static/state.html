@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>MR 观察窗 — 状态</title>
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=20261214">
 <script src="/static/display_zh.js"></script>
 <script src="/static/runtime_scope.js"></script>
 <script src="/static/runtime_selector.js"></script>
@@ -198,28 +198,34 @@
 .chart-node.selected::before {
   box-shadow: 0 0 0 4px color-mix(in srgb, var(--node-color, var(--accent)) 16%, transparent);
 }
-/* Current-value annotation (§8): factual label near the latest point */
+/* Current-value annotation (§8): crisp pill near the latest point */
 .chart-current-label {
   position: absolute;
   font-family: var(--mono);
   font-size: 11.5px;
   font-weight: 600;
   color: var(--node-color, var(--accent));
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid color-mix(in srgb, var(--node-color, var(--accent)) 30%, transparent);
+  border-radius: 999px;
+  padding: 1px 7px;
   pointer-events: none;
   white-space: nowrap;
-  text-shadow: 0 1px 0 #fff, 0 0 4px #fff;
-  z-index: 4;
+  box-shadow: 0 1px 3px rgba(16, 24, 40, 0.08);
+  z-index: 6;
 }
-/* Sparkline endpoint dot (§11) */
-.spark-wrap { position: relative; display: block; }
+/* Sparkline endpoint dot (§11): top-referenced to match SVG Y coordinates */
+.spark-wrap { position: relative; display: block; width: 100%; height: var(--spark-height); }
 .spark-end {
   position: absolute;
   right: 0;
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--spark-color, var(--accent));
-  transform: translate(50%, 50%);
+  border: 1.5px solid #fff;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--spark-color, var(--accent)) 35%, transparent);
+  transform: translate(50%, -50%);
   pointer-events: none;
 }
 /* Chart→Moment sync feedback: one restrained 150ms fade (§6/§16) */
@@ -243,6 +249,110 @@
 }
 .slow-spark {
   max-width: 260px;
+}
+/* Companion / outer interaction quantification visual card (read-only) */
+.iq-layout {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 20px;
+  align-items: center;
+}
+@media (max-width: 860px) {
+  .iq-layout { grid-template-columns: 1fr; gap: 14px; }
+}
+.iq-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+@media (max-width: 560px) {
+  .iq-kpi-grid { grid-template-columns: repeat(2, 1fr); }
+}
+.iq-kpi {
+  background: var(--surface-soft);
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  padding: 9px 11px;
+}
+.iq-kpi-label {
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.iq-kpi-val {
+  font-size: 19px;
+  font-weight: 600;
+  font-family: var(--mono);
+  color: var(--text);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.iq-meter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+.iq-meter-track {
+  height: 9px;
+  background: var(--border-soft);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.iq-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #60A5FA 0%, #34D399 45%, #FBBF24 75%, #F87171 100%);
+  transition: width 0.35s ease;
+}
+.iq-bars-panel {
+  background: var(--surface-soft);
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  padding: 10px 14px 8px;
+}
+.iq-bars-title {
+  font-size: 11.5px;
+  color: var(--dim);
+  margin-bottom: 4px;
+  display: flex;
+  justify-content: space-between;
+}
+.iq-bars {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 8px;
+  align-items: end;
+  height: 86px;
+  padding-top: 6px;
+}
+.iq-bar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  height: 100%;
+  gap: 3px;
+  font-family: var(--mono);
+}
+.iq-bar-count {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.iq-bar-rect {
+  width: 100%;
+  max-width: 28px;
+  min-height: 3px;
+  border-radius: 5px 5px 2px 2px;
+  background: linear-gradient(180deg, #4B83F2 0%, #7BA7F7 100%);
+}
+.iq-bar-date {
+  font-size: 10px;
+  color: var(--dim);
 }
 /* Selected Moment stacks on phone; raw interaction id wraps (§14) */
 @media (max-width: 767px) {
@@ -269,27 +379,27 @@
       </div>
     </div>
     <div style="margin-left:auto; display:flex; align-items:center; gap:10px;">
-      <button id="btn-refresh" class="btn-refresh" onclick="manualRefresh()">⟳<span class="hide-narrow"> 刷新</span></button>
       <span class="conn-dot ok" id="dot" style="display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--green);"></span>
-      <span class="dim" id="status-text" style="font-size:12px;">在线</span>
-      <span class="mono dim" id="clock" style="font-size:11px; margin-left:4px;">--:--:--</span>
-      <span id="live-badge">在线</span>
+      <span id="live-badge" style="margin-left:0;">在线</span>
+      <span class="dim" id="status-text" style="display:none;">在线</span>
+      <span class="mono dim" id="clock" style="font-size:11.5px; color:var(--faint);"></span>
+      <button id="btn-refresh" class="btn-refresh" onclick="manualRefresh()">⟳<span class="hide-narrow"> 刷新</span></button>
     </div>
   </div>
 
-  <!-- Runtime Status Strip: product-facing summary, engineering IDs secondary -->
-  <div class="bundle-header-card" id="bundle-header-area">
-    <div class="runtime-main">
-      <div class="runtime-line1">
-        <span class="runtime-title">运行时</span>
+  <!-- Slim Runtime Status Strip -->
+  <div class="bundle-header-card" id="bundle-header-area" style="padding:8px 16px; margin-bottom:14px;">
+    <div class="runtime-main" style="flex-direction:row; align-items:center; gap:14px; flex-wrap:wrap;">
+      <div class="runtime-line1" style="gap:8px;">
+        <span class="runtime-title" style="font-size:13px;">运行时</span>
         <span id="hdr-mr" class="badge-inactive">—</span>
       </div>
       <div class="runtime-subline">
-        已提交轮次 <span id="stat-committed-turns" class="header-val">—</span>
-        · 最近轮次 <span id="stat-last-committed" class="header-val">—</span>
+        已提交 <span id="stat-committed-turns" class="header-val">—</span> 轮
+        · 最近交互 <span id="stat-last-committed" class="header-val">—</span>
       </div>
     </div>
-    <div class="runtime-secondary" style="margin-left:auto;" title="Runtime debug metadata">
+    <div class="runtime-secondary" id="runtime-secondary-meta" style="margin-left:auto; display:none;" title="Runtime debug metadata">
       <span>PID <span id="hdr-gw-pid">—</span></span>
       <span>运行周期 <span id="hdr-epoch">—</span></span>
       <span>本周期轮次 <span id="stat-epoch-turns">—</span></span>
@@ -297,12 +407,27 @@
     <input type="checkbox" id="toggle-debug-states" style="display:none;" />
   </div>
 
-  <!-- Surface 1 Zone A: 状态 (权威快状态卡片) -->
-  <div class="card" style="margin-bottom:16px;">
-    <div class="card-title" style="margin-bottom:0;">状态</div>
-    <div class="card-subtitle" style="margin-bottom:10px;">权威快状态 · 点击卡片聚焦轨迹</div>
+  <!-- Outer Read-Only Companion / Activity Visual Card (Hero Strip) -->
+  <div class="card" id="iq-card" style="display:none;">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+      <div>
+        <div class="card-title" style="margin-bottom:2px;">陪伴与近期互动热度</div>
+        <div class="card-subtitle" style="margin-bottom:0;">累计互动里程碑 + 近 7 天每日活跃分布（72h 衰减平滑热度）</div>
+      </div>
+      <span class="turn-id-pill">外层只读展示 · 不参与对话决策</span>
+    </div>
+    <div id="iq-body"></div>
+  </div>
+
+  <!-- Surface 1 Zone A: 实时情绪状态 (5x2 平衡快状态卡片) -->
+  <div class="card">
+    <div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:12px;">
+      <div>
+        <div class="card-title" style="margin-bottom:2px;">实时情绪快状态</div>
+        <div class="card-subtitle" style="margin-bottom:0;">权威快状态 · 点击任意卡片聚焦下方趋势轨迹 · 悬停数值可看四位精度</div>
+      </div>
+    </div>
     <div class="affect-cards-grid" id="affect-grid">
-      <!-- 4 Cards populated dynamically -->
       <div class="empty">正在加载情绪状态…</div>
     </div>
   </div>
@@ -335,17 +460,15 @@
   <!-- Surface 1 Zone C: Selected Moment -->
   <div class="selected-moment-card" id="moment-preview-card">
     <div class="selected-moment-head">
-      <div>
-        <div style="font-size:14px; font-weight:600; color:var(--text);" id="prev-turn-title">关键轮次</div>
-        <div class="mono dim" style="font-size:11px; margin-top:2px;" id="prev-turn-time">—</div>
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <div style="font-size:15px; font-weight:600; color:var(--text);" id="prev-turn-title">关键轮次</div>
+        <div class="mono dim" style="font-size:12px;" id="prev-turn-time">—</div>
+        <span class="turn-id-pill" id="prev-turn-id" title="原始交互标识">—</span>
       </div>
       <a id="prev-inspect-btn" href="/debug/causal" class="btn-action">查看因果链 →</a>
     </div>
     <div class="selected-moment-user" id="prev-user-text">用户：—</div>
-    <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; font-size:12.5px;">
-      <div id="prev-delta-summary" style="color:var(--text-secondary);">—</div>
-      <span class="mono dim" id="prev-turn-id" style="font-size:10px;" title="原始交互标识">—</span>
-    </div>
+    <div id="prev-delta-summary" class="delta-chips">—</div>
   </div>
 
   <!-- Surface 1 Zone D: Long-term State — rendered from the binding's
@@ -370,12 +493,31 @@ let fetchAbortController = null;
 // Chart mode + per-series visibility derive from and feed the same state.
 let chartMode = "focus"; // "focus" | "compare"
 
-// State surface (OW-MULTI-AGENT-BINDING-PHASE01-V1 §13): dimension
-// membership/order comes from the binding's authoritative state_surface
-// descriptor (delivered via /api/overview). This page hardcodes NO
-// dimension membership. Display goes through the central zh projection;
-// unknown canonical keys fail safe to raw.
-const DIM_PALETTE = ["#E35D63", "#C07F0A", "#2FA866", "#8067D8", "#2563EB", "#946BBD"];
+function esc(s) {
+  if (s == null) return "";
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function shortTurnId(ix) {
+  if (!ix) return "—";
+  const parts = String(ix).split(":");
+  const tail = parts[parts.length - 1];
+  return /^\d+$/.test(tail) ? `#${tail}` : String(ix).slice(-12);
+}
+
+// 10 distinct, harmonious editorial hues so all 10 fast-affect dimensions stay visually distinct
+const DIM_PALETTE = [
+  "#7B5CE0", // longing (violet)
+  "#E05A7A", // closeness_craving (rose)
+  "#0EA5A4", // curiosity (teal)
+  "#2F6FED", // sharing_urge (royal blue)
+  "#64748B", // sadness (slate)
+  "#DC4C55", // anger (crimson)
+  "#0284C7", // diligence_pressure (sky blue)
+  "#D97706", // irritation (amber)
+  "#B45309", // anxiety (ochre)
+  "#1E9E63", // excitement (emerald)
+];
 let STATE_SURFACE = { fast_dimensions: [], slow_dimensions: [] };
 let DIM_CONFIG = {};
 let compareVisible = new Set();
@@ -399,6 +541,11 @@ function applyStateSurface(surface) {
 }
 
 function formatDelta(delta) {
+  if (typeof delta !== 'number' || Math.abs(delta) < 5e-4) return '—';
+  return (delta > 0 ? '+' : '') + delta.toFixed(2);
+}
+
+function formatDeltaPrecise(delta) {
   if (typeof delta !== 'number' || Math.abs(delta) < 1e-9) return '0.0000';
   return (delta > 0 ? '+' : '') + delta.toFixed(4);
 }
@@ -420,25 +567,27 @@ function turnOffsetLabel(idx) {
 }
 
 function renderSparklineSvg(values, color) {
-  // Micro visualization: full-width, fixed 38px envelope, thin line, no axis/grid.
-  const w = 100, h = 38, pad = 3;
+  // Micro visualization: full-width, fixed 32px envelope, smooth hairline + soft fill.
+  const w = 100, h = 32, pad = 4;
   if (!values || values.length < 2) {
     return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" class="sparkline-box"><line x1="0" y1="${h / 2}" x2="${w}" y2="${h / 2}" stroke="#D1D5DB" stroke-width="1" stroke-dasharray="3,3" vector-effect="non-scaling-stroke"/></svg>`;
   }
   const min = 0.0, max = 1.0;
-  const pts = values.map((v, i) => {
+  const coords = values.map((v, i) => {
     const x = (i / (values.length - 1)) * w;
     const y = h - pad - (Math.max(0, Math.min(1, v)) / (max - min)) * (h - pad * 2);
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
+    return [x, y];
   });
-  const lastY = parseFloat(pts[pts.length - 1].split(",")[1]);
-  // Straight line segments only; subtle current endpoint dot (§11)
+  const pts = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`);
+  const lastY = coords[coords.length - 1][1];
   const pathD = "M " + pts.join(" L ");
+  const areaD = `${pathD} L ${w},${h} L 0,${h} Z`;
   return `<span class="spark-wrap">
     <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" class="sparkline-box">
-      <path d="${pathD}" fill="none" stroke="${color}" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="${areaD}" fill="${color}" fill-opacity="0.09" stroke="none"/>
+      <path d="${pathD}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/>
     </svg>
-    <span class="spark-end" style="--spark-color:${color}; bottom:${(lastY / h * 100).toFixed(1)}%;"></span>
+    <span class="spark-end" style="--spark-color:${color}; top:${(lastY / h * 100).toFixed(1)}%;"></span>
   </span>`;
 }
 
@@ -462,25 +611,25 @@ function renderAffectCards(dimensions) {
     const d = (dimensions && dimensions[dimKey]) || emptyDim;
     const isSelected = (dimKey === selectedDim);
     const originCls = getOriginClass(d.origin);
-    const hasDelta = Math.abs(d.last_delta) > 1e-9;
-    const deltaHtml = hasDelta
-      ? `<span style="color:${d.last_delta > 0 ? 'var(--green)' : 'var(--red)'}; font-weight:600;">${d.last_delta > 0 ? '↑' : '↓'} ${d.formatted_delta}</span>`
-      : `<span style="color:var(--faint);">0.0000</span>`;
+    const valNum = typeof d.current_value === "number" ? d.current_value : parseFloat(d.formatted_value) || 0;
+    const shortVal = valNum.toFixed(2);
+    const hasDelta = Math.abs(d.last_delta) >= 5e-4;
+    const deltaCls = !hasDelta ? "flat" : (d.last_delta > 0 ? "up" : "down");
+    const deltaText = !hasDelta ? "平稳" : `${d.last_delta > 0 ? "↑" : "↓"} ${Math.abs(d.last_delta).toFixed(2)}`;
     const sparklineSvg = renderSparklineSvg(d.sparkline, cfg.color);
 
     html += `
-      <div class="affect-card ${isSelected ? 'selected' : ''}" role="button" tabindex="0"
+      <div class="affect-card ${isSelected ? 'selected' : ''}" style="--card-accent:${cfg.color};" role="button" tabindex="0"
         aria-pressed="${isSelected}" aria-label="${cfg.label} current ${d.formatted_value}"
         onclick="selectDimension('${dimKey}')"
         onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectDimension('${dimKey}');}">
         <div class="affect-card-head">
-          <span class="affect-card-title">${cfg.label}</span>
+          <span class="affect-card-title"><span class="affect-card-dot" style="background:${cfg.color};"></span>${cfg.label}</span>
           <span class="origin-badge ${originCls}" title="${d.origin}">${OWDisplay.displayOrigin(d.origin)}</span>
         </div>
-        <div class="affect-card-val" style="color:${cfg.color};">${d.formatted_value}</div>
-        <div class="affect-card-meta">
-          <span style="color:var(--faint); font-size:11px;">Δ</span>
-          ${deltaHtml}
+        <div class="affect-card-nums">
+          <div class="affect-card-val" title="精确值：${d.formatted_value}">${shortVal}</div>
+          <span class="affect-card-delta ${deltaCls}" title="精确变化：${formatDeltaPrecise(d.last_delta)}">${deltaText}</span>
         </div>
         ${sparklineSvg}
       </div>
@@ -598,16 +747,16 @@ function renderChart(points) {
     ? Object.keys(DIM_CONFIG).filter(k => compareVisible.has(k))
     : [selectedDim];
 
-  // Factual summary for the focused dimension (§9): deterministic values only
+  // Factual summary for the focused dimension (§9): clean 2-decimal view
   if (chartMode === 'focus' && points[n - 1].values && points[n - 1].values[selectedDim] !== undefined) {
     const series = points.map(p => (p.values && p.values[selectedDim] !== undefined) ? p.values[selectedDim] : 0);
     const cur = series[series.length - 1];
     const lastD = points[n - 1].deltas ? (points[n - 1].deltas[selectedDim] || 0) : 0;
     const sMin = Math.min(...series), sMax = Math.max(...series);
     factsEl.innerHTML =
-      `当前 <b>${cur.toFixed(4)}</b>` +
-      `<span>最近变化 <b>${formatDelta(lastD)}</b></span>` +
-      `<span>范围 <b>${sMin.toFixed(4)}–${sMax.toFixed(4)}</b></span>`;
+      `当前 <b title="${cur.toFixed(4)}">${cur.toFixed(2)}</b>` +
+      `<span>变化 <b title="${formatDeltaPrecise(lastD)}">${formatDelta(lastD)}</b></span>` +
+      `<span>区间 <b>${sMin.toFixed(2)}–${sMax.toFixed(2)}</b></span>`;
     factsEl.style.display = "";
   } else {
     factsEl.style.display = "none";
@@ -630,13 +779,19 @@ function renderChart(points) {
       linePts.push({ x: xv(idx, n), y: yv(val), val, pt, idx, dimKey });
     });
 
-    // Straight line segments only; quiet series are slightly de-emphasized (§3)
+    // Straight line segments + subtle translucent fill in focus mode
     if (linePts.length > 1) {
       const d = "M " + linePts.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" L ");
+      if (chartMode === 'focus') {
+        const firstX = linePts[0].x.toFixed(1);
+        const lastX = linePts[linePts.length - 1].x.toFixed(1);
+        const baseY = (VB_H - padB).toFixed(1);
+        svgContent += `<path d="${d} L ${lastX},${baseY} L ${firstX},${baseY} Z" fill="${color}" fill-opacity="0.08" stroke="none"/>`;
+      }
       svgContent += `<path d="${d}" fill="none" stroke="${color}"
-        stroke-width="${emphasized ? 2 : 1.75}" vector-effect="non-scaling-stroke"
+        stroke-width="${emphasized ? 2.2 : 1.6}" vector-effect="non-scaling-stroke"
         stroke-linejoin="round" stroke-linecap="round"
-        style="opacity:${emphasized ? 1 : 0.4}; transition: opacity 0.15s;"/>`;
+        style="opacity:${emphasized ? 1 : 0.35}; transition: opacity 0.15s;"/>`;
     }
 
     // Point markers as fixed-size HTML nodes; hover tooltip + click select (§4/§5)
@@ -654,12 +809,12 @@ function renderChart(points) {
           onclick="selectTurnPoint(${p.idx})"></div>`;
     });
 
-    // Current-value annotation at the latest point, Focus mode only (§8)
+    // Current-value pill clearly offset from T0 node
     if (chartMode === 'focus' && dimKey === selectedDim && linePts.length > 0) {
       const last = linePts[linePts.length - 1];
       const lx = pct(last.x, VB_W), ly = pct(last.y, VB_H);
-      const transform = ly < 16 ? "translate(-50%, 40%)" : (lx > 88 ? "translate(-118%, -55%)" : "translate(-50%, -130%)");
-      overlayHtml += `<span class="chart-current-label" style="left:${lx.toFixed(2)}%; top:${ly.toFixed(2)}%; transform:${transform}; --node-color:${color};">${last.val.toFixed(4)}</span>`;
+      const transform = ly < 22 ? "translate(-124%, 45%)" : "translate(-124%, -135%)";
+      overlayHtml += `<span class="chart-current-label" style="left:${lx.toFixed(2)}%; top:${ly.toFixed(2)}%; transform:${transform}; --node-color:${color};">${last.val.toFixed(2)}</span>`;
     }
   });
 
@@ -738,25 +893,28 @@ function updateMomentPreview(pt) {
 
   const deltaEl = document.getElementById("prev-delta-summary");
   const changes = Object.entries(pt.deltas || {})
-    .filter(([_, diff]) => Math.abs(diff) > 1e-9);
+    .filter(([_, diff]) => Math.abs(diff) >= 5e-4);
   if (changes.length === 0) {
-    deltaEl.innerHTML = '<span style="color:var(--faint);">本轮无状态变化</span>';
+    deltaEl.innerHTML = '<span style="color:var(--faint); font-size:12.5px;">本轮情绪平稳，无明显波动</span>';
   } else {
     deltaEl.innerHTML = changes.map(([dim, diff]) => {
       const cfg = DIM_CONFIG[dim] || { label: OWDisplay.shortDimension(dim), color: 'var(--accent)' };
       const after = (pt.values && pt.values[dim] !== undefined) ? pt.values[dim] : null;
       const before = (after !== null && typeof diff === 'number') ? after - diff : null;
-      const fmt = (v) => (v === null || v === undefined) ? '—' : v.toFixed(4);
+      const fmt = (v) => (v === null || v === undefined) ? '—' : v.toFixed(2);
       const origin = (pt.origins && pt.origins[dim]) || 'UNAVAILABLE';
-      const originCls = getOriginClass(origin);
-      return `<span style="font-weight:600; color:${cfg.color};">${cfg.label}</span>
-        <span class="mono" style="margin:0 4px;">${fmt(before)} → ${fmt(after)}</span>
-        <span style="color:${diff > 0 ? 'var(--green)' : 'var(--red)'}; font-weight:600;">${formatDelta(diff)}</span>
-        <span class="origin-badge ${originCls}" style="margin-left:6px;" title="${origin}">${OWDisplay.displayOrigin(origin)}</span>`;
-    }).join('<span style="margin-left:16px;"></span>');
+      const diffColor = diff > 0 ? 'var(--green)' : 'var(--accent)';
+      return `<span class="delta-chip" title="${cfg.label}：${before !== null ? before.toFixed(4) : '—'} → ${after !== null ? after.toFixed(4) : '—'} (${formatDeltaPrecise(diff)}) · ${OWDisplay.displayOrigin(origin)}">
+        <span class="delta-chip-dot" style="background:${cfg.color};"></span>
+        <span class="delta-chip-name">${cfg.label}</span>
+        <span class="delta-chip-num">${fmt(before)} → ${fmt(after)}</span>
+        <span class="delta-chip-diff" style="color:${diffColor};">${formatDelta(diff)}</span>
+      </span>`;
+    }).join('');
   }
-  // Raw interaction reference stays secondary/meta (§12)
-  document.getElementById("prev-turn-id").textContent = ix;
+  const idEl = document.getElementById("prev-turn-id");
+  idEl.textContent = shortTurnId(ix);
+  idEl.title = ix || "原始交互标识";
   document.getElementById("prev-inspect-btn").href = OWRuntimeScope.withRuntime(`/debug/causal?turn_id=${encodeURIComponent(ix)}`, runtimeSelection);
 }
 
@@ -871,6 +1029,10 @@ async function loadHeader() {
     mrBadge.textContent = h.mr_status === "ACTIVE" ? "运行中" : (h.mr_status || "UNKNOWN");
     mrBadge.className = h.mr_status === "ACTIVE" ? "badge-active" : "badge-inactive";
     document.getElementById("hdr-epoch").textContent = h.epoch_id || "—";
+    const secMeta = document.getElementById("runtime-secondary-meta");
+    if (secMeta) {
+      secMeta.style.display = (h.gateway_pid || h.epoch_id) ? "flex" : "none";
+    }
 
     document.getElementById("stat-epoch-turns").textContent = s.current_epoch_turns !== undefined ? s.current_epoch_turns : "—";
     document.getElementById("stat-committed-turns").textContent = s.persisted_committed_turns !== undefined ? s.persisted_committed_turns : "—";
@@ -922,14 +1084,73 @@ async function loadTrends() {
   }
 }
 
+async function loadInteractionQuantification() {
+  try {
+    const r = await fetch("/api/interaction-quantification", { signal: fetchAbortController.signal });
+    if (!r.ok) return;
+    const q = await r.json();
+    const card = document.getElementById("iq-card");
+    const body = document.getElementById("iq-body");
+    if (!card || !body || !q || !q.dimensions) return;
+    card.style.display = "";
+    const dims = q.dimensions;
+    const score = Number(q.recent_activity_score || 0);
+    const pct = Math.max(0, Math.min(100, Math.round(score * 1000) / 10));
+    const tier = q.activity_label_zh || q.activity_tier || "—";
+    const totalIx = Math.round(dims.total_interactions || 0);
+    const ix24 = Math.round(dims.interactions_24h || 0);
+    const activeDays = dims.active_days != null ? Math.round(dims.active_days) + " 天" : "—";
+    const compDays = dims.companion_days != null ? Math.round(dims.companion_days) + " 天" : "—";
+    const daily = Array.isArray(q.daily_counts_7d) ? q.daily_counts_7d : [];
+    const maxC = Math.max(1, ...daily.map(d => Number(d.count || 0)));
+
+    const barsHtml = daily.map(d => {
+      const c = Number(d.count || 0);
+      const h = c > 0 ? Math.max(6, Math.round((c / maxC) * 48)) : 3;
+      const label = String(d.date || "").slice(5);
+      return `<div class="iq-bar-col" title="${esc(d.date)}: ${c} 轮">
+        <div class="iq-bar-count">${c}</div>
+        <div class="iq-bar-rect" style="height:${h}px;opacity:${c > 0 ? 0.92 : 0.22}"></div>
+        <div class="iq-bar-date">${esc(label)}</div>
+      </div>`;
+    }).join("");
+
+    body.innerHTML = `
+      <div class="iq-layout">
+        <div>
+          <div class="iq-kpi-grid">
+            <div class="iq-kpi"><div class="iq-kpi-label">相伴天数</div><div class="iq-kpi-val">${esc(compDays)}</div></div>
+            <div class="iq-kpi"><div class="iq-kpi-label">活跃天数</div><div class="iq-kpi-val">${esc(activeDays)}</div></div>
+            <div class="iq-kpi"><div class="iq-kpi-label">累计互动</div><div class="iq-kpi-val">${totalIx.toLocaleString()}</div></div>
+            <div class="iq-kpi"><div class="iq-kpi-label">近 24h</div><div class="iq-kpi-val">${ix24}</div></div>
+          </div>
+          <div class="iq-meter-row">
+            <span>近 7 天热度（${q.interaction_count || 0} 轮）</span>
+            <span class="badge-active">${esc(tier)} · ${pct.toFixed(1)}%</span>
+          </div>
+          <div class="iq-meter-track"><div class="iq-meter-fill" style="width:${pct}%"></div></div>
+        </div>
+        <div class="iq-bars-panel">
+          <div class="iq-bars-title"><span>近 7 天每日轮数</span><span>单位：轮</span></div>
+          <div class="iq-bars">${barsHtml}</div>
+        </div>
+      </div>
+    `;
+  } catch (e) {
+    // Optional in standalone OW mode without host server
+  }
+}
+
 async function refreshAll() {
   if (!isPageActive || runtimeSelection.mode === "INVALID") return;
   if (fetchAbortController) {
     fetchAbortController.abort();
   }
   fetchAbortController = new AbortController();
-  await loadHeader();
-  await loadTrends();
+  await Promise.all([
+    loadHeader().then(() => loadTrends()),
+    loadInteractionQuantification(),
+  ]);
 }
 
 function manualRefresh() {
@@ -951,11 +1172,15 @@ function stopPolling() {
   }
 }
 
-// Clock tick
-setInterval(() => {
+// Local clock tick (immediate, no --:--:-- flash)
+function updateClock() {
+  const el = document.getElementById("clock");
+  if (!el) return;
   const d = new Date();
-  document.getElementById("clock").textContent = d.toISOString().slice(11, 19);
-}, 1000);
+  el.textContent = d.toTimeString().slice(0, 5);
+}
+updateClock();
+setInterval(updateClock, 15000);
 
 // Page lifecycle hygiene
 window.addEventListener("pagehide", () => {
@@ -968,7 +1193,8 @@ window.addEventListener("beforeunload", () => {
   stopPolling();
   if (fetchAbortController) fetchAbortController.abort();
 });
-window.addEventListener("pageshow", () => {
+window.addEventListener("pageshow", (e) => {
+  if (!e.persisted) return;
   isPageActive = true;
   if (runtimeSelection.mode !== "INVALID") {
     refreshAll();
