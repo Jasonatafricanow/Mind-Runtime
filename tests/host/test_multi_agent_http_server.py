@@ -1525,5 +1525,11 @@ def test_intimate_pulse_updates_affect_and_ow_without_leaking_to_memory(
         )
         assert abrupt.status_code == 200
         assert abrupt.json()["intensity"] == "low"
+
+        # OW static asset serving via _forward_to_ow_app must not deadlock Starlette FileResponse
+        css = client.get("/ow/xiyue/static/style.css?v=20261214")
+        assert css.status_code == 200
+        assert "text/css" in css.headers["content-type"]
+        assert len(css.text) > 500
     finally:
         pool.close()

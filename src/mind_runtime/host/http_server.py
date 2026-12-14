@@ -25,6 +25,7 @@ Isolation & safety guarantees:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import hmac
 import json
@@ -1139,8 +1140,16 @@ async def _forward_to_ow_app(
     raw_headers: list[tuple[bytes, bytes]] = []
     body_chunks: list[bytes] = []
 
+    received = False
+    done_event = asyncio.Event()
+
     async def _receive() -> MutableMapping[str, Any]:
-        return {"type": "http.request", "body": b"", "more_body": False}
+        nonlocal received
+        if not received:
+            received = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await done_event.wait()
+        return {"type": "http.disconnect"}
 
     async def _send(message: MutableMapping[str, Any]) -> None:
         nonlocal status_code, raw_headers
@@ -1151,8 +1160,13 @@ async def _forward_to_ow_app(
             chunk = message.get("body", b"")
             if chunk:
                 body_chunks.append(bytes(chunk))
+            if not message.get("more_body", False):
+                done_event.set()
 
-    await ow_app(sub_scope, _receive, _send)
+    try:
+        await ow_app(sub_scope, _receive, _send)
+    finally:
+        done_event.set()
     body = b"".join(body_chunks)
 
     content_type = ""
