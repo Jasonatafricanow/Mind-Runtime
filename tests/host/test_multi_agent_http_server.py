@@ -1458,3 +1458,72 @@ def test_anger_cooling_off_suppresses_proactive_wake_in_ticks(tmp_path: Path) ->
         assert tick["wake"] is None
     finally:
         pool.close()
+
+
+def test_intimate_pulse_updates_affect_and_ow_without_leaking_to_memory(
+    tmp_path: Path,
+) -> None:
+    """POST /v1/agents/{id}/intimate-pulse drives affect + FactBackend without MR-Mem leak."""
+    from mind_runtime.expression.renderer import DeterministicContextRenderer
+
+    pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", default_user_id="jason")
+    try:
+        client = TestClient(create_app(pool))
+        pulse = client.post(
+            "/v1/agents/xiyue/intimate-pulse",
+            json={
+                "intensity": "high",
+                "tone": "warm_tender",
+                "turns": 8,
+                "duration_min": 18,
+                "afterglow_note": "刚才那段独处很粘人，心里还暖着。",
+                "occurred_at": "2026-12-14T15:00:00+00:00",
+            },
+        )
+        assert pulse.status_code == 200
+        body = pulse.json()
+        assert body["ok"] is True
+        assert body["applied"] is True
+        assert body["memory_sync_status"] == "isolated_skipped"
+        assert body["affect_deltas"]["agent.affect.closeness_craving"] > 0
+        assert body["affect_deltas"]["agent.affect.excitement"] > 0
+        assert body["affect_deltas"]["agent.affect.longing"] < 0
+
+        # Interaction quantification reflects the sanitized session count
+        quant = client.get("/v1/agents/xiyue/interaction-quantification").json()
+        assert quant["interaction_count"] >= 1
+        assert quant["dimensions"]["total_interactions"] >= 1
+
+        # Next main turn receives the warm mood shift but NEVER receives intimate prose in [HISTORY]
+        b_next = client.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "喝口水歇会儿",
+                "occurred_at": "2026-12-14T15:05:00+00:00",
+            },
+        ).json()
+        ctx = b_next["turn_context_block"]
+        assert "刚才那段独处很粘人" not in ctx
+        assert "[私密陪伴" not in ctx
+        assert "[MOOD_TONE]" in ctx
+        assert DeterministicContextRenderer.verify_provider_information_isolation(ctx) is True
+        client.post(
+            "/v1/turns/abort",
+            json={"agent_id": "xiyue", "interaction_id": b_next["interaction_id"]},
+        )
+
+        # abrupt_stop downgrades effective intensity to low
+        abrupt = client.post(
+            "/v1/agents/xiyue/intimate-pulse",
+            json={
+                "intensity": "high",
+                "tone": "abrupt_stop",
+                "turns": 2,
+                "occurred_at": "2026-12-14T15:10:00+00:00",
+            },
+        )
+        assert abrupt.status_code == 200
+        assert abrupt.json()["intensity"] == "low"
+    finally:
+        pool.close()

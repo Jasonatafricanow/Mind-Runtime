@@ -1911,6 +1911,29 @@ class ReflectionPayload(BaseModel):
     occurred_at: datetime | None = None
 
 
+class IntimatePulsePayload(BaseModel):
+    """Sanitized emotional-density pulse from the isolated intimate specialist (O13-safe)."""
+
+    intensity: Literal["low", "medium", "high"] = "medium"
+    tone: Literal[
+        "warm_tender", "passionate", "playful", "afterglow", "abrupt_stop"
+    ] = "warm_tender"
+    turns: int = Field(default=1, ge=1, le=500)
+    duration_min: int = Field(default=0, ge=0, le=600)
+    afterglow_note: str = Field(default="", max_length=240)
+    occurred_at: datetime | None = None
+
+
+_INTIMATE_TONE_LABELS: dict[str, str] = {
+    "warm_tender": "温存余韵",
+    "passionate": "热烈亲近",
+    "playful": "轻松打趣",
+    "afterglow": "余韵绵长",
+    "abrupt_stop": "中途收尾",
+}
+_INTIMATE_TAG_RE = re.compile(r"<[^>]{1,80}>")
+
+
 def _write_turn_to_mr_mem(
     slot: _AgentSlot,
     *,
@@ -3216,6 +3239,120 @@ def create_app(
             }
 
         return slot.run(_do_reflect)
+
+    @app.post("/v1/agents/{agent_id}/intimate-pulse")
+    def record_intimate_pulse(
+        agent_id: str,
+        payload: IntimatePulsePayload,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Record a sanitized emotional-density pulse from the isolated intimate route.
+
+        Drives canonical fast-affect dynamics and records a sanitized interaction in
+        FactBackend (visible in OW metrics/moments), while strictly bypassing
+        history_context, proactive_ledger, and MR-Mem persistence (O13 isolation).
+        """
+        _check_auth(authorization, required_capability="chat", agent_id=agent_id)
+        slot = _resolve_slot(agent_id)
+        effective_at = (
+            _require_aware_utc(payload.occurred_at, "occurred_at")
+            if payload.occurred_at is not None
+            else datetime.now(UTC)
+        )
+        tone_label = _INTIMATE_TONE_LABELS.get(payload.tone, "温存余韵")
+        effective_intensity: Literal["low", "medium", "high"] = (
+            "low" if payload.tone == "abrupt_stop" else payload.intensity
+        )
+        marker = (
+            f"[私密陪伴 · 情感浓度:{effective_intensity} · "
+            f"{tone_label} · {payload.turns}轮]"
+        )
+        fallback_prose = f"刚才结束了一段私密陪伴（{tone_label}），心里还留着余温。"
+        clean_note = _INTIMATE_TAG_RE.sub("", payload.afterglow_note or "")
+        clean_note = " ".join(clean_note.split()).strip()[:180]
+        prose = clean_note or fallback_prose
+        ir_json = json.dumps(
+            {
+                "schema_version": "semantic_ir_v1",
+                "units": [
+                    {
+                        "quote": marker,
+                        "kind": "interpersonal",
+                        "status": "settled",
+                        "durable": False,
+                        "summary": marker,
+                        "relational_signal": {
+                            "polarity": "warm",
+                            "intensity": effective_intensity,
+                            "facet": "closeness",
+                        },
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+
+        def _do_pulse() -> dict[str, Any]:
+            slot.expire_stale_handle_locked()
+            if slot.active_handle is not None:
+                return {
+                    "ok": False,
+                    "agent_id": slot.agent_id,
+                    "reason": "agent_turn_in_progress",
+                    "applied": False,
+                    "affect_deltas": {},
+                    "memory_sync_status": "isolated_skipped",
+                }
+            slot.clock.set(effective_at)
+            handle: MrTurnHandle | None = None
+            committed = False
+            try:
+                handle = slot.adapter.begin_turn(
+                    message=marker,
+                    channel="intimate_specialist",
+                    session_id=f"intimate:{slot.agent_id}",
+                    message_id=f"intimate-{uuid.uuid4().hex[:12]}",
+                    occurred_at=effective_at,
+                )
+                if handle is None:
+                    return {
+                        "ok": False,
+                        "agent_id": slot.agent_id,
+                        "reason": "begin_pulse_failed",
+                        "applied": False,
+                        "affect_deltas": {},
+                        "memory_sync_status": "isolated_skipped",
+                    }
+                ir_result = slot.adapter.apply_body_semantic_ir(
+                    handle,
+                    f"{prose}\n<mr_ir>{ir_json}</mr_ir>",
+                    occurred_at=effective_at,
+                )
+                guard_ok = slot.adapter.guard_turn_prose(handle, ir_result.prose)
+                if not guard_ok and ir_result.prose != fallback_prose:
+                    slot.adapter.guard_turn_prose(handle, fallback_prose)
+                committed = slot.adapter.commit_turn(handle)
+                if not committed:
+                    slot.adapter.abort_turn(handle, reason="intimate_pulse_commit_failed")
+                return {
+                    "ok": committed,
+                    "agent_id": slot.agent_id,
+                    "interaction_id": handle.interaction_id,
+                    "intensity": effective_intensity,
+                    "tone": payload.tone,
+                    "applied": ir_result.applied,
+                    "affect_deltas": dict(ir_result.affect_deltas),
+                    "memory_sync_status": "isolated_skipped",
+                }
+            finally:
+                if handle is not None and not committed:
+                    try:
+                        slot.adapter.abort_turn(handle, reason="intimate_pulse_error")
+                    except Exception:  # noqa: BLE001
+                        pass
+                slot.clock.set(None)
+
+        return slot.run(_do_pulse)
 
     @app.get("/v1/agents/{agent_id}/interaction-quantification")
     def get_interaction_quantification(
