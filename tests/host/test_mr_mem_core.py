@@ -246,3 +246,161 @@ def test_admin_token_env_used_for_purge_and_flush_with_fallback(raw_service, mon
         client.purge(session_id="s-1")
     with pytest.raises(ValueError, match="admin authentication"):
         MrMemClient(origin, "u1", admin_token_env="MR_MEM_ADMIN_TOK")
+
+
+def test_truespan_search_ranks_by_z_score_preserves_dag_and_restores_chronology(raw_service):
+    origin, _, reply = raw_service
+    client = MrMemClient(origin, "jason:xiyue", api_mode="truespan_v41")
+
+    # Chronological TrueSpan response where early low-z June blocks precede high-z Dec hits
+    reply["body"] = json.dumps(
+        {
+            "engine_mode": "truespan_v41",
+            "abstained": False,
+            "summaries": [
+                {
+                    "global_id": "N10",
+                    "session_id": "s1",
+                    "text": "6月低相关早期记录",
+                    "timestamp": "2026-06-05T10:00:00Z",
+                    "z_score": 3.1,
+                    "updated_by": [],
+                    "conflict_with": [],
+                },
+                {
+                    "global_id": "N11",
+                    "session_id": "s1",
+                    "text": "6月另一条噪音记录",
+                    "timestamp": "2026-06-06T10:00:00Z",
+                    "z_score": 3.4,
+                    "updated_by": [],
+                    "conflict_with": [],
+                },
+                {
+                    "global_id": "N1205",
+                    "session_id": "s2",
+                    "text": "MR 慢状态与快状态早期拆解前置设定",
+                    "timestamp": "2026-10-12T10:00:00Z",
+                    "z_score": 1.87,  # low standalone z, but DAG ancestor of N2676!
+                    "updated_by": ["N2676"],
+                    "conflict_with": [],
+                },
+                {
+                    "global_id": "N2676",
+                    "session_id": "s3",
+                    "text": "MR 慢状态与快状态后来调整了衰减与情感浓度曲线",
+                    "timestamp": "2026-12-13T10:00:00Z",
+                    "z_score": 9.65,
+                    "updated_by": [],
+                    "conflict_with": [],
+                },
+                {
+                    "global_id": "N2700",
+                    "session_id": "s4",
+                    "text": "最新 MR 慢状态复盘",
+                    "timestamp": "2026-12-14T10:00:00Z",
+                    "z_score": 6.80,
+                    "updated_by": [],
+                    "conflict_with": [],
+                },
+            ],
+            "spans": [],
+            "data": [],
+        }
+    ).encode("utf-8")
+
+    res = client.search("MR的慢状态和快状态后来怎么调整了", top_k=3)
+    ids = [row["id"] for row in res["data"]]
+    # Picks N2676 (z=9.65) + DAG ancestor N1205 (z=1.87) + N2700 (z=6.80), chronologically
+    assert ids == ["sb:N1205", "sb:N2676", "sb:N2700"]
+
+    # Abstained TrueSpan response returns empty data cleanly
+    reply["body"] = json.dumps(
+        {
+            "engine_mode": "truespan_v41",
+            "abstained": True,
+            "summaries": [],
+            "spans": [],
+            "data": [],
+        }
+    ).encode("utf-8")
+    abstained = client.search("火星殖民 量子超导", top_k=5)
+    assert abstained["data"] == []
+
+    # Recency cue boosts recent food record for "昨天晚上吃了什么"
+    reply["body"] = json.dumps(
+        {
+            "engine_mode": "truespan_v41",
+            "abstained": False,
+            "summaries": [
+                {
+                    "global_id": "N1664",
+                    "session_id": "s1",
+                    "text": "9月吃过的一顿晚饭",
+                    "timestamp": "2026-09-10T12:00:00Z",
+                    "z_score": 6.2,
+                    "updated_by": [],
+                    "conflict_with": [],
+                },
+                {
+                    "global_id": "N2692",
+                    "session_id": "s2",
+                    "text": "晚餐吃了咖喱五花肉土豆饭和菠菜炒蛋",
+                    "timestamp": "2026-12-14T15:55:00Z",
+                    "z_score": 4.8,
+                    "updated_by": [],
+                    "conflict_with": [],
+                },
+            ],
+            "spans": [],
+            "data": [],
+        }
+    ).encode("utf-8")
+    recency = client.search("昨天晚上吃了什么", top_k=1)
+    assert [row["id"] for row in recency["data"]] == ["sb:N2692"]
+
+    # Causal episode chains via `after` and `continued_by` are preserved intact
+    reply["body"] = json.dumps(
+        {
+            "engine_mode": "truespan_v41",
+            "abstained": False,
+            "summaries": [
+                {
+                    "global_id": "N100",
+                    "session_id": "s1",
+                    "text": "上集：先确定了整体方案",
+                    "timestamp": "2026-11-01T10:00:00Z",
+                    "z_score": 2.1,
+                    "continued_by": ["N101"],
+                },
+                {
+                    "global_id": "N101",
+                    "session_id": "s1",
+                    "text": "中集：上线压测命中锚点",
+                    "timestamp": "2026-11-02T10:00:00Z",
+                    "z_score": 9.8,
+                    "after": ["N100"],
+                    "continued_by": ["N102"],
+                },
+                {
+                    "global_id": "N102",
+                    "session_id": "s1",
+                    "text": "下集：最终回滚与二次修复结果",
+                    "timestamp": "2026-11-03T10:00:00Z",
+                    "z_score": 2.3,
+                    "after": ["N101"],
+                },
+                {
+                    "global_id": "N200",
+                    "session_id": "s2",
+                    "text": "无关的高分单点干扰",
+                    "timestamp": "2026-11-05T10:00:00Z",
+                    "z_score": 6.5,
+                },
+            ],
+            "spans": [],
+            "data": [],
+        }
+    ).encode("utf-8")
+    chain_res = client.search("压测方案后续", top_k=3)
+    assert [row["id"] for row in chain_res["data"]] == ["sb:N100", "sb:N101", "sb:N102"]

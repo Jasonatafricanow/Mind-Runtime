@@ -1178,3 +1178,358 @@ def test_v031_merge_seam_truespan_v41_persona_v2_silent_gate_and_restart_stub(
         pool2.close()
         server.shutdown()
         server.server_close()
+
+
+def test_outer_interaction_quantification_historical_baseline_merges_without_double_counting(
+    tmp_path: Path,
+) -> None:
+    """Historical baseline merges cumulative stats read-only without affecting 7d decay."""
+    from datetime import UTC, datetime
+
+    from mind_runtime.contracts import Interaction, InteractionStatus, Scope, ScopeDomain
+    from mind_runtime.facts.persistence import SqliteFactBackend
+    from mind_runtime.host.interaction_quantification import (
+        compute_outer_interaction_quantification,
+    )
+
+    backend = SqliteFactBackend(tmp_path / "facts.sqlite")
+    scope = Scope(domain=ScopeDomain.AGENT, agent_id="xiyue", persona_id="xiyue")
+    # Overlap day (2026-11-29 Shanghai) after cutoff + recent live turn (2026-12-13 Shanghai)
+    backend.save_interaction(
+        Interaction(
+            interaction_id="ix-cutoff-day",
+            scope=scope,
+            channel="telegram",
+            session_id="sess-1",
+            turn_id="t-1",
+            started_at=datetime(2026, 11, 29, 6, 0, tzinfo=UTC),
+            committed_at=datetime(2026, 11, 29, 6, 1, tzinfo=UTC),
+            status=InteractionStatus.COMMITTED,
+        )
+    )
+    backend.save_interaction(
+        Interaction(
+            interaction_id="ix-recent",
+            scope=scope,
+            channel="telegram",
+            session_id="sess-1",
+            turn_id="t-2",
+            started_at=datetime(2026, 12, 13, 12, 0, tzinfo=UTC),
+            committed_at=datetime(2026, 12, 13, 12, 1, tzinfo=UTC),
+            status=InteractionStatus.COMMITTED,
+        )
+    )
+    now = datetime(2026, 12, 13, 13, 0, tzinfo=UTC)
+
+    no_base = compute_outer_interaction_quantification(backend, scope_id="xiyue", now=now)
+    no_base_dims = dict(no_base.dimensions)
+    assert set(no_base_dims) == {
+        "window_days",
+        "total_interactions",
+        "interactions_24h",
+        "hours_since_last",
+    }
+    assert no_base_dims["total_interactions"] == 2.0
+    assert no_base.interaction_count == 1
+
+    baseline = {
+        "prior_interactions": 6721,
+        "prior_active_days": 131,
+        "prior_last_active_day": "2026-11-29",
+        "first_interaction_at": "2026-06-04T19:36:14.826810+00:00",
+        "cutoff_at": "2026-11-29T05:34:00.153661+00:00",
+    }
+    with_base = compute_outer_interaction_quantification(
+        backend,
+        scope_id="xiyue",
+        now=now,
+        historical_baseline=baseline,
+        timezone_name="Asia/Shanghai",
+    )
+    dims = dict(with_base.dimensions)
+    assert with_base.interaction_count == no_base.interaction_count == 1
+    assert with_base.recent_activity_score == no_base.recent_activity_score
+    assert dims["total_interactions"] == 6723.0
+    assert dims["live_interactions"] == 2.0
+    assert dims["historical_interactions"] == 6721.0
+    # 131 prior + 2 live days (2026-11-29, 2026-12-13) - 1 overlap (2026-11-29) = 132
+    assert dims["active_days"] == 132.0
+    # 2026-06-05 -> 2026-12-13 inclusive in Asia/Shanghai = 192 days
+    assert dims["companion_days"] == 192.0
+
+
+def test_http_interaction_quantification_reads_optional_baseline_file(
+    tmp_path: Path,
+) -> None:
+    """GET /interaction-quantification reads <agent_dir>/interaction_baseline.json read-only."""
+    storage_root = tmp_path / "agents"
+    xiyue_dir = storage_root / "xiyue"
+    xiyue_dir.mkdir(parents=True, exist_ok=True)
+    (xiyue_dir / "interaction_baseline.json").write_text(
+        json.dumps(
+            {
+                "prior_interactions": 6721,
+                "prior_active_days": 131,
+                "prior_last_active_day": "2026-11-29",
+                "first_interaction_at": "2026-06-04T19:36:14.826810+00:00",
+                "cutoff_at": "2026-11-29T05:34:00.153661+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pool = MultiAgentRuntimePool(storage_root=storage_root, default_user_id="jason")
+    try:
+        client = TestClient(create_app(pool))
+        b1 = client.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "message": "今晚吃点好的"},
+        ).json()
+        c1 = client.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": b1["interaction_id"],
+                "raw_body_response": "好呀，想吃什么？",
+            },
+        ).json()
+        assert c1["ok"] is True
+
+        qx = client.get("/v1/agents/xiyue/interaction-quantification").json()
+        qk = client.get("/v1/agents/kayla/interaction-quantification").json()
+
+        assert qx["interaction_count"] == 1
+        assert qx["first_interaction_at"] == "2026-06-04T19:36:14.826810+00:00"
+        assert qx["dimensions"]["total_interactions"] == 6722.0
+        assert qx["dimensions"]["historical_interactions"] == 6721.0
+        assert qx["dimensions"]["live_interactions"] == 1.0
+        assert qx["dimensions"]["active_days"] >= 131.0
+        assert qx["dimensions"]["companion_days"] >= 1.0
+
+        assert "first_interaction_at" not in qk
+        assert "historical_interactions" not in qk["dimensions"]
+        assert qk["dimensions"]["total_interactions"] == 0.0
+
+        # Strictly read-only: OW slow_dimensions remain untouched.
+        overview = client.get("/ow/xiyue/api/overview").json()
+        assert overview["state_surface"]["slow_dimensions"] == []
+
+        # OW visual quantification endpoint returns smooth score, tier, and 7-day bars.
+        ow_iq = client.get("/ow/xiyue/api/interaction-quantification")
+        assert ow_iq.status_code == 200
+        ow_iq_data = ow_iq.json()
+        assert 0.0 < ow_iq_data["recent_activity_score"] < 0.5
+        assert ow_iq_data["activity_tier"] in {"light", "steady", "warm", "vivid"}
+        assert isinstance(ow_iq_data["activity_label_zh"], str) and ow_iq_data["activity_label_zh"]
+        assert len(ow_iq_data["daily_counts_7d"]) == 7
+        assert sum(d["count"] for d in ow_iq_data["daily_counts_7d"]) >= 1
+    finally:
+        pool.close()
+
+
+def test_xiyue_fast_state_persists_across_minutes_and_emits_mood_tone(
+    tmp_path: Path,
+) -> None:
+    """Calibrated recovery_rate + impulse scale carry affect across 10m turns into [MOOD_TONE]."""
+    from mind_runtime.expression.renderer import DeterministicContextRenderer
+
+    pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", default_user_id="jason")
+    try:
+        client = TestClient(create_app(pool))
+        # Turn 1 at T0: warm closeness turn
+        b1 = client.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "今晚想带你去江边吃好吃的",
+                "occurred_at": "2026-12-13T12:00:00+00:00",
+            },
+        ).json()
+        warm_ir = json.dumps(
+            {
+                "schema_version": "semantic_ir_v1",
+                "units": [
+                    {
+                        "quote": "今晚想带你去江边吃好吃的",
+                        "kind": "interpersonal",
+                        "status": "settled",
+                        "durable": False,
+                        "summary": "约江边晚饭",
+                        "relational_signal": {
+                            "polarity": "warm",
+                            "intensity": "high",
+                            "facet": "closeness",
+                        },
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+        c1 = client.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": b1["interaction_id"],
+                "raw_body_response": f"太开心了！\n<mr_ir>{warm_ir}</mr_ir>",
+            },
+        ).json()
+        assert c1["ok"] is True
+
+        # Turn 2 at T0 + 2 hours: with 4h–24h half-lives, excitement & warmth persist cleanly!
+        b2 = client.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "还想顺路看个夜景",
+                "occurred_at": "2026-12-13T14:00:00+00:00",
+            },
+        ).json()
+        ctx2 = b2["turn_context_block"]
+        assert "[MOOD_TONE]" in ctx2
+        assert "- mood_shift:" in ctx2
+        assert b2["behavior_signals"]["cooling_off"] is False
+        assert b2["behavior_signals"]["prefer_voice"] is True
+        assert DeterministicContextRenderer.verify_provider_information_isolation(ctx2) is True
+
+        # Private reflection endpoint accepts offline reflection cleanly
+        ref = client.post(
+            "/v1/agents/xiyue/reflection",
+            json={"text": "刚刚有点小失落，歇一会儿就好。", "mood_tag": "sadness"},
+        )
+        assert ref.status_code == 200
+        assert ref.json()["ok"] is True
+    finally:
+        pool.close()
+
+
+def test_anger_cooling_off_suppresses_proactive_wake_in_ticks(tmp_path: Path) -> None:
+    """Elevated anger/irritation triggers cooling_off and suppresses proactive wakes."""
+    pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", default_user_id="jason")
+    try:
+        client = TestClient(create_app(pool))
+        # Drive anger well above baseline (+0.22+) via boundary rupture commit
+        b1 = client.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "你别管我了，真烦",
+                "occurred_at": "2026-12-13T04:00:00+00:00",
+            },
+        ).json()
+        rupture_ir = json.dumps(
+            {
+                "schema_version": "semantic_ir_v1",
+                "units": [
+                    {
+                        "quote": "你别管我了，真烦",
+                        "kind": "interpersonal",
+                        "status": "settled",
+                        "durable": False,
+                        "summary": "情绪摩擦与边界冲突",
+                        "relational_signal": {
+                            "polarity": "rupture",
+                            "intensity": "high",
+                            "facet": "boundary",
+                        },
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+        c1 = client.post(
+            "/v1/turns/commit",
+            json={
+                "agent_id": "xiyue",
+                "interaction_id": b1["interaction_id"],
+                "raw_body_response": f"好，那我先安静一会儿。\n<mr_ir>{rupture_ir}</mr_ir>",
+            },
+        ).json()
+        assert c1["ok"] is True
+
+        # Tick 1 hour later (13:00 Asia/Shanghai, daytime): cooling_off suppresses proactive wake!
+        tick = client.post(
+            "/v1/ticks",
+            json={"agent_id": "xiyue", "now": "2026-12-13T05:00:00+00:00"},
+        ).json()
+        assert tick["ok"] is True
+        assert tick["behavior_signals"]["cooling_off"] is True
+        assert tick["behavior_signals"]["prefer_voice"] is False
+        assert tick["behavior_signals"]["cadence_style"] == "restrained_brief"
+        assert tick["wake"] is None
+    finally:
+        pool.close()
+
+
+def test_intimate_pulse_updates_affect_and_ow_without_leaking_to_memory(
+    tmp_path: Path,
+) -> None:
+    """POST /v1/agents/{id}/intimate-pulse drives affect + FactBackend without MR-Mem leak."""
+    from mind_runtime.expression.renderer import DeterministicContextRenderer
+
+    pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", default_user_id="jason")
+    try:
+        client = TestClient(create_app(pool))
+        pulse = client.post(
+            "/v1/agents/xiyue/intimate-pulse",
+            json={
+                "intensity": "high",
+                "tone": "warm_tender",
+                "turns": 8,
+                "duration_min": 18,
+                "afterglow_note": "刚才那段独处很粘人，心里还暖着。",
+                "occurred_at": "2026-12-14T15:00:00+00:00",
+            },
+        )
+        assert pulse.status_code == 200
+        body = pulse.json()
+        assert body["ok"] is True
+        assert body["applied"] is True
+        assert body["memory_sync_status"] == "isolated_skipped"
+        assert body["affect_deltas"]["agent.affect.closeness_craving"] > 0
+        assert body["affect_deltas"]["agent.affect.excitement"] > 0
+        assert body["affect_deltas"]["agent.affect.longing"] < 0
+
+        # Interaction quantification reflects the sanitized session count
+        quant = client.get("/v1/agents/xiyue/interaction-quantification").json()
+        assert quant["interaction_count"] >= 1
+        assert quant["dimensions"]["total_interactions"] >= 1
+
+        # Next main turn receives the warm mood shift but NEVER receives intimate prose in [HISTORY]
+        b_next = client.post(
+            "/v1/turns/begin",
+            json={
+                "agent_id": "xiyue",
+                "message": "喝口水歇会儿",
+                "occurred_at": "2026-12-14T15:05:00+00:00",
+            },
+        ).json()
+        ctx = b_next["turn_context_block"]
+        assert "刚才那段独处很粘人" not in ctx
+        assert "[私密陪伴" not in ctx
+        assert "[MOOD_TONE]" in ctx
+        assert DeterministicContextRenderer.verify_provider_information_isolation(ctx) is True
+        client.post(
+            "/v1/turns/abort",
+            json={"agent_id": "xiyue", "interaction_id": b_next["interaction_id"]},
+        )
+
+        # abrupt_stop downgrades effective intensity to low
+        abrupt = client.post(
+            "/v1/agents/xiyue/intimate-pulse",
+            json={
+                "intensity": "high",
+                "tone": "abrupt_stop",
+                "turns": 2,
+                "occurred_at": "2026-12-14T15:10:00+00:00",
+            },
+        )
+        assert abrupt.status_code == 200
+        assert abrupt.json()["intensity"] == "low"
+
+        # OW static asset serving via _forward_to_ow_app must not deadlock Starlette FileResponse
+        css = client.get("/ow/xiyue/static/style.css?v=20261214")
+        assert css.status_code == 200
+        assert "text/css" in css.headers["content-type"]
+        assert len(css.text) > 500
+    finally:
+        pool.close()

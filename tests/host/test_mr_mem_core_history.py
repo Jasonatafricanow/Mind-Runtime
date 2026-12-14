@@ -258,3 +258,54 @@ def test_core_history_sends_elastic_profile_and_respects_bitemporal_toggle():
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=5)
+
+
+def test_phatic_chitchat_skips_auto_history_recall(monkeypatch):
+    from mind_runtime.integrations.mr_mem_core_history import _is_phatic_chitchat
+
+    for msg in ("早安呀", "哈哈哈哈", "好的收到", "嗯嗯~", "ok!", "😂😂😂"):
+        assert _is_phatic_chitchat(msg) is True
+
+    for msg in (
+        "6月吃过什么面条",
+        "昨天晚上吃了什么",
+        "早安，今天搬家的事怎么样了？",
+        "好的，顺便查一下葡萄牙那张阳台照片",
+        "KinkMap怎么调",
+    ):
+        assert _is_phatic_chitchat(msg) is False
+
+    called = 0
+
+    def _fail_if_called(*_a, **_k):
+        nonlocal called
+        called += 1
+        return {"data": []}
+
+    monkeypatch.setattr(MrMemClient, "search", _fail_if_called)
+    port = MrMemCoreHistory(MrMemClient("http://localhost:8765", "u1"))
+    situation = Situation("s", SCOPE, "runtime", (), "state", NOW, None, None, (), ())
+    obs = Observation(
+        "o-phatic",
+        "turn-phatic",
+        SCOPE,
+        "factual",
+        "user_message.observed",
+        {"text": "早安呀"},
+        1.0,
+        NOW,
+        ("e",),
+        "runtime",
+        SyncFields(SCOPE, "runtime", "o-phatic", 1, "o-phatic"),
+    )
+    assert (
+        port.read(
+            interaction_id="turn-phatic",
+            context=situation,
+            observations=(obs,),
+            scope=SCOPE,
+            clock=NOW,
+        )
+        is None
+    )
+    assert called == 0

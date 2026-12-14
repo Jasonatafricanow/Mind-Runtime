@@ -10,6 +10,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,6 +29,208 @@ _VALID_POLICY_PROFILES = frozenset({"production_assistant", "aml_benchmark"})
 _VALID_SEARCH_MODES = frozenset({"path_a", "baseline"})
 _VALID_READ_PROFILES = frozenset({"elastic", "aml", "compact"})
 _VALID_API_MODES = frozenset({"legacy", "truespan_v41"})
+_RECENCY_QUERY_RE = re.compile(
+    r"(今天|昨天|昨晚|今晚|刚刚|刚才|最近|这两天|前两天|今早|昨夜)"
+)
+
+
+def _parse_ts_epoch(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val / 1000.0 if abs(val) > 1e11 else val
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            text = text + "T12:00:00+00:00"
+        elif text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    return None
+
+
+def _select_truespan_rows(
+    result: Mapping[str, Any],
+    *,
+    query: str,
+    top_k: int,
+) -> list[dict[str, Any]]:
+    """Select top-z TrueSpan blocks with DAG neighbor preservation, ordered chronologically.
+
+    TrueSpan v4.1 emits `summaries` / `data` in chronological order (`N1 -> N_last`), NOT
+    sorted by `z_score`. Slicing from index 0 drops high-relevance recent hits in favor of
+    earliest records. This selector ranks by `z_score` descending (with optional recency
+    tie-break for explicit relative-time queries), keeps DAG-linked `updated_by` /
+    `conflict_with` partners together, and restores chronological order for LLM readability.
+    """
+    if result.get("abstained") is True:
+        return []
+
+    raw_summaries = result.get("summaries")
+    if isinstance(raw_summaries, list) and raw_summaries:
+        valid_summaries: list[tuple[int, dict[str, Any]]] = []
+        by_gid: dict[str, tuple[int, dict[str, Any]]] = {}
+        for idx, item in enumerate(raw_summaries):
+            if not isinstance(item, dict):
+                continue
+            gid = item.get("global_id")
+            text = item.get("text")
+            if not isinstance(gid, str) or not gid.strip() or not isinstance(text, str):
+                continue
+            pair = (idx, item)
+            valid_summaries.append(pair)
+            by_gid[gid] = pair
+
+        if valid_summaries:
+            # Bidirectional DAG adjacency across all causal/update/episode/conflict edges
+            adj: dict[str, list[str]] = {}
+
+            def _link(a: str, b: str) -> None:
+                if b not in by_gid or b == a:
+                    return
+                nbs = adj.setdefault(a, [])
+                if b not in nbs:
+                    nbs.append(b)
+
+            for _, s in valid_summaries:
+                gid = str(s["global_id"])
+                edges = (
+                    list(s.get("updates") or ())
+                    + list(s.get("updated_by") or ())
+                    + list(s.get("after") or ())
+                    + list(s.get("continued_by") or ())
+                    + list(s.get("conflict_with") or ())
+                )
+                for nb in edges:
+                    nb_s = str(nb)
+                    _link(gid, nb_s)
+                    _link(nb_s, gid)
+
+            wants_recency = bool(_RECENCY_QUERY_RE.search(query))
+            epochs: dict[str, float | None] = {}
+            max_ep: float | None = None
+            if wants_recency:
+                for _, s in valid_summaries:
+                    ep = _parse_ts_epoch(s.get("occurred_at_hint") or s.get("timestamp"))
+                    epochs[str(s["global_id"])] = ep
+                    if ep is not None and (max_ep is None or ep > max_ep):
+                        max_ep = ep
+
+            def _rank_key(pair: tuple[int, dict[str, Any]]) -> tuple[float, int]:
+                idx, s = pair
+                gid = str(s["global_id"])
+                z_val = float(s.get("z_score") or 0.0)
+                score = z_val
+                dec_p = s.get("decision_prob")
+                if isinstance(dec_p, (int, float)) and not isinstance(dec_p, bool):
+                    score += 1.5 * float(dec_p)
+                if wants_recency and max_ep is not None:
+                    ep = epochs.get(gid)
+                    if ep is not None:
+                        age_days = max(0.0, (max_ep - ep) / 86400.0)
+                        score += 2.5 * math.exp(-age_days / 3.0)
+                return (score, idx)
+
+            ranked = sorted(valid_summaries, key=_rank_key, reverse=True)
+            chosen_gids: list[str] = []
+            chosen_set: set[str] = set()
+            for _, s in ranked:
+                if len(chosen_gids) >= top_k:
+                    break
+                gid = str(s["global_id"])
+                if gid in chosen_set:
+                    continue
+                chosen_set.add(gid)
+                chosen_gids.append(gid)
+                # BFS pull connected DAG chain (updates/after/continued_by/conflict) up to top_k
+                frontier = list(adj.get(gid, ()))
+                f_idx = 0
+                while f_idx < len(frontier) and len(chosen_gids) < top_k:
+                    nb = frontier[f_idx]
+                    f_idx += 1
+                    if nb not in chosen_set:
+                        chosen_set.add(nb)
+                        chosen_gids.append(nb)
+                        for nb2 in adj.get(nb, ()):
+                            if nb2 not in chosen_set and nb2 not in frontier:
+                                frontier.append(nb2)
+
+            chosen_pairs = sorted((by_gid[g] for g in chosen_gids), key=lambda p: p[0])
+            out_rows: list[dict[str, Any]] = []
+            for _, s in chosen_pairs:
+                gid = str(s["global_id"])
+                cf = [str(c) for c in (s.get("conflict_with") or ()) if str(c).strip()]
+                cf_tag = f" [CONFLICT_WITH: {', '.join(cf)}]" if cf else ""
+                content = f"{s['text']}{cf_tag}"
+                meta_d: dict[str, Any] = {
+                    "kind": "summary",
+                    "global_id": gid,
+                    "session_id": s.get("session_id"),
+                    "facets": list(s.get("facets") or ()),
+                    "updates": list(s.get("updates") or ()),
+                    "updated_by": list(s.get("updated_by") or ()),
+                    "after": list(s.get("after") or ()),
+                    "continued_by": list(s.get("continued_by") or ()),
+                    "conflict_with": cf,
+                    "z_score": float(s.get("z_score") or 0.0),
+                }
+                if "decision_prob" in s:
+                    meta_d["decision_prob"] = s["decision_prob"]
+                out_rows.append(
+                    {
+                        "id": f"sb:{gid}",
+                        "content": content,
+                        "text": content,
+                        "timestamp": s.get("timestamp"),
+                        "occurred_at": s.get("occurred_at_hint") or s.get("timestamp"),
+                        "metadata": meta_d,
+                    }
+                )
+            return out_rows
+
+    raw_data = result.get("data")
+    if not isinstance(raw_data, list):
+        raise MrMemUnavailable("MR-Mem TrueSpan Search returned malformed items")
+    normalized: list[tuple[int, dict[str, Any]]] = []
+    has_z = False
+    for idx, row in enumerate(raw_data):
+        if not isinstance(row, dict):
+            raise MrMemUnavailable("MR-Mem TrueSpan Search returned malformed items")
+        raw_id = row.get("id")
+        raw_content = row.get("content") if "content" in row else row.get("text")
+        if (
+            not isinstance(raw_id, str)
+            or not raw_id.strip()
+            or not isinstance(raw_content, str)
+        ):
+            raise MrMemUnavailable("MR-Mem TrueSpan Search returned malformed items")
+        meta = row.get("metadata")
+        if isinstance(meta, Mapping) and isinstance(meta.get("z_score"), (int, float)):
+            has_z = True
+        normalized.append((idx, {**row, "id": raw_id, "content": raw_content}))
+
+    if has_z and len(normalized) > top_k:
+        top_pairs = sorted(
+            normalized,
+            key=lambda p: float(
+                (p[1].get("metadata") or {}).get("z_score", 0.0)
+                if isinstance(p[1].get("metadata"), Mapping)
+                else 0.0
+            ),
+            reverse=True,
+        )[:top_k]
+        top_pairs.sort(key=lambda p: p[0])
+        return [row for _, row in top_pairs]
+    return [row for _, row in normalized[:top_k]]
 
 
 class MrMemUnavailable(RuntimeError):
@@ -200,24 +403,11 @@ class MrMemClient:
                     raise ValueError("MR-Mem as_of must be a nonempty timestamp string")
                 ts_payload["as_of"] = as_of.strip()
             result = self._request("/v1/memory/search", ts_payload)
-            raw_data = result.get("data")
-            if not isinstance(raw_data, list):
+            if not isinstance(result.get("data"), list) and not isinstance(
+                result.get("summaries"), list
+            ):
                 raise MrMemUnavailable("MR-Mem TrueSpan Search returned malformed items")
-            normalized_data: list[dict[str, Any]] = []
-            for row in raw_data:
-                if not isinstance(row, dict):
-                    raise MrMemUnavailable("MR-Mem TrueSpan Search returned malformed items")
-                raw_id = row.get("id")
-                raw_content = row.get("content") if "content" in row else row.get("text")
-                if (
-                    not isinstance(raw_id, str)
-                    or not raw_id.strip()
-                    or not isinstance(raw_content, str)
-                ):
-                    raise MrMemUnavailable("MR-Mem TrueSpan Search returned malformed items")
-                normalized_data.append({**row, "id": raw_id, "content": raw_content})
-                if len(normalized_data) >= top_k:
-                    break
+            normalized_data = _select_truespan_rows(result, query=query, top_k=top_k)
             return {**result, "data": normalized_data}
         payload: dict[str, Any] = {
             "user_id": self.user_id,

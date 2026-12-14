@@ -28,6 +28,35 @@ _SPEAKER_PREFIX_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _WS_RE = re.compile(r"\s+")
+_PHATIC_PUNCT_RE = re.compile(
+    r"[\s\.,!~。，！～、·…—\-_\"'“”‘’()（）【】\[\]<>《》❤️♥💕😘🥰😂🤣😊😁👍👌🙏✨🎉🔥💯]+"
+)
+_PHATIC_EXACT_RE = re.compile(
+    r"^(?:"
+    r"早|早安|早安呀|早安啊|早上好|午安|晚安|晚安呀|晚安啦|"
+    r"哈+|呵+|嘿+|嘻+|嗯+|哦+|噢+|唔+|啊+|哎+|诶+|嘛+|呀+|啦+|吧+|咯+|呢+|"
+    r"好|好的|好呀|好啊|好哒|好滴|好嘞|好吧|行|行呀|行吧|可以|收到|好的收到|知道了|明白|了解|懂了|"
+    r"谢谢|谢谢呀|谢啦|辛苦了|不客气|没事|没关系|没问题|"
+    r"拜拜|再见|回见|在吗|在不在|亲亲|抱抱|么么哒|爱你|晚点聊|一会儿聊|"
+    r"ok|okay|k|kk|yes|yep|yeah|no|nope|thx|thanks|good|nice|cool|gn|gm|haha+|lol+|lmao+"
+    r")+$",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_phatic_chitchat(text: str) -> bool:
+    """Return True for ultra-short pure greetings/acknowledgements that should skip auto-recall."""
+    raw = _SPEAKER_PREFIX_RE.sub("", text.strip()).strip()
+    if not raw:
+        return True
+    if "?" in raw or "？" in raw or any(ch.isdigit() for ch in raw):
+        return False
+    core = _PHATIC_PUNCT_RE.sub("", raw)
+    if not core:
+        return True
+    if len(core) > 12:
+        return False
+    return bool(_PHATIC_EXACT_RE.match(core))
 
 
 def _extract_row_session_id(row: Mapping[str, Any]) -> str | None:
@@ -145,6 +174,8 @@ class MrMemCoreHistory:
             return None
         text = _query_text(interaction_id, observations)
         if not text.strip() or not self.budget.max_items or not self.budget.max_characters:
+            return None
+        if _is_phatic_chitchat(text):
             return None
         clock_utc = clock.astimezone(UTC)
         current_session_id: str | None = None

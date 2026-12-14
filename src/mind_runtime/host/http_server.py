@@ -25,6 +25,7 @@ Isolation & safety guarantees:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import hmac
 import json
@@ -43,7 +44,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from mind_runtime.binding_registry import BindingRegistry
@@ -88,11 +89,14 @@ from mind_runtime.homeostasis.policy import (
 )
 from mind_runtime.host.context_projection import (
     HostInjectionConfig,
+    compute_affect_behavior_signals,
+    compute_affect_shift_cues,
     compute_baseline_guidance,
     project_turn_context,
 )
 from mind_runtime.host.interaction_quantification import (
-    compute_outer_interaction_quantification,
+    build_interaction_quantification_payload,
+    load_interaction_baseline,
 )
 from mind_runtime.host.memory_sync_outbox import MemorySyncOutbox
 from mind_runtime.host.proactive_ledger import ProactiveDeliveryLedger
@@ -166,7 +170,12 @@ MemoryMode = Literal["in_process", "http", "disabled"]
 
 
 def xiyue_v0_profile() -> PersonaProfile:
-    """Distinct baseline persona trait profile for Xiyue (separate from Kayla)."""
+    """Distinct baseline persona trait profile for Xiyue (separate from Kayla).
+
+    ``recovery_rate`` is in s^-1 (consumed by ContinuousReturnToBaselinePolicy
+    as ``exp(-recovery_rate * elapsed_seconds)``), calibrated for realistic
+    3h–24h half-lives suited to normal multi-hour gaps between chat sessions.
+    """
     return PersonaProfile(
         persona_id="xiyue_v0",
         dimensions=(
@@ -177,7 +186,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.85,
-                recovery_rate=0.06,
+                recovery_rate=0.000008,  # ~24h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -188,7 +197,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.75,
-                recovery_rate=0.08,
+                recovery_rate=0.000012,  # ~16h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -199,7 +208,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.85,
-                recovery_rate=0.06,
+                recovery_rate=0.000024,  # ~8h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -210,7 +219,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.80,
-                recovery_rate=0.07,
+                recovery_rate=0.000024,  # ~8h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -221,7 +230,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.75,
-                recovery_rate=0.09,
+                recovery_rate=0.000016,  # ~12h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -232,7 +241,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.55,
-                recovery_rate=0.14,
+                recovery_rate=0.000032,  # ~6h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -243,7 +252,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.65,
-                recovery_rate=0.10,
+                recovery_rate=0.000019,  # ~10h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -254,7 +263,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.52,
-                recovery_rate=0.14,
+                recovery_rate=0.000064,  # ~3h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -265,7 +274,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.68,
-                recovery_rate=0.11,
+                recovery_rate=0.000024,  # ~8h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -276,7 +285,7 @@ def xiyue_v0_profile() -> PersonaProfile:
                 floor=0.0,
                 ceiling=1.0,
                 sensitivity=0.85,
-                recovery_rate=0.12,
+                recovery_rate=0.000048,  # ~4h half-life
                 growth_profile=(),
                 coupling_profile=(),
             ),
@@ -956,8 +965,10 @@ class _SlotBundle:
     adapter: XiyueMRAdapter
     storage_dir: Path
     persona_id: str
+    persona: PersonaProfile
     orchestrator: TurnOrchestrator
     fact_backend: SqliteFactBackend
+    state_backend: SqliteStateBackend
     ow_sink: OrchestratorLiveTraceSink
     ow_app: FastAPI
     mr_mem_client: MrMemClient | None
@@ -973,6 +984,80 @@ class _SlotBundle:
     closeables: tuple[_Closeable, ...]
     truespan_inline_engine: TrueSpanInlineMemoryEngine | None = None
     truespan_inspiration_worker: TrueSpanInspirationBackgroundWorker | None = None
+
+
+def _slot_affect_snapshots(slot: _AgentSlot) -> dict[str, tuple[float, datetime]]:
+    """Load latest committed fast-affect scalar values and timestamps for ``slot``."""
+    latest: dict[str, tuple[int, float, datetime]] = {}
+    for st in slot.state_backend.load_states():
+        if not st.dimension.startswith("agent.affect."):
+            continue
+        if isinstance(st.value, bool) or not isinstance(st.value, (int, float)):
+            continue
+        prev = latest.get(st.dimension)
+        if prev is None or st.version > prev[0] or (
+            st.version == prev[0] and st.updated_at > prev[2]
+        ):
+            latest[st.dimension] = (st.version, float(st.value), st.updated_at)
+    return {dim: (val, upd) for dim, (_, val, upd) in latest.items()}
+
+
+def _slot_affect_shift_cues(slot: _AgentSlot, now: datetime) -> tuple[str, ...]:
+    """Read live committed fast-affect states and project significant shift cues."""
+    snapshots = _slot_affect_snapshots(slot)
+    if not snapshots:
+        return ()
+    return compute_affect_shift_cues(snapshots, slot.persona, now=now)
+
+
+def _slot_behavior_signals(slot: _AgentSlot, now: datetime) -> dict[str, Any]:
+    """Derive qualitative behavioral action hints from decayed fast affect states."""
+    snapshots = _slot_affect_snapshots(slot)
+    return compute_affect_behavior_signals(snapshots, slot.persona, now=now)
+
+
+_MOOD_RECALL_QUERIES: dict[str, str] = {
+    "warm_memories": "温暖 开心 回忆 一起 约定 喜欢",
+    "boundary_context": "介意 边界 担心 顾虑 约定",
+}
+
+
+def _recall_mood_memories(
+    slot: _AgentSlot,
+    recall_bias: str | None,
+    *,
+    limit: int = 2,
+) -> list[str]:
+    """Fail-soft mood-congruent memory snippet lookup via configured MR-Mem client."""
+    if not recall_bias or slot.mr_mem_client is None:
+        return []
+    query = _MOOD_RECALL_QUERIES.get(recall_bias)
+    if not query:
+        return []
+    try:
+        raw = slot.mr_mem_client.search(query, top_k=max(limit * 2, 4))
+    except Exception as exc:  # noqa: BLE001 — fail-soft recall bias
+        _logger.debug("mood recall skipped agent=%s bias=%s: %s", slot.agent_id, recall_bias, exc)
+        return []
+    rows = raw.get("results") or raw.get("memories") or raw.get("items") or []
+    snippets: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        text = str(
+            row.get("content") or row.get("memory") or row.get("text") or row.get("summary") or ""
+        ).strip()
+        if not text:
+            continue
+        compact = " ".join(text.split())[:160]
+        if compact in seen:
+            continue
+        seen.add(compact)
+        snippets.append(compact)
+        if len(snippets) >= limit:
+            break
+    return snippets
 
 
 def validate_agent_id(agent_id: str) -> str:
@@ -1055,8 +1140,16 @@ async def _forward_to_ow_app(
     raw_headers: list[tuple[bytes, bytes]] = []
     body_chunks: list[bytes] = []
 
+    received = False
+    done_event = asyncio.Event()
+
     async def _receive() -> MutableMapping[str, Any]:
-        return {"type": "http.request", "body": b"", "more_body": False}
+        nonlocal received
+        if not received:
+            received = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await done_event.wait()
+        return {"type": "http.disconnect"}
 
     async def _send(message: MutableMapping[str, Any]) -> None:
         nonlocal status_code, raw_headers
@@ -1067,8 +1160,13 @@ async def _forward_to_ow_app(
             chunk = message.get("body", b"")
             if chunk:
                 body_chunks.append(bytes(chunk))
+            if not message.get("more_body", False):
+                done_event.set()
 
-    await ow_app(sub_scope, _receive, _send)
+    try:
+        await ow_app(sub_scope, _receive, _send)
+    finally:
+        done_event.set()
     body = b"".join(body_chunks)
 
     content_type = ""
@@ -1111,8 +1209,10 @@ class _AgentSlot:
         self.adapter = bundle.adapter
         self.storage_dir = bundle.storage_dir
         self.persona_id = bundle.persona_id
+        self.persona = bundle.persona
         self.orchestrator = bundle.orchestrator
         self.fact_backend = bundle.fact_backend
+        self.state_backend = bundle.state_backend
         self.ow_sink = bundle.ow_sink
         self.ow_app = bundle.ow_app
         self.mr_mem_client = bundle.mr_mem_client
@@ -1710,8 +1810,10 @@ class MultiAgentRuntimePool:
                 adapter=adapter,
                 storage_dir=agent_dir,
                 persona_id=published_persona.persona_id,
+                persona=published_persona,
                 orchestrator=orchestrator,
                 fact_backend=ow_fact_be,
+                state_backend=ow_state_be,
                 ow_sink=ow_sink,
                 ow_app=ow_app,
                 mr_mem_client=mr_mem,
@@ -1815,6 +1917,35 @@ class ProactiveAbortPayload(BaseModel):
 class MemoryPurgePayload(BaseModel):
     session_id: str | None = None
     record_ids: list[str] | None = None
+
+
+class ReflectionPayload(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1200)
+    mood_tag: str = Field(default="sadness", min_length=1, max_length=64)
+    occurred_at: datetime | None = None
+
+
+class IntimatePulsePayload(BaseModel):
+    """Sanitized emotional-density pulse from the isolated intimate specialist (O13-safe)."""
+
+    intensity: Literal["low", "medium", "high"] = "medium"
+    tone: Literal[
+        "warm_tender", "passionate", "playful", "afterglow", "abrupt_stop"
+    ] = "warm_tender"
+    turns: int = Field(default=1, ge=1, le=500)
+    duration_min: int = Field(default=0, ge=0, le=600)
+    afterglow_note: str = Field(default="", max_length=240)
+    occurred_at: datetime | None = None
+
+
+_INTIMATE_TONE_LABELS: dict[str, str] = {
+    "warm_tender": "温存余韵",
+    "passionate": "热烈亲近",
+    "playful": "轻松打趣",
+    "afterglow": "余韵绵长",
+    "abrupt_stop": "中途收尾",
+}
+_INTIMATE_TAG_RE = re.compile(r"<[^>]{1,80}>")
 
 
 def _write_turn_to_mr_mem(
@@ -2137,10 +2268,12 @@ def create_app(
         slot = _resolve_slot(payload.agent_id)
         effective_message_id = payload.message_id.strip() or f"srv-{uuid.uuid4().hex[:12]}"
 
-        def _do_begin() -> tuple[str, MrTurnHandle | None, str | None, str]:
+        def _do_begin() -> tuple[
+            str, MrTurnHandle | None, str | None, str, tuple[str, ...], dict[str, Any]
+        ]:
             slot.expire_stale_handle_locked()
             if slot.active_handle is not None:
-                return "busy", None, None, ""
+                return "busy", None, None, "", (), {}
             slot.clock.set(effective_occurred_at)
             slot.history_context.set_active(
                 payload.session_id,
@@ -2185,10 +2318,14 @@ def create_app(
                             proposal_instruction = build_proactive_inspiration_dismiss_hint(
                                 pending_insp_id
                             )
-                return "ok", h, pending_insp_id, proposal_instruction
-            return "failed", None, None, ""
+                cues = _slot_affect_shift_cues(slot, effective_occurred_at)
+                signals = _slot_behavior_signals(slot, effective_occurred_at)
+                return "ok", h, pending_insp_id, proposal_instruction, cues, signals
+            return "failed", None, None, "", (), {}
 
-        status, handle, pending_insp_id, proposal_instruction = slot.run(_do_begin)
+        status, handle, pending_insp_id, proposal_instruction, affect_cues, signals = slot.run(
+            _do_begin
+        )
         if status == "busy":
             raise HTTPException(status_code=409, detail="agent_turn_in_progress")
         if handle is None:
@@ -2199,6 +2336,8 @@ def create_app(
             raw_rendered,
             config=pool._injection_config,
             baseline_guidance=slot.baseline_guidance,
+            affect_shift_cues=affect_cues,
+            cadence_style=str(signals.get("cadence_style", "normal")),
             is_proactive=False,
         )
         prompt_block = (
@@ -2216,6 +2355,7 @@ def create_app(
             "static_instruction_sha256": _STATIC_INSTRUCTION_SHA256,
             "turn_context_block": rendered,
             "raw_turn_context_block": raw_rendered,
+            "behavior_signals": signals,
         }
         if slot.truespan_inline_engine is not None:
             resp_body["truespan_proposal_instruction"] = proposal_instruction
@@ -2544,16 +2684,26 @@ def create_app(
             finally:
                 slot.clock.set(None)
 
+            signals = _slot_behavior_signals(slot, effective_now)
             wake = report.wake_signal
+            if wake is not None and signals.get("cooling_off"):
+                wake = None
+                if "affect_cooling_off" not in deferred_reasons:
+                    deferred_reasons.append("affect_cooling_off")
             _flush_memory_sync_outbox(slot, limit=5)
             return {
                 "ok": True,
                 "agent_id": slot.agent_id,
                 "tick_ref": report.tick_ref,
-                "allowed": report.policy_allowed,
-                "deferred": report.policy_deferred,
+                "allowed": 0 if signals.get("cooling_off") else report.policy_allowed,
+                "deferred": (
+                    report.policy_deferred + (1 if report.wake_signal is not None else 0)
+                    if signals.get("cooling_off")
+                    else report.policy_deferred
+                ),
                 "denied": report.policy_denied,
                 "deferred_reasons": deferred_reasons,
+                "behavior_signals": signals,
                 "wake": wake.as_dict() if wake is not None else None,
                 "workbench_dedupe_key": (
                     f"mr-proactive:{slot.agent_id}:{wake.wake_id}"
@@ -2634,10 +2784,15 @@ def create_app(
                     inspiration_material_id=insp_mat_id,
                 )
             raw_rendered = render_bounded_context(result.bounded_context) or ""
+            affect_cues = _slot_affect_shift_cues(slot, wake.woken_at)
+            signals = _slot_behavior_signals(slot, wake.woken_at)
+            recalled_memories = _recall_mood_memories(slot, signals.get("recall_bias"), limit=2)
             rendered = project_turn_context(
                 raw_rendered,
                 config=pool._injection_config,
                 baseline_guidance=slot.baseline_guidance,
+                affect_shift_cues=affect_cues,
+                cadence_style=str(signals.get("cadence_style", "normal")),
                 is_proactive=True,
             )
             return 200, {
@@ -2649,6 +2804,8 @@ def create_app(
                 "status": result.status.value,
                 "turn_context_block": rendered,
                 "raw_turn_context_block": raw_rendered,
+                "behavior_signals": signals,
+                "recalled_memories": recalled_memories,
             }
 
         code, body = slot.run(_do_proactive_begin)
@@ -3054,6 +3211,163 @@ def create_app(
             }
         )
 
+    @app.post("/v1/agents/{agent_id}/reflection")
+    def record_private_reflection(
+        agent_id: str,
+        payload: ReflectionPayload,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization, required_capability="proactive", agent_id=agent_id)
+        slot = _resolve_slot(agent_id)
+        effective_at = (
+            _require_aware_utc(payload.occurred_at, "occurred_at")
+            if payload.occurred_at is not None
+            else datetime.now(UTC)
+        )
+        clean_text = payload.text.strip()
+        if not clean_text:
+            raise HTTPException(status_code=400, detail="reflection text must be non-empty")
+
+        def _do_reflect() -> dict[str, Any]:
+            if slot.mr_mem_client is None:
+                return {"ok": True, "agent_id": slot.agent_id, "status": "memory_disabled"}
+            req_id = f"reflect-{slot.agent_id}-{uuid.uuid4().hex[:12]}"
+            ts_ms = int(effective_at.timestamp() * 1000)
+            slot.memory_sync_outbox.enqueue(
+                request_id=req_id,
+                agent_id=slot.agent_id,
+                interaction_id=req_id,
+                session_id=f"reflection:{slot.agent_id}",
+                user_message=f"[离线心情独白 · {payload.mood_tag}]",
+                assistant_prose=clean_text,
+                occurred_at=effective_at,
+                timestamp_ms=ts_ms,
+                last_error="reflection_queued",
+            )
+            _flush_memory_sync_outbox(slot, limit=1)
+            return {
+                "ok": True,
+                "agent_id": slot.agent_id,
+                "status": "queued",
+                "request_id": req_id,
+            }
+
+        return slot.run(_do_reflect)
+
+    @app.post("/v1/agents/{agent_id}/intimate-pulse")
+    def record_intimate_pulse(
+        agent_id: str,
+        payload: IntimatePulsePayload,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Record a sanitized emotional-density pulse from the isolated intimate route.
+
+        Drives canonical fast-affect dynamics and records a sanitized interaction in
+        FactBackend (visible in OW metrics/moments), while strictly bypassing
+        history_context, proactive_ledger, and MR-Mem persistence (O13 isolation).
+        """
+        _check_auth(authorization, required_capability="chat", agent_id=agent_id)
+        slot = _resolve_slot(agent_id)
+        effective_at = (
+            _require_aware_utc(payload.occurred_at, "occurred_at")
+            if payload.occurred_at is not None
+            else datetime.now(UTC)
+        )
+        tone_label = _INTIMATE_TONE_LABELS.get(payload.tone, "温存余韵")
+        effective_intensity: Literal["low", "medium", "high"] = (
+            "low" if payload.tone == "abrupt_stop" else payload.intensity
+        )
+        marker = (
+            f"[私密陪伴 · 情感浓度:{effective_intensity} · "
+            f"{tone_label} · {payload.turns}轮]"
+        )
+        fallback_prose = f"刚才结束了一段私密陪伴（{tone_label}），心里还留着余温。"
+        clean_note = _INTIMATE_TAG_RE.sub("", payload.afterglow_note or "")
+        clean_note = " ".join(clean_note.split()).strip()[:180]
+        prose = clean_note or fallback_prose
+        ir_json = json.dumps(
+            {
+                "schema_version": "semantic_ir_v1",
+                "units": [
+                    {
+                        "quote": marker,
+                        "kind": "interpersonal",
+                        "status": "settled",
+                        "durable": False,
+                        "summary": marker,
+                        "relational_signal": {
+                            "polarity": "warm",
+                            "intensity": effective_intensity,
+                            "facet": "closeness",
+                        },
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+
+        def _do_pulse() -> dict[str, Any]:
+            slot.expire_stale_handle_locked()
+            if slot.active_handle is not None:
+                return {
+                    "ok": False,
+                    "agent_id": slot.agent_id,
+                    "reason": "agent_turn_in_progress",
+                    "applied": False,
+                    "affect_deltas": {},
+                    "memory_sync_status": "isolated_skipped",
+                }
+            slot.clock.set(effective_at)
+            handle: MrTurnHandle | None = None
+            committed = False
+            try:
+                handle = slot.adapter.begin_turn(
+                    message=marker,
+                    channel="intimate_specialist",
+                    session_id=f"intimate:{slot.agent_id}",
+                    message_id=f"intimate-{uuid.uuid4().hex[:12]}",
+                    occurred_at=effective_at,
+                )
+                if handle is None:
+                    return {
+                        "ok": False,
+                        "agent_id": slot.agent_id,
+                        "reason": "begin_pulse_failed",
+                        "applied": False,
+                        "affect_deltas": {},
+                        "memory_sync_status": "isolated_skipped",
+                    }
+                ir_result = slot.adapter.apply_body_semantic_ir(
+                    handle,
+                    f"{prose}\n<mr_ir>{ir_json}</mr_ir>",
+                    occurred_at=effective_at,
+                )
+                guard_ok = slot.adapter.guard_turn_prose(handle, ir_result.prose)
+                if not guard_ok and ir_result.prose != fallback_prose:
+                    slot.adapter.guard_turn_prose(handle, fallback_prose)
+                committed = slot.adapter.commit_turn(handle)
+                if not committed:
+                    slot.adapter.abort_turn(handle, reason="intimate_pulse_commit_failed")
+                return {
+                    "ok": committed,
+                    "agent_id": slot.agent_id,
+                    "interaction_id": handle.interaction_id,
+                    "intensity": effective_intensity,
+                    "tone": payload.tone,
+                    "applied": ir_result.applied,
+                    "affect_deltas": dict(ir_result.affect_deltas),
+                    "memory_sync_status": "isolated_skipped",
+                }
+            finally:
+                if handle is not None and not committed:
+                    try:
+                        slot.adapter.abort_turn(handle, reason="intimate_pulse_error")
+                    except Exception:  # noqa: BLE001
+                        pass
+                slot.clock.set(None)
+
+        return slot.run(_do_pulse)
+
     @app.get("/v1/agents/{agent_id}/interaction-quantification")
     def get_interaction_quantification(
         agent_id: str,
@@ -3062,21 +3376,20 @@ def create_app(
     ) -> dict[str, Any]:
         _check_auth(authorization, required_capability="chat", agent_id=agent_id)
         slot = _resolve_slot(agent_id)
-        snapshot = slot.run(
-            lambda: compute_outer_interaction_quantification(
+        tz_name = os.environ.get("MR_USER_TZ", "Asia/Shanghai")
+
+        def _compute() -> dict[str, Any]:
+            baseline = load_interaction_baseline(slot.storage_dir)
+            return build_interaction_quantification_payload(
                 slot.fact_backend,
                 scope_id=slot.agent_id,
                 now=datetime.now(UTC),
                 window_days=window_days,
+                historical_baseline=baseline,
+                timezone_name=tz_name,
             )
-        )
-        return {
-            "scope_id": snapshot.scope_id,
-            "interaction_count": snapshot.interaction_count,
-            "recent_activity_score": snapshot.recent_activity_score,
-            "dimensions": dict(snapshot.dimensions),
-            "observed_at": snapshot.observed_at,
-        }
+
+        return slot.run(_compute)
 
     @app.get("/ow")
     def ow_index(authorization: str | None = Header(default=None)) -> dict[str, Any]:
@@ -3116,6 +3429,21 @@ def create_app(
     ) -> Response:
         _check_auth(authorization, required_capability="chat", agent_id=agent_id)
         slot = _resolve_slot(agent_id)
+        if subpath == "api/interaction-quantification":
+            tz_name = os.environ.get("MR_USER_TZ", "Asia/Shanghai")
+
+            def _compute_ow_quant() -> dict[str, Any]:
+                baseline = load_interaction_baseline(slot.storage_dir)
+                return build_interaction_quantification_payload(
+                    slot.fact_backend,
+                    scope_id=slot.agent_id,
+                    now=datetime.now(UTC),
+                    window_days=7,
+                    historical_baseline=baseline,
+                    timezone_name=tz_name,
+                )
+
+            return JSONResponse(slot.run(_compute_ow_quant))
         return await _forward_to_ow_app(slot.ow_app, request, subpath, slot.agent_id)
 
     return app
