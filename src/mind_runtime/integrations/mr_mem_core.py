@@ -91,15 +91,29 @@ def _select_truespan_rows(
             by_gid[gid] = pair
 
         if valid_summaries:
-            # Bidirectional DAG adjacency among returned summaries
+            # Bidirectional DAG adjacency across all causal/update/episode/conflict edges
             adj: dict[str, list[str]] = {}
+
+            def _link(a: str, b: str) -> None:
+                if b not in by_gid or b == a:
+                    return
+                nbs = adj.setdefault(a, [])
+                if b not in nbs:
+                    nbs.append(b)
+
             for _, s in valid_summaries:
                 gid = str(s["global_id"])
-                for nb in list(s.get("updated_by") or ()) + list(s.get("conflict_with") or ()):
+                edges = (
+                    list(s.get("updates") or ())
+                    + list(s.get("updated_by") or ())
+                    + list(s.get("after") or ())
+                    + list(s.get("continued_by") or ())
+                    + list(s.get("conflict_with") or ())
+                )
+                for nb in edges:
                     nb_s = str(nb)
-                    if nb_s in by_gid and nb_s != gid:
-                        adj.setdefault(gid, []).append(nb_s)
-                        adj.setdefault(nb_s, []).append(gid)
+                    _link(gid, nb_s)
+                    _link(nb_s, gid)
 
             wants_recency = bool(_RECENCY_QUERY_RE.search(query))
             epochs: dict[str, float | None] = {}
@@ -137,13 +151,18 @@ def _select_truespan_rows(
                     continue
                 chosen_set.add(gid)
                 chosen_gids.append(gid)
-                # Pull in immediate DAG-linked partners (updates / conflicts) if budget permits
-                for nb in adj.get(gid, ()):
-                    if len(chosen_gids) >= top_k:
-                        break
+                # BFS pull connected DAG chain (updates/after/continued_by/conflict) up to top_k
+                frontier = list(adj.get(gid, ()))
+                f_idx = 0
+                while f_idx < len(frontier) and len(chosen_gids) < top_k:
+                    nb = frontier[f_idx]
+                    f_idx += 1
                     if nb not in chosen_set:
                         chosen_set.add(nb)
                         chosen_gids.append(nb)
+                        for nb2 in adj.get(nb, ()):
+                            if nb2 not in chosen_set and nb2 not in frontier:
+                                frontier.append(nb2)
 
             chosen_pairs = sorted((by_gid[g] for g in chosen_gids), key=lambda p: p[0])
             out_rows: list[dict[str, Any]] = []
@@ -157,7 +176,10 @@ def _select_truespan_rows(
                     "global_id": gid,
                     "session_id": s.get("session_id"),
                     "facets": list(s.get("facets") or ()),
+                    "updates": list(s.get("updates") or ()),
                     "updated_by": list(s.get("updated_by") or ()),
+                    "after": list(s.get("after") or ()),
+                    "continued_by": list(s.get("continued_by") or ()),
                     "conflict_with": cf,
                     "z_score": float(s.get("z_score") or 0.0),
                 }
