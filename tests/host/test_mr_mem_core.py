@@ -358,3 +358,49 @@ def test_truespan_search_ranks_by_z_score_preserves_dag_and_restores_chronology(
     ).encode("utf-8")
     recency = client.search("昨天晚上吃了什么", top_k=1)
     assert [row["id"] for row in recency["data"]] == ["sb:N2692"]
+
+    # Causal episode chains via `after` and `continued_by` are preserved intact
+    reply["body"] = json.dumps(
+        {
+            "engine_mode": "truespan_v41",
+            "abstained": False,
+            "summaries": [
+                {
+                    "global_id": "N100",
+                    "session_id": "s1",
+                    "text": "上集：先确定了整体方案",
+                    "timestamp": "2026-11-01T10:00:00Z",
+                    "z_score": 2.1,
+                    "continued_by": ["N101"],
+                },
+                {
+                    "global_id": "N101",
+                    "session_id": "s1",
+                    "text": "中集：上线压测命中锚点",
+                    "timestamp": "2026-11-02T10:00:00Z",
+                    "z_score": 9.8,
+                    "after": ["N100"],
+                    "continued_by": ["N102"],
+                },
+                {
+                    "global_id": "N102",
+                    "session_id": "s1",
+                    "text": "下集：最终回滚与二次修复结果",
+                    "timestamp": "2026-11-03T10:00:00Z",
+                    "z_score": 2.3,
+                    "after": ["N101"],
+                },
+                {
+                    "global_id": "N200",
+                    "session_id": "s2",
+                    "text": "无关的高分单点干扰",
+                    "timestamp": "2026-11-05T10:00:00Z",
+                    "z_score": 6.5,
+                },
+            ],
+            "spans": [],
+            "data": [],
+        }
+    ).encode("utf-8")
+    chain_res = client.search("压测方案后续", top_k=3)
+    assert [row["id"] for row in chain_res["data"]] == ["sb:N100", "sb:N101", "sb:N102"]
