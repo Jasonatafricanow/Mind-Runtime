@@ -112,8 +112,8 @@ def test_proactive_http_full_loop_and_anti_spam_gates(tmp_path: Path) -> None:
         tk_a = tick(t0 + timedelta(minutes=5))
         assert tk_a["wake"] is None and "active_conversation" in str(tk_a["deferred_reasons"])
 
-        # 3. +10h (20:00 local): daytime & outside active window -> WakeSignal
-        t_wake = t0 + timedelta(hours=10)
+        # 3. +24h (next day 10:00 local, calibrated for 24h longing half-life) -> WakeSignal
+        t_wake = t0 + timedelta(hours=24)
         tk_ok = tick(t_wake)
         wake = tk_ok["wake"]
         assert tk_ok["allowed"] == 1 and isinstance(wake, dict)
@@ -160,13 +160,13 @@ def test_proactive_http_full_loop_and_anti_spam_gates(tmp_path: Path) -> None:
         assert _mr_mem_count(mem_dir) == mem_before
 
         # 7-8. Quiet hours (02:30 local) & next daytime (unanswered proactive) both defer
-        tk_q = tick(datetime(2026, 12, 8, 18, 30, tzinfo=UTC))
+        tk_q = tick(datetime(2026, 12, 9, 18, 30, tzinfo=UTC))
         assert tk_q["wake"] is None and "quiet_hours" in str(tk_q["deferred_reasons"])
-        t_next = datetime(2026, 12, 9, 2, 0, tzinfo=UTC)
+        t_next = datetime(2026, 12, 10, 2, 0, tzinfo=UTC)
         tk_w = tick(t_next)
         assert tk_w["wake"] is None and "awaiting_user_reply" in str(tk_w["deferred_reasons"])
 
-        # 9. User replies -> unlocks counter; +10h later proactive wake succeeds again
+        # 9. User replies -> unlocks counter; +24h later proactive wake succeeds again
         b2 = client.post(
             "/v1/turns/begin",
             json={
@@ -184,7 +184,7 @@ def test_proactive_http_full_loop_and_anti_spam_gates(tmp_path: Path) -> None:
             "raw_body_response": "太好了！",
         }
         assert client.post("/v1/turns/commit", json=c2_body).json()["ok"] is True
-        tk2 = tick(t_next + timedelta(hours=10))
+        tk2 = tick(t_next + timedelta(hours=24))
         w2 = tk2["wake"]
         assert tk2["allowed"] == 1 and isinstance(w2, dict)
 
