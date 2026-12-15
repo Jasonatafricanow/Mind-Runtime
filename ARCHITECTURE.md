@@ -6,7 +6,7 @@ hosts rely on, and the mistakes already made once. Authority order for anything 
 [ADRs](docs/adr), then historical design records. The scope freeze is
 [MR_ARCHITECTURE_LOCK_v1_1.md](docs/architecture/MR_ARCHITECTURE_LOCK_v1_1.md).
 
-Checked against `main` on 2026-12-15 (paired with `MR-Mem v0.4.2`).
+Checked against `main` on 2026-12-15 (paired with `MR-Mem v0.4.3`).
 
 ## 1. Core module dependencies
 
@@ -85,7 +85,11 @@ routes only, per binding under `/api/runtime-bindings/{binding_id}/…`.
 **Deliberate transitional double track (not a mistake to "fix" in passing).** `memory/` (the in-core
 store) and `integrations/lce*.py` (the direct LCE binding) predate MR-Mem becoming its own module. MR
 keeps them until MR-Mem's compile and readout settle, then wires MR-Mem in (in-process by default) per
-ADR-0036. LCE stays a standalone research and reproduction library; it is not being archived.
+ADR-0036. LCE stays a standalone research and reproduction library; it is not being archived. Note that
+the legacy `temporary Thread -> accepted LCE Baseline` projection delete-and-swap window exists solely
+on the Gen-1 transitional `lce_projection.py` path; Gen-2 `truespan_v41` persists canonical
+`spans + semantic_blocks` alongside read-only isolated `stretches` derived tables and has no `Thread`
+delete-and-replace window.
 
 ## 4. Rules a change must keep
 

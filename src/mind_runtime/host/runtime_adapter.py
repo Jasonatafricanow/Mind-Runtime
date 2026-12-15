@@ -33,6 +33,7 @@ Hard rules:
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -1205,6 +1206,30 @@ class MindRuntimeHostAdapter:
                 # retroactively fail the authoritative outbound lifecycle.
                 _logger.warning("consume inspiration material failed: %s", exc)
 
+    def _verify_inspiration_before_delivery(self, wake_id: str) -> tuple[bool, str]:
+        """Pre-delivery atomic H1 support interlock for wakes carrying an inspiration material."""
+        tick_ctx = self._pending_wake_contexts.get(wake_id)
+        if not isinstance(tick_ctx, dict) or tick_ctx.get("inspiration_material") is None:
+            return True, ""
+        worker = self._resolve_inspiration_worker()
+        verify_fn = getattr(worker, "verify_for_delivery", None) if worker is not None else None
+        if not callable(verify_fn):
+            return True, ""
+        try:
+            res = verify_fn(wake_id)
+        except Exception as exc:
+            _logger.warning(
+                "pre-delivery inspiration H1 verification failed (fail-closed) wake=%s: %s",
+                wake_id,
+                exc,
+            )
+            return False, f"inspiration_verify_error:{type(exc).__name__}"
+        if isinstance(res, Mapping):
+            if res.get("invalidated_by_support") is True or res.get("consumed") is False:
+                reason = str(res.get("reason") or "invalidated_by_support")
+                return False, reason
+        return True, ""
+
     def _resolve_tick_context(self, wake: WakeSignal) -> dict[str, Any] | None:
         if wake.wake_id in self._pending_wake_contexts:
             return self._pending_wake_contexts[wake.wake_id]
@@ -1480,6 +1505,59 @@ class MindRuntimeHostAdapter:
         )()
 
         if guard_res.disposition is ExpressionDisposition.ACCEPT:
+            insp_ok, insp_reason = self._verify_inspiration_before_delivery(wake_id)
+            if not insp_ok:
+                components = getattr(self._orchestrator, "cognitive_tick_components", None) or {}
+                lifecycle = (
+                    components.get("lifecycle")
+                    or components.get("intent_lifecycle")
+                    or getattr(self._orchestrator, "intent_lifecycle", None)
+                    or getattr(self._orchestrator, "_intent_lifecycle", None)
+                )
+                if lifecycle is not None:
+                    try:
+                        lifecycle.transition(
+                            scope=wake.scope,
+                            intent_id=wake.intent_id,
+                            to_status=IntentStatus.SUPERSEDED,
+                            reason_codes=(
+                                "inspiration_invalidated_by_support",
+                                insp_reason or "invalidated_by_support",
+                            ),
+                            occurred_at=now,
+                            idempotency_key=(
+                                f"proactive-insp-invalid-{wake.intent_id}-v{wake.intent_version}"
+                            ),
+                        )
+                    except Exception as exc:
+                        _logger.warning(
+                            "guard_proactive_prose inspiration invalidation transition failed: %s",
+                            exc,
+                        )
+                self._guard_admissions.pop(wake_id, None)
+                self._pending_exec_contexts.pop(wake_id, None)
+                self._pending_wake_contexts.pop(wake_id, None)
+                ticker = components.get("ticker")
+                if ticker is not None and hasattr(ticker, "_pending_wake_contexts"):
+                    ticker._pending_wake_contexts.pop(wake_id, None)
+                aborted = HostProactiveTurnResult(
+                    wake_id=wake.wake_id,
+                    interaction_id=wake.interaction_id,
+                    status=HostTurnStatus.ABORTED,
+                    outcome=HostStatus.FAILED,
+                    decision_context_ref=exec_ctx.context.context_id,
+                    expression_ref=None,
+                    debug_ref=f"debug-{wake.interaction_id}",
+                    disposition=ExpressionDisposition.REJECT,
+                    would_send=None,
+                    reason_codes=(
+                        "inspiration_invalidated_by_support",
+                        insp_reason or "invalidated_by_support",
+                    ),
+                )
+                self._proactive_turn_results[wake_id] = aborted
+                return aborted
+
             self._guard_admissions[wake_id] = _GuardAdmission(
                 disposition=ExpressionDisposition.ACCEPT,
                 guard_ref=getattr(guard_res, "guard_id", f"guard-{wake_id}"),

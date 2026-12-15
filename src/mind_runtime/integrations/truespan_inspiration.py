@@ -108,6 +108,27 @@ def _parse_narrow_material(raw: Any) -> InspirationMaterial | None:
     return None
 
 
+def _normalize_consume_detail(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize MR-Mem ``/v1/memory/inspirations/consume`` responses (v0.4.3 + legacy)."""
+    mat_raw = raw.get("material_id")
+    mat_id = str(mat_raw).strip() if isinstance(mat_raw, str) and mat_raw.strip() else None
+    invalidated = bool(raw.get("invalidated_by_support") is True)
+    if "consumed" in raw:
+        consumed = bool(raw.get("consumed") is True) and not invalidated
+    else:
+        consumed = (mat_id is not None) and not invalidated
+    if invalidated or not consumed:
+        mat_id = None
+    return {
+        "consumed": consumed,
+        "valid": bool(raw.get("valid", consumed)) and not invalidated,
+        "invalidated_by_support": invalidated,
+        "material_id": mat_id,
+        "status": str(raw["status"]) if raw.get("status") is not None else None,
+        "reason": str(raw.get("reason") or ""),
+    }
+
+
 class HttpTrueSpanInspirationPort:
     """HTTP transport binding over ``MrMemClient`` for TrueSpan inspiration narrow contract."""
 
@@ -134,17 +155,32 @@ class HttpTrueSpanInspirationPort:
         )
         return _parse_narrow_material(res.get("material"))
 
+    def consume_for_wake_detail(
+        self,
+        wake_id: str,
+        *,
+        now: datetime | None = None,
+        as_of: str | None = None,
+        verify_only: bool = False,
+    ) -> dict[str, Any]:
+        res = self._client.consume_inspiration_for_wake(
+            wake_id,
+            now=now.astimezone(UTC).isoformat() if now is not None else None,
+            as_of=as_of,
+            verify_only=verify_only,
+        )
+        return _normalize_consume_detail(res)
+
     def consume_for_wake(
         self,
         wake_id: str,
         *,
         now: datetime | None = None,
     ) -> str | None:
-        res = self._client.consume_inspiration_for_wake(
-            wake_id,
-            now=now.astimezone(UTC).isoformat() if now is not None else None,
-        )
-        mat_id = res.get("material_id")
+        detail = self.consume_for_wake_detail(wake_id, now=now, verify_only=False)
+        if detail["invalidated_by_support"] or not detail["consumed"]:
+            return None
+        mat_id = detail["material_id"]
         return str(mat_id).strip() if isinstance(mat_id, str) and mat_id.strip() else None
 
     def release_for_wake(self, wake_id: str) -> str | None:
@@ -205,20 +241,37 @@ class InProcessTrueSpanInspirationPort:
         res: Mapping[str, Any] = self._service.reserve_inspiration(payload)
         return _parse_narrow_material(res.get("material"))
 
-    def consume_for_wake(
+    def consume_for_wake_detail(
         self,
         wake_id: str,
         *,
         now: datetime | None = None,
-    ) -> str | None:
+        as_of: str | None = None,
+        verify_only: bool = False,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "user_id": self._user_id,
             "wake_id": wake_id,
         }
         if now is not None:
             payload["now"] = now.astimezone(UTC).isoformat()
+        if as_of is not None and as_of.strip():
+            payload["as_of"] = as_of.strip()
+        if verify_only:
+            payload["verify_only"] = True
         res: Mapping[str, Any] = self._service.consume_inspiration(payload)
-        mat_id = res.get("material_id")
+        return _normalize_consume_detail(res)
+
+    def consume_for_wake(
+        self,
+        wake_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> str | None:
+        detail = self.consume_for_wake_detail(wake_id, now=now, verify_only=False)
+        if detail["invalidated_by_support"] or not detail["consumed"]:
+            return None
+        mat_id = detail["material_id"]
         return str(mat_id).strip() if isinstance(mat_id, str) and mat_id.strip() else None
 
     def release_for_wake(self, wake_id: str) -> str | None:
@@ -382,24 +435,91 @@ class TrueSpanInspirationBackgroundWorker:
                 self._reserved_by_wake.pop(clean_wake, None)
         return material
 
-    def consume_for_wake(self, wake_id: str) -> str | None:
-        """Consume reserved inspiration material after successful outbound delivery (fail-soft)."""
+    def consume_for_wake_detail(
+        self,
+        wake_id: str,
+        *,
+        as_of: str | None = None,
+        verify_only: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically revalidate H1 support (and optionally consume) for ``wake_id``."""
         if not isinstance(wake_id, str) or not wake_id.strip():
-            return None
+            return {
+                "consumed": False,
+                "valid": False,
+                "invalidated_by_support": False,
+                "material_id": None,
+                "status": None,
+                "reason": "empty_wake_id",
+            }
         clean_wake = wake_id.strip()
         try:
-            material_id = self._port.consume_for_wake(clean_wake, now=self._now())
+            detail_fn = getattr(self._port, "consume_for_wake_detail", None)
+            if callable(detail_fn):
+                raw_detail = detail_fn(
+                    clean_wake,
+                    now=self._now(),
+                    as_of=as_of,
+                    verify_only=verify_only,
+                )
+                detail = _normalize_consume_detail(raw_detail)
+            elif verify_only:
+                with self._lock:
+                    held_id = self._reserved_by_wake.get(clean_wake)
+                detail = {
+                    "consumed": held_id is not None,
+                    "valid": held_id is not None,
+                    "invalidated_by_support": False,
+                    "material_id": held_id,
+                    "status": "RESERVED" if held_id is not None else None,
+                    "reason": "" if held_id is not None else "not_found",
+                }
+            else:
+                mat_id = self._port.consume_for_wake(clean_wake, now=self._now())
+                detail = {
+                    "consumed": mat_id is not None,
+                    "valid": mat_id is not None,
+                    "invalidated_by_support": False,
+                    "material_id": mat_id,
+                    "status": "CONSUMED" if mat_id is not None else None,
+                    "reason": "" if mat_id is not None else "not_consumed",
+                }
         except Exception as exc:  # noqa: BLE001 — fail-soft lifecycle boundary
             _logger.warning(
-                "TrueSpan inspiration consume_for_wake failed (fail-soft) wake=%s: %s",
+                "TrueSpan inspiration consume_for_wake_detail failed (fail-soft) wake=%s: %s",
                 clean_wake,
                 exc,
             )
-            return None
+            return {
+                "consumed": False,
+                "valid": False,
+                "invalidated_by_support": False,
+                "material_id": None,
+                "status": None,
+                "reason": f"error:{type(exc).__name__}",
+            }
 
-        with self._lock:
-            self._reserved_by_wake.pop(clean_wake, None)
-        return material_id
+        if not verify_only or detail["invalidated_by_support"] or not detail["consumed"]:
+            with self._lock:
+                self._reserved_by_wake.pop(clean_wake, None)
+        return detail
+
+    def verify_for_delivery(
+        self,
+        wake_id: str,
+        *,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        """Pre-delivery atomic H1 support interlock for a RESERVED proactive inspiration."""
+        return self.consume_for_wake_detail(wake_id, as_of=as_of, verify_only=True)
+
+    def consume_for_wake(self, wake_id: str) -> str | None:
+        """Consume reserved inspiration after atomic H1 support revalidation (fail-soft)."""
+        detail = self.consume_for_wake_detail(wake_id, verify_only=False)
+        if detail["invalidated_by_support"] or not detail["consumed"]:
+            return None
+        mat_id = detail["material_id"]
+        return str(mat_id).strip() if isinstance(mat_id, str) and mat_id.strip() else None
 
     def release_for_wake(self, wake_id: str) -> str | None:
         """Release reserved inspiration material on guard REJECT or delivery ABORT (fail-soft)."""
