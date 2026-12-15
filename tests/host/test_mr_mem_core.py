@@ -404,3 +404,49 @@ def test_truespan_search_ranks_by_z_score_preserves_dag_and_restores_chronology(
     ).encode("utf-8")
     chain_res = client.search("压测方案后续", top_k=3)
     assert [row["id"] for row in chain_res["data"]] == ["sb:N100", "sb:N101", "sb:N102"]
+
+
+def test_truespan_search_time_window_and_include_noop_passthrough(raw_service):
+    origin, seen, reply = raw_service
+    client = MrMemClient(origin, "u1", api_mode="truespan_v41")
+    reply["body"] = json.dumps(
+        {
+            "engine_mode": "truespan_v41",
+            "retrieval_mode": "time_window",
+            "abstained": False,
+            "summaries": [],
+            "spans": [
+                {
+                    "span_id": "M1.1",
+                    "speaker": "user",
+                    "timestamp": "2026-12-15T04:10:00Z",
+                    "full_text": "晚安宝宝",
+                    "is_noop": True,
+                }
+            ],
+            "data": [],
+        }
+    ).encode("utf-8")
+
+    with pytest.raises(ValueError, match="include_noop=True"):
+        client.truespan_search("晚安", include_noop=True)
+
+    res = client.truespan_search(
+        "",
+        time_from="2026-12-15T00:00:00Z",
+        time_to="2026-12-15T04:30:00Z",
+        include_spans=True,
+        include_noop=True,
+        overview_mode="off",
+    )
+    assert res["retrieval_mode"] == "time_window"
+    assert len(res["spans"]) == 1
+    assert len(seen) == 1
+    sent_path, _, sent_raw = seen[0]
+    sent_body = json.loads(sent_raw.decode("utf-8"))
+    assert sent_path == "/v1/memory/search"
+    assert sent_body["query"] == ""
+    assert sent_body["time_from"] == "2026-12-15T00:00:00Z"
+    assert sent_body["time_to"] == "2026-12-15T04:30:00Z"
+    assert sent_body["include_noop"] is True
+    assert sent_body["overview_mode"] == "off"
