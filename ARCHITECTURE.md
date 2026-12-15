@@ -6,7 +6,7 @@ hosts rely on, and the mistakes already made once. Authority order for anything 
 [ADRs](docs/adr), then historical design records. The scope freeze is
 [MR_ARCHITECTURE_LOCK_v1_1.md](docs/architecture/MR_ARCHITECTURE_LOCK_v1_1.md).
 
-Checked against `main` on 2026-12-15 (paired with `MR-Mem v0.4.3`).
+Checked against `main` on 2026-12-15 (paired with `MR-Mem v0.4.4`).
 
 ## 1. Core module dependencies
 

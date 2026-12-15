@@ -65,8 +65,8 @@ docker run -d --name mind-runtime \
 | `MR_HTTP_TOKEN` | *(required for auth)* | Bearer token for normal runtime & proactive host calls |
 | `MR_HTTP_ADMIN_TOKEN` | *(required when enforced)* | Dedicated bearer token for administrative endpoints |
 | `MR_PERSONAS_DIR` | *(empty)* | Optional external mounted directory of persona configs (zero private personas ship in this repo) |
-| `MR_MEM_URL` | *(empty)* | Optional HTTP URL of a standalone [MR-Mem](https://github.com/Jasonatafricanow/MR-Mem) (`v0.4.3`) service |
-| `MR_MEM_API_MODE` | `legacy` (`truespan_v41` for Gen-2) | Selects Gen-2 `TrueSpan v0.4.3` (`/v1/memory/*`) or legacy (`/add`, `/search`) sidecar contract |
+| `MR_MEM_URL` | *(empty)* | Optional HTTP URL of a standalone [MR-Mem](https://github.com/Jasonatafricanow/MR-Mem) (`v0.4.4`) service |
+| `MR_MEM_API_MODE` | `legacy` (`truespan_v41` for Gen-2) | Selects Gen-2 `TrueSpan v0.4.4` (`/v1/memory/*`) or legacy (`/add`, `/search`) sidecar contract |
 | `MR_MEM_AGENTS` | *(empty = all)* | Optional comma-separated agent allowlist; isolate multi-agent writes per `agent:<id>:*` namespace to prevent cross-agent false consensus |
 | `MR_MEM_TOKEN_ENV` | `MRMEM_AML_TOKEN` | Environment variable name holding the MR-Mem bearer token |
 | `MR_TRUESPAN_INSPIRATION_ENABLED` | `0` (off) | Enables narrow-contract `TrueSpanInspirationPort` polling behind `IntentEngine` + `DeterministicActionPolicy` |
@@ -122,15 +122,15 @@ src/mind_runtime/pipeline/checkpoints.py
 
 Bindings are checked before use rather than inferred from arbitrary paths. Multi-binding setups use separate registry entries and storage paths.
 
-### Memory and retrieval (`MR-Mem v0.4.3` dual-modality integration)
+### Memory and retrieval (`MR-Mem v0.4.4` dual-modality integration)
 
 Mind Runtime ships as a lightweight host baseline with **zero mandatory vector-database dependencies**, and enforces one invariant across every memory transport: **retrieved memories are candidate context only and never possess write authority over Mind Runtime canonical facts, state, or intents.**
 
-Standalone [`Jasonatafricanow/MR-Mem`](https://github.com/Jasonatafricanow/MR-Mem) (`v0.4.3`) connects through two explicit modalities (details in [docs/mr-mem-core.md](docs/mr-mem-core.md)):
+Standalone [`Jasonatafricanow/MR-Mem`](https://github.com/Jasonatafricanow/MR-Mem) (`v0.4.4`) connects through two explicit modalities (details in [docs/mr-mem-core.md](docs/mr-mem-core.md)):
 
 - **Inline `Stage 3–5` admission (`<mr_mem_proposal>` / `SemanticDelta`)**: When the host Body LLM emits structured `<mr_mem_proposal>` trailers alongside a reply, runtime code strips the trailer before user output and submits raw turns + `inline_proposal` via `truespan_add` so MR-Mem performs deterministic validation and state settlement with zero extra compilation LLM calls on the fast path, reporting `admitted_fast_path / admitted_auto_repair / fallback_total / by_reason` under `GET /health` `telemetry.inline_proposal`.
 - **Full-managed `TrueSpan` HTTP sidecar (`MR_MEM_API_MODE=truespan_v41`)**: Supplies full `/v1/memory/{add,search,sleep}` readout (with `as_of`, `time_from / time_to / include_spans / include_noop`, 5-edge causal DAG closure preservation in `_select_truespan_rows`, `is_sealed = 1` physical forget sealing, and on-demand `[FORGET]` tombstones) plus the narrow-contract `TrueSpanInspirationPort` (atomic `wake_id` lease with pre-delivery `H1` support revalidation that aborts delivery on concurrent `forgets`/`updates` invalidation, and 24h `CONSUMED -> DISMISSED` rebuttal negative ledger, disabled by default).
-- **Multi-agent false-consensus isolation**: Multi-agent deployments must scope writes via `MR_MEM_AGENTS` and per-agent `user_id` namespaces (`agent:<id>:*` / `per_user` SQLite isolation); cross-agent sharing must remain read-only or `read_tier="abstract_only"` because `MR-Mem v0.4.3` does not implement multi-agent consensus over shared writable pools.
+- **Multi-agent false-consensus isolation**: Multi-agent deployments must scope writes via `MR_MEM_AGENTS` and per-agent `user_id` namespaces (`agent:<id>:*` / `per_user` SQLite isolation); cross-agent sharing must remain read-only or `read_tier="abstract_only"` because `MR-Mem v0.4.4` does not implement multi-agent consensus over shared writable pools.
 
 The memory layer separates stored records from retrieval.
 
