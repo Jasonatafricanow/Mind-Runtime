@@ -487,7 +487,7 @@ class MrMemClient:
 
     def truespan_search(
         self,
-        query: str,
+        query: str = "",
         *,
         session_id: str | None = None,
         preset: str = "v4.1_interactive",
@@ -495,15 +495,45 @@ class MrMemClient:
         include_proposal_context: bool = False,
         include_inspiration_piggyback: bool = False,
         compile_profile: str | None = None,
+        include_spans: bool = True,
+        include_noop: bool = False,
+        time_from: str | None = None,
+        time_to: str | None = None,
+        filter_session_id: str | None = None,
+        overview_mode: str | None = None,
+        include_standing: bool = True,
     ) -> dict[str, Any]:
-        """TrueSpan v4.1+ `/v1/memory/search` with optional pre-turn proposal context."""
-        if not query.strip() or len(query) > 4096:
-            raise ValueError("MR-Mem TrueSpan query needs 1..4096 characters")
+        """TrueSpan v4.1+ `/v1/memory/search` with time-window replay and proposal context."""
+        has_time_window = bool(
+            (isinstance(time_from, str) and time_from.strip())
+            or (isinstance(time_to, str) and time_to.strip())
+        )
+        q_clean = query.strip()
+        if (not q_clean and not has_time_window) or len(query) > 4096:
+            raise ValueError(
+                "MR-Mem TrueSpan query needs 1..4096 characters (or time_from/time_to)"
+            )
+        if include_noop and not has_time_window:
+            raise ValueError("MR-Mem TrueSpan include_noop=True requires time_from or time_to")
         payload: dict[str, Any] = {
             "user_id": self.user_id,
-            "query": query.strip(),
+            "query": q_clean,
             "preset": preset,
         }
+        if not include_spans:
+            payload["include_spans"] = False
+        if include_noop:
+            payload["include_noop"] = True
+        if not include_standing:
+            payload["include_standing"] = False
+        if time_from is not None and time_from.strip():
+            payload["time_from"] = time_from.strip()
+        if time_to is not None and time_to.strip():
+            payload["time_to"] = time_to.strip()
+        if filter_session_id is not None and filter_session_id.strip():
+            payload["filter_session_id"] = filter_session_id.strip()
+        if overview_mode is not None and overview_mode.strip():
+            payload["overview_mode"] = overview_mode.strip()
         if session_id is not None and session_id.strip():
             payload["session_id"] = session_id.strip()
         if as_of is not None:
