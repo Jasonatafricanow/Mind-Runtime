@@ -41,7 +41,7 @@ MR_HTTP_ADMIN_TOKEN="<admin-token>" \
 Build and run using the root `Dockerfile` (non-root user `mindruntime`, persistent storage volume `/data/mind-runtime`, port `8881`, built-in `GET /health` healthcheck):
 
 ```bash
-docker build -t mind-runtime:0.2.1 .
+docker build -t mind-runtime:0.3.2 .
 docker run -d --name mind-runtime \
   -p 127.0.0.1:8881:8881 \
   -v mind-runtime-data:/data/mind-runtime \
@@ -51,9 +51,10 @@ docker run -d --name mind-runtime \
   -e MR_USER_ID="default" \
   -e MR_USER_TZ="Asia/Shanghai" \
   -e MR_MEM_URL="http://mr-mem:8765" \
+  -e MR_MEM_API_MODE="truespan_v41" \
   -e MR_MEM_TOKEN_ENV="MRMEM_AML_TOKEN" \
   -e MRMEM_AML_TOKEN="<mrmem-token>" \
-  mind-runtime:0.2.1
+  mind-runtime:0.3.2
 ```
 
 ## Configuration & Security
@@ -64,8 +65,11 @@ docker run -d --name mind-runtime \
 | `MR_HTTP_TOKEN` | *(required for auth)* | Bearer token for normal runtime & proactive host calls |
 | `MR_HTTP_ADMIN_TOKEN` | *(required when enforced)* | Dedicated bearer token for administrative endpoints |
 | `MR_PERSONAS_DIR` | *(empty)* | Optional external mounted directory of persona configs (zero private personas ship in this repo) |
-| `MR_MEM_URL` | *(empty)* | Optional HTTP URL of an [MR-Mem](https://github.com/Jasonatafricanow/MR-Mem) service |
+| `MR_MEM_URL` | *(empty)* | Optional HTTP URL of a standalone [MR-Mem](https://github.com/Jasonatafricanow/MR-Mem) (`v0.4.2`) service |
+| `MR_MEM_API_MODE` | `legacy` (`truespan_v41` for Gen-2) | Selects Gen-2 `TrueSpan v0.4.2` (`/v1/memory/*`) or legacy (`/add`, `/search`) sidecar contract |
+| `MR_MEM_AGENTS` | *(empty = all)* | Optional comma-separated agent allowlist; isolate multi-agent writes per `agent:<id>:*` namespace to prevent cross-agent false consensus |
 | `MR_MEM_TOKEN_ENV` | `MRMEM_AML_TOKEN` | Environment variable name holding the MR-Mem bearer token |
+| `MR_TRUESPAN_INSPIRATION_ENABLED` | `0` (off) | Enables narrow-contract `TrueSpanInspirationPort` polling behind `IntentEngine` + `DeterministicActionPolicy` |
 | `MR_USER_ID` | `user` (compose: `default`) | Logical user namespace for storage and memory queries |
 | `MR_USER_TZ` | `Asia/Shanghai` | User timezone used for temporal windows and scheduling |
 | `MR_STORAGE_ROOT` | `/data/mind-runtime` | Persistent SQLite storage root |
@@ -118,10 +122,15 @@ src/mind_runtime/pipeline/checkpoints.py
 
 Bindings are checked before use rather than inferred from arbitrary paths. Multi-binding setups use separate registry entries and storage paths.
 
-### Memory and retrieval
+### Memory and retrieval (`MR-Mem v0.4.2` dual-modality integration)
 
-The current MR-Mem core can supply full Search readout through the existing historical-context port.
-See [core integration and native incremental delivery](docs/mr-mem-core.md).
+Mind Runtime ships as a lightweight host baseline with **zero mandatory vector-database dependencies**, and enforces one invariant across every memory transport: **retrieved memories are candidate context only and never possess write authority over Mind Runtime canonical facts, state, or intents.**
+
+Standalone [`Jasonatafricanow/MR-Mem`](https://github.com/Jasonatafricanow/MR-Mem) (`v0.4.2`, verified in CI against `6d33af64`) connects through two explicit modalities (details in [docs/mr-mem-core.md](docs/mr-mem-core.md)):
+
+- **Inline `Stage 3–5` admission (`<mr_mem_proposal>` / `SemanticDelta`)**: When the host Body LLM emits structured `<mr_mem_proposal>` trailers alongside a reply, runtime code strips the trailer before user output and submits raw turns + `inline_proposal` via `truespan_add` so MR-Mem performs deterministic validation and state settlement with zero extra compilation LLM calls on the fast path.
+- **Full-managed `TrueSpan` HTTP sidecar (`MR_MEM_API_MODE=truespan_v41`)**: Supplies full `/v1/memory/{add,search,sleep}` readout (with `as_of`, `time_from / time_to / include_spans / include_noop`, 5-edge causal DAG closure preservation in `_select_truespan_rows`, `is_sealed = 1` physical forget sealing, and on-demand `[FORGET]` tombstones) plus the narrow-contract `TrueSpanInspirationPort` (atomic `wake_id` lease and 24h `CONSUMED -> DISMISSED` rebuttal negative ledger, disabled by default).
+- **Multi-agent false-consensus isolation**: Multi-agent deployments must scope writes via `MR_MEM_AGENTS` and per-agent `user_id` namespaces (`agent:<id>:*` / `per_user` SQLite isolation); cross-agent sharing must remain read-only or `read_tier="abstract_only"` because `MR-Mem v0.4.2` does not implement multi-agent consensus over shared writable pools.
 
 The memory layer separates stored records from retrieval.
 
@@ -300,14 +309,7 @@ The following are not complete production claims:
 
 Research experiments that do not belong in the runtime are kept separate or moved to LCE.
 
-**Transitional memory paths (deliberate).** MR-Mem is MR's memory module (optional inside MR, also
-usable on its own), and LCE is the research library behind it. Two paths in this repository predate
-MR-Mem becoming a separate module: the in-core canonical memory store (`src/mind_runtime/memory/`) and
-the direct LCE adapter (`src/mind_runtime/integrations/lce*.py`). MR is modular, so the old store can be
-cut out and MR-Mem wired in its place; that is not done yet because MR-Mem's compile and readout are
-still changing quickly after the AML 2026 review, and wiring it in early would mean changing both sides
-on every iteration. The order of the switch is recorded in
-[ADR-0036](docs/adr/0036-memory-authority-consolidates-on-mr-mem.md).
+**Transitional memory paths (deliberate).** [`MR-Mem`](https://github.com/Jasonatafricanow/MR-Mem) (`v0.4.2`) is the standalone semantic memory engine and optional memory module for Mind Runtime, while LCE remains the standalone research and reproduction library. Two paths in this repository predate MR-Mem stabilizing as a separate module: the in-core canonical memory store (`src/mind_runtime/memory/`) and the direct LCE adapter (`src/mind_runtime/integrations/lce*.py`). In production `truespan_v41` deployments, Mind Runtime already talks to `MR-Mem v0.4.2` via `MrMemClient` and `TrueSpanInspirationPort` (with `MR_MEMORY_ENABLED` and `MR_LCE_ENABLED` off); retiring the remaining in-core legacy store and direct LCE binding follows the staged gates recorded in [ADR-0036](docs/adr/0036-memory-authority-consolidates-on-mr-mem.md) (see its `2026-12-15 Status Note`).
 
 ## Verification
 

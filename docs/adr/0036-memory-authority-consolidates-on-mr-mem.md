@@ -183,3 +183,11 @@ contracts in sync is the price of that waiting period, and it grows with every m
 runtime boundaries by data authority, and retire the original once the extracted module is wired in.
 A research library that outside developers can reproduce from is a consumer in its own right
 and may stay a separate repository, as long as the production path does not depend on it.
+
+## 2026-12-15 Status Note
+
+Recorded without altering the historical 2026-12-05 decision body above:
+
+- **MR-Mem baseline & `lce-core` decoupling**: `Jasonatafricanow/MR-Mem` has reached `v0.4.2` (`6d33af64`, pinned in `.github/workflows/quality.yml` `mrmem-core`) and removed its runtime `lce-core` dependency (`lce = []` in `MR-Mem/pyproject.toml`). Mind Runtime's production TrueSpan integration (`src/mind_runtime/integrations/mr_mem_core.py`, `truespan_inline_adapter.py`, `truespan_inspiration.py`) has zero `lce-core` dependency and connects to `MR-Mem v0.4.2` via two explicit modalities: inline `<mr_mem_proposal>` (`Stage 3–5` fast path) and full-managed `truespan_v41` HTTP sidecar (`/v1/memory/{add,search,sleep}`, `time_from / time_to / include_spans / include_noop`, 5-edge causal DAG closure protection, `is_sealed = 1` physical forget sealing, and `TrueSpanInspirationPort` atomic leases + 24h `CONSUMED -> DISMISSED` rebuttal ledger).
+- **Multi-agent write boundary**: In `MR-Mem v0.4.2`, `contradicts` dual-active reconciliation is single-agent / single-tenant only; multi-agent Mind Runtime deployments enforce write isolation via `MR_MEM_AGENTS` and disjoint per-agent `user_id` namespaces (`agent:<id>:*` backed by `per_user` SQLite isolation) and restrict cross-agent sharing to read-only or `read_tier="abstract_only"`.
+- **Remaining migration steps**: Mind Runtime retains its lightweight in-core `memory/` store and transitional `integrations/lce*.py` behind opt-in flags until Step P/3/4 parity and deprecation gates are formally executed. In all modes, Mind Runtime's core invariants remain unchanged: default install requires no vector database, retrieved memories are context candidates only (never write authority), and `facts/` remains Mind Runtime's factual authority.

@@ -1,116 +1,114 @@
-# Current MR-Mem core integration
+# Current MR-Mem Core Integration (`MR-Mem v0.4.2`)
 
-This composition consumes the current MR-Mem service through its existing HTTP
-contract. Verified core revision: `bb0d296dfa60718740e7cbb3f99002f360c66b00`.
-It replaces neither MR state authority nor the core's algorithms.
+This composition connects Mind Runtime to the standalone [`Jasonatafricanow/MR-Mem`](https://github.com/Jasonatafricanow/MR-Mem) service through its HTTP contract (`src/mind_runtime/integrations/mr_mem_core.py`) or in-process seam.
+Verified core baseline pinned in `.github/workflows/quality.yml`: **`MR-Mem v0.4.2`** (`6d33af64a992d8b75b09328ee19b9c4063c0d2e1`, aligned with subsequent `v0.4.2` documentation updates).
+It replaces neither Mind Runtime state authority (`facts/`, `state/`, `intents/`) nor MR-Mem's retrieval and compilation algorithms.
 
-## Read and explicit core operations
+## Integration Modalities & Configuration
 
-Set `MR_MEM_CORE_ENABLED=true`, `MR_MEM_URL` to the service origin, and
-`MR_USER_ID` to the logical user already present in that instance. When needed,
-set `MR_MEM_TOKEN_ENV` to the name of the environment variable holding its token.
-`MR_MEM_TIMEOUT` defaults to 120 seconds. Keep `MR_MEMORY_ENABLED`,
-`MR_LCE_ENABLED`, `MR_LCE_INSPIRATION_ENABLED` and `SEMANTIC_DELTA_V1_ENABLED` off.
-The new reader and the legacy writers are mutually exclusive.
-If a DecisionContext configuration is supplied, its `allowed_history_kinds` must
-explicitly include `memory.mr_mem_projection`; composition rejects a missing
-allowlist entry rather than silently dropping the new history. Its existing
-history/render budgets still apply. The production SURFACE_V1 renderer carries
-admitted history to Body; legacy HI-2 summary rendering is not full memory text.
+Mind Runtime remains a lightweight host baseline with zero mandatory vector-database dependencies. Retrieved memory items are **context candidates only** and never possess direct write authority over Mind Runtime canonical facts, state, or intents.
 
-Programmatic composition uses the same interface:
+Two integration modalities are supported against `MR-Mem v0.4.2`:
+
+1. **Inline Host-Driven Mode (`Stage 3–5` `<mr_mem_proposal>` / `SemanticDelta` admission)**:
+   - Used when Mind Runtime's Body LLM emits structured `<mr_mem_proposal>` trailers alongside a conversational turn (`src/mind_runtime/integrations/truespan_inline_adapter.py`) or commits verified `SemanticDelta` candidates.
+   - Runtime code strips the hidden trailer before user display, forwards raw messages + `inline_proposal` via `MrMemClient.truespan_add(...)`, and lets MR-Mem run deterministic set-bijection validation, lifecycle settlement, and `O(Δ)` indexing with zero extra compilation LLM calls on the fast path (degrading cleanly to incremental compilation on malformed proposals).
+2. **Full-Managed `TrueSpan` HTTP Sidecar Mode (`MR_MEM_API_MODE=truespan_v41`)**:
+   - Used when MR-Mem operates as a standalone sidecar service (`POST /v1/memory/{add,search,sleep}` and `/v1/memory/inspirations/{reserve,consume,release,dismiss}`).
+   - Set `MR_MEM_CORE_ENABLED=true`, `MR_MEM_API_MODE=truespan_v41`, `MR_MEM_URL` to the service origin, `MR_USER_ID` (or per-agent namespaces) to the logical user/scope, and `MR_MEM_TOKEN_ENV` to the environment variable holding the bearer token (`MR_MEM_TIMEOUT_S` defaults to `30` in `http_server.py`; `MrMemClient.timeout` defaults to `120.0`).
+   - Keep legacy in-core memory writers (`MR_MEMORY_ENABLED`, `MR_LCE_ENABLED`, `MR_LCE_INSPIRATION_ENABLED`, `SEMANTIC_DELTA_V1_ENABLED`) off when running the external `MR-Mem` reader; the external reader and legacy writers remain mutually exclusive.
+   - If a `DecisionContext` configuration is supplied, `allowed_history_kinds` must explicitly include `memory.mr_mem_projection`; composition rejects a missing allowlist entry rather than silently dropping history. The production `SURFACE_V1` renderer carries admitted history to Body.
+
+### Multi-Agent Scope Isolation (`MR_MEM_AGENTS`)
+
+`MR-Mem v0.4.2` scopes `contradicts` dual-active reconciliation strictly to single-agent / single-tenant stores and does **not** provide multi-agent quorum consensus over a shared writable pool. When running `MultiAgentRuntimePool`:
+
+- Use `MR_MEM_AGENTS` (comma-separated agent allowlist) to restrict which agents attach to MR-Mem, and assign each writing agent an isolated `user_id` / namespace (e.g., `agent:<id>:*`) backed by physically separate `per_user` SQLite stores.
+- Cross-agent reads must use read-only tokens or `read_tier="abstract_only"` projections so one agent cannot silently overwrite or create false consensus in another agent's canonical memory.
+
+### Programmatic Composition
 
 ```python
 from mind_runtime.host.xiyue_adapter import default_adapter
 from mind_runtime.integrations.mr_mem_core import MrMemClient
 
-core = MrMemClient("http://127.0.0.1:8765", user_id="user")
-adapter = default_adapter(user_id="user", mr_mem=core)
-# After the host durably records actual messages, preserving source timestamps:
-core.add(request_id="stable-batch-id", session_id="native-session-id", messages=[
-    {"role": "user", "content": "Original source text", "timestamp": 1793836800000},
-])
-core.search("Original source text")
+core = MrMemClient(
+    "http://127.0.0.1:8882",
+    user_id="agent:xiyue:default",
+    api_mode="truespan_v41",
+    compile_profile="companion",
+)
+adapter = default_adapter(user_id="agent:xiyue:default", mr_mem=core)
+
+# Durable write (with optional inline_proposal from Body):
+core.truespan_add(
+    request_id="stable-batch-id",
+    session_id="native-session-id",
+    messages=[{"role": "user", "content": "Original source text", "timestamp": "2026-12-15T10:00:00Z"}],
+)
+
+# Full TrueSpan v0.4.2 search (semantic, bitemporal cutoff, or episodic time-window):
+res = core.truespan_search(
+    "Original source text",
+    as_of="2026-12-15T12:00:00Z",
+    include_spans=True,
+    include_standing=True,
+    overview_mode="auto",
+)
+window_res = core.truespan_search(
+    "",
+    time_from="2026-12-14",
+    time_to="2026-12-15",
+    include_spans=True,
+    include_noop=True,
+)
 core.health()
 assert adapter.memory is core
 ```
 
-`HistoricalContextPort` calls the same full Search endpoint before appraisal.
-The service selects and renders SBs, Lines, stretches, standing instructions,
-raw snippets and configured decision notes. MR preserves returned order and
-whole item text within its existing item/character budget. It does not run a
-second BM25 pass, reranker or model. A broken enabled core fails the turn's
-existing history read; it is never silently reported as successful empty memory.
-The host's established failure/readiness handling remains in force.
+## `TrueSpan v0.4.2` Protocol Capabilities (`truespan_v41`)
 
-The current Search wire schema provides result IDs and rendered content, not
-per-item raw SourceRefs or a caller-specified knowledge cutoff. Context references
-are explicitly scoped **result locators**, not verified raw Evidence. This path
-reads the service's current projection and is not a time-travel reconstruction.
-Source edits/invalidation, attention policy and private-display decisions are not
-implemented by parsing or rewriting core output. Retrieval cannot write MR facts,
-state or intents. Algorithm quality and real model behavior are separate checks.
+`MrMemClient` (`src/mind_runtime/integrations/mr_mem_core.py`) implements the current `truespan_v41` contract (while preserving `api_mode="legacy"` for backward compatibility with `/add` and `/search`):
 
-HTTP `/admin/flush` is instance-wide. `core.flush()` refuses by default; only
-`MrMemClient(..., exclusive_instance=True)` or `MR_MEM_EXCLUSIVE_INSTANCE=true`
-permits it for an explicitly dedicated instance. No ordinary read or native
-commit invokes admin Flush. Background compilation and compile-before-search
-retain the core's own configured policy, including any model calls it enables.
+1. **Rich Query, Bitemporal Cutoff & Episodic Time-Window Replay (`truespan_search`)**:
+   - Supports `as_of` bitemporal visibility cutoffs, `time_from` / `time_to` (including symmetric `YYYY-MM-DD` bounds) for empty-query chronological replay, `include_spans`, `include_noop` (strictly rejected unless `time_from` or `time_to` is provided), `filter_session_id`, `overview_mode` (`"auto" | "always" | "off"`), `include_standing`, `include_proposal_context`, `include_inspiration_piggyback`, and `compile_profile`.
+2. **Host-Side 5-Edge Causal DAG Closure Protection (`_select_truespan_rows`)**:
+   - TrueSpan emits `summaries` in chronological order (`N1 -> N_last`). `_select_truespan_rows` respects `abstained=True` (returning `[]`), ranks candidate blocks by `z_score` (plus optional `decision_prob` and relative-time recency tie-break), performs bidirectional BFS across all 5 causal/state edges (`updates`, `updated_by`, `after`, `continued_by`, `conflict_with`) up to `top_k` so host truncation never severs multi-turn cause/effect or supersession chains, appends `[CONFLICT_WITH: ...]` markers on dual-active conflicts, and restores chronological order for LLM readability.
+3. **Physical Forget Sealing & On-Demand `[FORGET]` Tombstones**:
+   - Under `truespan_v41`, `forgets` marks user source spans and adjacent assistant echoes `is_sealed = 1` so sealed spans are physically excluded across normal retrieval, `raw_fallback_z`, and time-window replay (`include_noop=True` never surfaces sealed spans). When a query targets a sealed forget topic, MR-Mem returns zero-verbatim third-person `[FORGET]` tombstones (`spans: []`).
+   - Context references returned to `HistoricalContextPort` remain explicitly scoped **result locators**, not self-authorizing raw Evidence. A broken enabled core fails the turn's history read fail-closed (`MrMemUnavailable`); it is never silently downgraded to empty memory.
+4. **Proactive Inspiration Narrow Contract (`TrueSpanInspirationPort`)**:
+   - `src/mind_runtime/integrations/truespan_inspiration.py` defines transport-agnostic `TrueSpanInspirationPort` (`HttpTrueSpanInspirationPort` and `InProcessTrueSpanInspirationPort`) and `TrueSpanInspirationBackgroundWorker` (zero `lce-core` dependency; default `MR_TRUESPAN_INSPIRATION_ENABLED` off and `tick_refresh_mode="queue_only"` with 0 LLM calls on routine ticks).
+   - Follows **Opportunity ≠ Permission**: inspiration material is reserved only after `IntentEngine(minimum_initiative)` and `DeterministicActionPolicy(ALLOW)` authorize proactive contact.
+   - Atomic `wake_id` lease lifecycle: `reserve_inspiration` (`POST /v1/memory/inspirations/reserve`) -> `consume_inspiration_for_wake` (`COMMIT`) or `release_inspiration_for_wake` (`REJECT/ABORT`), with timeout reclamation and idempotent replay across restarts.
+   - **24-hour post-delivery rebuttal negative ledger**: after a proactive inspiration is consumed, the next user turn within the follow-up window receives a compact rebuttal hint (`build_proactive_inspiration_dismiss_hint`). If the user rejects the inference, `<mr_mem_proposal>` carries `dismissed_inspiration_ids` and Mind Runtime calls `dismiss_inspiration` (`CONSUMED -> DISMISSED`), permanently blacklisting the underlying `pair_sig` in MR-Mem without mutating canonical `facts/`.
+5. **Administrative Operations**:
+   - `POST /admin/flush` (legacy mode) is instance-wide; `core.flush()` refuses unless `exclusive_instance=True` or `MR_MEM_EXCLUSIVE_INSTANCE=true`.
+   - `core.purge(session_id=..., record_ids=...)` invokes `/admin/purge` with the dedicated admin token (`admin_token_env`) for cascading erasure bound to `user_id`.
+   - `core.truespan_sleep(...)` triggers `/v1/memory/sleep` zero-LLM consolidation and optional inspiration discovery.
 
-## Optional Hermes durable-history delivery
+## Optional Hermes Durable-History Delivery (Legacy `/add` Journal Path)
 
-Apply the existing MR gateway patch first, then inspect/apply:
+For gateways still using the legacy Hermes durable-history hook (`xiyue/apply_core_memory_patch.py`):
 
 ```text
 python xiyue/apply_core_memory_patch.py --check --gateway-run-py <gateway/run.py>
 python xiyue/apply_core_memory_patch.py --apply --gateway-run-py <gateway/run.py>
 ```
 
-This tool rejects drift and the competing old native patch. It preserves newline
-style and is idempotent. Applying it to a real gateway is a deployment action;
-no real gateway or production data was changed for implementation verification.
-
 Enable `MR_MEM_NATIVE_HTTP_ENABLED=true` and provide:
 
 - `MR_MEM_NATIVE_JOURNAL`: absolute path of a dedicated metadata SQLite journal;
-- `MR_MEM_NATIVE_BASELINE`: explicit nonnegative native message-ID cutoff that
-  excludes already processed history (`0` deliberately permits a full backfill).
+- `MR_MEM_NATIVE_BASELINE`: explicit nonnegative native message-ID cutoff excluding already processed history (`0` permits a full backfill).
 
-The baseline is an operational exclusion, not proof those rows were compiled.
-Use the verified native cutoff for the existing dataset; do not infer it from
-file modification time or the maximum date in an unrelated archive.
+Before MR reads, the hook verifies enrolled sessions against registered source fingerprints; only after a successful MR commit does it ship unseen rows above the baseline. Pending batches are frozen before HTTP and replayed idempotently after lost receipts or restarts.
 
-Before MR reads, the hook verifies the current and previously enrolled sessions
-against fingerprints of registered sources. Only after a successful MR commit
-does it send unseen rows above the baseline to Add. The native DB is opened
-read-only; timestamps, roles and text are preserved. The journal stores source
-IDs, fingerprints, batch status and binding metadata, no message bodies. The core's
-existing AML ingestion store retains its input copy under its established policy;
-the original host DB remains the native source authority.
-
-Pending batches are frozen before HTTP and replayed with exactly the same IDs and
-payload after lost responses/restarts. A failed memory upload records `pending`
-on `agent._mr_native_memory_status`, without rerunning Body or undoing a successful
-MR commit. Add acceptance does not certify compilation completion. Retry occurs
-on a later successful commit. Never-enrolled sessions are not automatically read.
-The gateway's single-writer lifecycle and an in-process lock serialize delivery;
-the journal is not a multi-process queue or an atomic cross-database snapshot.
-
-The current core API is append-only and lacks native edit/delete invalidation.
-An edited, deleted or hidden enrolled message **blocks the next history read**
-with `NativeSourceChanged`; no changed version is silently appended or represented
-as reconciled. Such a dataset needs explicit core reconciliation before reuse.
-This is a deliberate limit, not the invalidation implementation from the older
-`3aa8f74` integration branch. Historical baseline rows excluded from enrollment
-are outside this adapter's freshness guarantee.
+Note on this legacy Hermes journal adapter: unlike `truespan_v41`'s `forgets` sealing and `/v1/memory/purge`, the legacy `/add` delivery journal itself does not execute automatic edit/delete reconciliation; if an already enrolled native row is edited, deleted, or hidden in the host SQLite DB, the hook deliberately **blocks the next history read** with `NativeSourceChanged` until explicit reconciliation is performed.
 
 ## Verification
 
-`tests/host/test_mr_mem_core*.py` covers HTTP receipt validation, bound user,
-transport failure, current Search -> MR context, budgets, restart and replay.
-`tests/host/test_mr_mem_delivery.py` covers incremental-only delivery, lost receipts,
-source-change blocking and the actual rendered gateway hook lifecycle.
-`xiyue/tests/test_current_mr_mem_core.py` runs the real paired core and HTTP server
-with a deterministic fixture compiler: Add -> compile -> Line/raw Search,
-isolation, conflicting replay, Flush and restart without recompiling old windows.
-These tests make no external model calls and use no private source data.
+- `tests/host/test_mr_mem_core.py` and `tests/host/test_mr_mem_core_history.py`: HTTP receipt validation, `truespan_v41` `time_from / time_to / include_noop` passthrough, `_select_truespan_rows` 5-edge DAG closure, `abstained` handling, budgets, and transport failure fail-closed behavior.
+- `tests/host/test_mr_mem_delivery.py`: incremental-only Hermes delivery, lost receipts, and `NativeSourceChanged` source-change blocking.
+- `tests/host/test_truespan_inline_proposal_adapter.py`: `<mr_mem_proposal>` stripping, piggyback static prefix, and rebuttal dismissal hints.
+- `tests/host/test_truespan_proactive_inspiration_e2e.py`: `TrueSpanInspirationPort` atomic lease lifecycle, restart recovery, and `CONSUMED -> DISMISSED` negative-ledger round-trip.
+- `xiyue/tests/test_current_mr_mem_core.py`: paired real `MR-Mem v0.4.2` core and HTTP server end-to-end checks without external model calls or private data.
