@@ -6,7 +6,7 @@ hosts rely on, and the mistakes already made once. Authority order for anything 
 [ADRs](docs/adr), then historical design records. The scope freeze is
 [MR_ARCHITECTURE_LOCK_v1_1.md](docs/architecture/MR_ARCHITECTURE_LOCK_v1_1.md).
 
-Checked against `main` on 2026-12-05.
+Checked against `main` on 2026-12-15 (paired with `MR-Mem v0.4.2`).
 
 ## 1. Core module dependencies
 
@@ -37,7 +37,7 @@ flowchart TB
 | [`state/`](src/mind_runtime/state), [`dynamics/`](src/mind_runtime/dynamics), [`homeostasis/`](src/mind_runtime/homeostasis), [`emotional_transition/`](src/mind_runtime/emotional_transition) | Runtime state and its transitions | `dynamics` ↔ `emotional_transition` import each other |
 | [`pipeline/`](src/mind_runtime/pipeline) | One turn: admission → staging → commit/abort, checkpoints, trace | The widest fan-out in the tree |
 | [`memory/`](src/mind_runtime/memory) | Canonical memory store, bounded retrieval (BM25, RRF, optional HyDE), Thread projection, optional Qdrant/FastEmbed | Store is **transitional**, see §3 |
-| [`integrations/`](src/mind_runtime/integrations) | `lce*.py` (direct LCE binding, ADR-0026), `mr_mem_core*.py` + `mr_mem_delivery.py` (HTTP client to MR-Mem) | `memory/retrieval_composition.py` imports `integrations.lce` at module top, and `integrations/lce.py` imports `memory.*` |
+| [`integrations/`](src/mind_runtime/integrations) | `lce*.py` (direct LCE binding, ADR-0026, transitional), `mr_mem_core*.py` + `mr_mem_delivery.py` (`MR-Mem v0.4.2` `truespan_v41` & legacy HTTP client), `truespan_inline_adapter.py` (`<mr_mem_proposal>`), `truespan_inspiration.py` (`TrueSpanInspirationPort`) | `memory/retrieval_composition.py` imports `integrations.lce` at module top, and `integrations/lce.py` imports `memory.*`; `truespan_*.py` has zero `lce-core` dependency |
 | [`host/`](src/mind_runtime/host) | FastAPI host server, Hermes/xiyue adapter, per-agent runtime pool | Imports most packages; nothing imports it back |
 | [`shadow/`](src/mind_runtime/shadow) | Background runtime loop (LCE compiler and inspiration wiring) | Second widest fan-out |
 | [`src/observation_window/`](src/observation_window) | Read-only query API and UI over state, facts, traces | Must never become a write path |
@@ -63,10 +63,11 @@ optional, behind flags.
 writes. Retrieval returns candidates by stable Memory ID; Scope, lifecycle and content are revalidated
 before anything reaches context (ADR-0029).
 
-**Memory seam.** Today two MR-Mem bindings exist: the HTTP `MrMemClient`
-([`integrations/mr_mem_core.py`](src/mind_runtime/integrations/mr_mem_core.py)) and an in-process seam in
-[`xiyue/semantic_delta_gateway.py`](xiyue/semantic_delta_gateway.py). ADR-0036 step P merges them into
-one seam contract with two transports (in-process default, HTTP for standalone MR-Mem).
+**Memory seam (dual modality against `MR-Mem v0.4.2`).** Mind Runtime remains a lightweight host baseline (zero mandatory vector-database dependencies); retrieved memories are candidate context only and never carry write authority. Two modalities connect to standalone [`Jasonatafricanow/MR-Mem`](https://github.com/Jasonatafricanow/MR-Mem) (`v0.4.2`, see [docs/mr-mem-core.md](docs/mr-mem-core.md)):
+1. **Inline `Stage 3–5` admission**: Host Body emits `<mr_mem_proposal>` ([`integrations/truespan_inline_adapter.py`](src/mind_runtime/integrations/truespan_inline_adapter.py)) or `SemanticDelta` ([`xiyue/semantic_delta_gateway.py`](xiyue/semantic_delta_gateway.py)); runtime strips the trailer and delegates deterministic validation and state settlement to MR-Mem.
+2. **Full-managed `TrueSpan` HTTP sidecar (`MR_MEM_API_MODE=truespan_v41`)**: [`integrations/mr_mem_core.py`](src/mind_runtime/integrations/mr_mem_core.py) provides `/v1/memory/{add,search,sleep}` (with `time_from / time_to / include_spans / include_noop / as_of / overview_mode` and 5-edge causal DAG BFS protection in `_select_truespan_rows`), while [`integrations/truespan_inspiration.py`](src/mind_runtime/integrations/truespan_inspiration.py) provides `TrueSpanInspirationPort` (atomic `wake_id` lease + 24h `CONSUMED -> DISMISSED` rebuttal negative ledger, zero `lce-core` dependency).
+
+Multi-agent deployments must isolate write namespaces via `MR_MEM_AGENTS` and per-agent `user_id` (`agent:<id>:*` / `per_user` SQLite stores) and restrict cross-agent sharing to read-only or `read_tier="abstract_only"` to prevent cross-agent false-consensus pollution. Retiring the transitional in-core `memory/` store and `integrations/lce*.py` follows [ADR-0036](docs/adr/0036-memory-authority-consolidates-on-mr-mem.md).
 
 **Observation Window** ([`observation_window/web/api.py`](src/observation_window/web/api.py)): `GET`
 routes only, per binding under `/api/runtime-bindings/{binding_id}/…`.
@@ -102,7 +103,4 @@ Not implemented, so do not rely on it: cross-process single-writer coordination.
 
 ## 中文说明
 
-本文是 Mind Runtime 的一页架构地图：第 1 节是包之间的依赖（`host` 和 `shadow` 依赖面最宽，`contracts`
-不依赖任何内部包），第 2 节是宿主 HTTP 回合接口（begin / commit / abort）和记忆接缝的约定，第 3 节是已经
-踩过的坑和对应 PR。`memory/` 内置存储和 `integrations/lce*.py` 是有意保留的过渡双轨，按
-[ADR-0036](docs/adr/0036-memory-authority-consolidates-on-mr-mem.md) 分步切换到 MR-Mem；LCE 保留为独立研究库。
+本文是 Mind Runtime 的一页架构地图（2026-12-15 对齐 `MR-Mem v0.4.2`）：第 1 节是包之间的依赖（`host` 和 `shadow` 依赖面最宽，`contracts` 不依赖任何内部包，默认零向量库强依赖），第 2 节是宿主 HTTP 回合接口（begin / commit / abort）及与独立仓库 `MR-Mem v0.4.2` 的双模态记忆接缝（`Stage 3–5` 内联 `<mr_mem_proposal>` 与 `truespan_v41` HTTP 侧车 + `TrueSpanInspirationPort`，多 Agent 通过 `MR_MEM_AGENTS` 与独立作用域隔离写权限防伪共识污染），第 3 节是已经踩过的坑和对应 PR。`memory/` 内置存储和 `integrations/lce*.py` 是有意保留的过渡双轨，按 [ADR-0036](docs/adr/0036-memory-authority-consolidates-on-mr-mem.md) 分步收口；LCE 保留为独立研究库。
