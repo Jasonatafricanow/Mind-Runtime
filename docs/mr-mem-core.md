@@ -1,14 +1,14 @@
-# Current MR-Mem Core Integration (`MR-Mem v0.4.3`)
+# Current MR-Mem Core Integration (`MR-Mem v0.4.4`)
 
 This composition connects Mind Runtime to the standalone [`Jasonatafricanow/MR-Mem`](https://github.com/Jasonatafricanow/MR-Mem) service through its HTTP contract (`src/mind_runtime/integrations/mr_mem_core.py`) or in-process seam.
-Verified core baseline pinned in `.github/workflows/quality.yml`: **`MR-Mem v0.4.3`** (`d54979f799a61954e62111fb3eccdee3169b609c`).
+Verified core baseline pinned in `.github/workflows/quality.yml`: **`MR-Mem v0.4.4`** (`d95d221139eeeb64b3f782a561d005e3c0e0448e`).
 It replaces neither Mind Runtime state authority (`facts/`, `state/`, `intents/`) nor MR-Mem's retrieval and compilation algorithms.
 
 ## Integration Modalities & Configuration
 
 Mind Runtime remains a lightweight host baseline with zero mandatory vector-database dependencies. Retrieved memory items are **context candidates only** and never possess direct write authority over Mind Runtime canonical facts, state, or intents.
 
-Two integration modalities are supported against `MR-Mem v0.4.3`:
+Two integration modalities are supported against `MR-Mem v0.4.4`:
 
 1. **Inline Host-Driven Mode (`Stage 3–5` `<mr_mem_proposal>` / `SemanticDelta` admission)**:
    - Used when Mind Runtime's Body LLM emits structured `<mr_mem_proposal>` trailers alongside a conversational turn (`src/mind_runtime/integrations/truespan_inline_adapter.py`) or commits verified `SemanticDelta` candidates.
@@ -47,7 +47,7 @@ core.truespan_add(
     messages=[{"role": "user", "content": "Original source text", "timestamp": "2026-12-15T10:00:00Z"}],
 )
 
-# Full TrueSpan v0.4.3 search (semantic, bitemporal cutoff, or episodic time-window):
+# Full TrueSpan v0.4.4 search (semantic, bitemporal cutoff, or episodic time-window):
 res = core.truespan_search(
     "Original source text",
     as_of="2026-12-15T12:00:00Z",
@@ -66,7 +66,7 @@ core.health()
 assert adapter.memory is core
 ```
 
-## `TrueSpan v0.4.3` Protocol Capabilities (`truespan_v41`)
+## `TrueSpan v0.4.4` Protocol Capabilities (`truespan_v41`)
 
 `MrMemClient` (`src/mind_runtime/integrations/mr_mem_core.py`) implements the current `truespan_v41` contract (while preserving `api_mode="legacy"` for backward compatibility with `/add` and `/search`):
 
@@ -112,4 +112,4 @@ Note on this legacy Hermes journal adapter: unlike `truespan_v41`'s `forgets` se
 - `tests/host/test_truespan_inline_proposal_adapter.py`: `<mr_mem_proposal>` stripping, piggyback static prefix, and rebuttal dismissal hints.
 - `tests/host/test_truespan_proactive_inspiration_e2e.py`: `TrueSpanInspirationPort` atomic lease lifecycle, restart recovery, and `CONSUMED -> DISMISSED` negative-ledger round-trip.
 - `tests/host/test_truespan_v043_race_interlock.py`: `reserve_next -> concurrent forgets/updates -> consume_for_wake` atomic H1 delivery interlock across proactive wake and `pre_turn` piggyback paths.
-- `xiyue/tests/test_current_mr_mem_core.py`: paired real `MR-Mem v0.4.3` core and HTTP server end-to-end checks without external model calls or private data.
+- `xiyue/tests/test_current_mr_mem_core.py`: paired real `MR-Mem v0.4.4` core and HTTP server end-to-end checks without external model calls or private data.
