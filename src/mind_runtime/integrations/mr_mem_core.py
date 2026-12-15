@@ -672,8 +672,10 @@ class MrMemClient:
         wake_id: str,
         *,
         now: str | None = None,
+        as_of: str | None = None,
+        verify_only: bool = False,
     ) -> dict[str, Any]:
-        """Idempotently consume the TrueSpan inspiration lease held by ``wake_id``."""
+        """Atomically revalidate H1 support and consume the inspiration lease for ``wake_id``."""
         if not isinstance(wake_id, str) or not wake_id.strip():
             raise ValueError("MR-Mem wake_id must be a nonempty string")
         payload: dict[str, Any] = {
@@ -682,6 +684,10 @@ class MrMemClient:
         }
         if now is not None and now.strip():
             payload["now"] = now.strip()
+        if as_of is not None and as_of.strip():
+            payload["as_of"] = as_of.strip()
+        if verify_only:
+            payload["verify_only"] = True
         result = self._request("/v1/memory/inspirations/consume", payload)
         if result.get("ok") is not True:
             raise MrMemUnavailable("MR-Mem inspiration consume returned unexpected status")

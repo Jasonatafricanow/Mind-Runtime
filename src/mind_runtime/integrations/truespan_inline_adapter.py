@@ -200,6 +200,7 @@ class TrueSpanTurnContext:
     body_piggyback_instruction: str
     body_piggyback_static_prefix: str
     body_piggyback_dynamic_tail: str
+    inspiration_piggyback: dict[str, str] | None = None
 
     def render_body_context(self, *, include_history_spans: bool = True) -> str:
         """Render pre-turn history evidence + `< 350`-token inline proposal trailer for Body."""
@@ -408,6 +409,35 @@ class TrueSpanInlineMemoryEngine:
         if not static_prefix:
             static_prefix, dynamic_tail = _split_static_prefix(instruction)
 
+        raw_insp = raw.get("inspiration_piggyback")
+        valid_insp: dict[str, str] | None = None
+        if include_inspiration_piggyback and isinstance(raw_insp, Mapping):
+            if (
+                raw_insp.get("invalidated_by_support") is not True
+                and raw_insp.get("consumed") is not False
+            ):
+                m_id = raw_insp.get("material_id")
+                m_cnt = raw_insp.get("content")
+                if (
+                    isinstance(m_id, str)
+                    and m_id.strip()
+                    and isinstance(m_cnt, str)
+                    and m_cnt.strip()
+                ):
+                    valid_insp = {"material_id": m_id.strip(), "content": m_cnt.strip()}
+
+        if (
+            include_inspiration_piggyback
+            and valid_insp is None
+            and "[INSPIRATION_CANDIDATE" in instruction
+        ):
+            instruction = re.sub(
+                r"\n?\[INSPIRATION_CANDIDATE\b[\s\S]*$",
+                "",
+                instruction,
+            ).rstrip()
+            static_prefix, dynamic_tail = _split_static_prefix(instruction)
+
         dismiss_hint = build_proactive_inspiration_dismiss_hint(
             pending_proactive_inspiration_id or ""
         )
@@ -429,6 +459,7 @@ class TrueSpanInlineMemoryEngine:
             body_piggyback_instruction=instruction,
             body_piggyback_static_prefix=static_prefix,
             body_piggyback_dynamic_tail=dynamic_tail,
+            inspiration_piggyback=valid_insp,
         )
 
     def post_turn(
