@@ -29,6 +29,7 @@ _VALID_POLICY_PROFILES = frozenset({"production_assistant", "aml_benchmark"})
 _VALID_SEARCH_MODES = frozenset({"path_a", "baseline"})
 _VALID_READ_PROFILES = frozenset({"elastic", "aml", "compact"})
 _VALID_API_MODES = frozenset({"legacy", "truespan_v41"})
+_VALID_DECISION_MODES = frozenset({"off", "uncertain", "always"})
 _RECENCY_QUERY_RE = re.compile(
     r"(今天|昨天|昨晚|今晚|刚刚|刚才|最近|这两天|前两天|今早|昨夜)"
 )
@@ -356,6 +357,7 @@ class MrMemClient:
     admin_token_env: str | None = None
     api_mode: str = "legacy"
     compile_profile: str | None = None
+    decision_mode: str | None = None
 
     def __post_init__(self) -> None:
         parsed = urlsplit(self.base_url)
@@ -383,6 +385,10 @@ class MrMemClient:
             )
         if self.api_mode not in _VALID_API_MODES:
             raise ValueError("MR-Mem api_mode must be 'legacy' or 'truespan_v41'")
+        if self.decision_mode is not None and self.decision_mode not in _VALID_DECISION_MODES:
+            raise ValueError(
+                "MR-Mem decision_mode must be 'off', 'uncertain', 'always', or None"
+            )
 
     def _request(
         self,
@@ -481,6 +487,8 @@ class MrMemClient:
                 if not isinstance(as_of, str) or not as_of.strip():
                     raise ValueError("MR-Mem as_of must be a nonempty timestamp string")
                 ts_payload["as_of"] = as_of.strip()
+            if self.decision_mode is not None:
+                ts_payload["decision_mode"] = self.decision_mode
             result = self._request("/v1/memory/search", ts_payload)
             if not isinstance(result.get("data"), list) and not isinstance(
                 result.get("summaries"), list
@@ -581,6 +589,7 @@ class MrMemClient:
         filter_session_id: str | None = None,
         overview_mode: str | None = None,
         include_standing: bool = True,
+        decision_mode: str | None = None,
     ) -> dict[str, Any]:
         """TrueSpan v4.1+ `/v1/memory/search` with time-window replay and proposal context."""
         has_time_window = bool(
@@ -625,6 +634,17 @@ class MrMemClient:
             payload["include_inspiration_piggyback"] = True
         if compile_profile is not None and compile_profile.strip():
             payload["compile_profile"] = compile_profile.strip()
+        eff_dm = (
+            decision_mode.strip().lower()
+            if isinstance(decision_mode, str) and decision_mode.strip()
+            else self.decision_mode
+        )
+        if eff_dm is not None:
+            if eff_dm not in _VALID_DECISION_MODES:
+                raise ValueError(
+                    "MR-Mem decision_mode must be 'off', 'uncertain', or 'always'"
+                )
+            payload["decision_mode"] = eff_dm
         result = self._request("/v1/memory/search", payload)
         if not isinstance(result.get("summaries"), list) or not isinstance(
             result.get("spans"), list
@@ -743,6 +763,7 @@ class MrMemClient:
         compile_profile: str | None = None,
         source_kind: str | None = None,
         window_sha256: str | None = None,
+        defer_compile: bool = False,
     ) -> dict[str, Any]:
         """TrueSpan v4.1+ `/v1/memory/add` carrying raw messages and optional `inline_proposal`."""
         if not request_id.strip() or not session_id.strip() or not messages:
@@ -761,6 +782,8 @@ class MrMemClient:
             payload["source_kind"] = source_kind.strip()
         if window_sha256 is not None and window_sha256.strip():
             payload["window_sha256"] = window_sha256.strip()
+        if defer_compile:
+            payload["defer_compile"] = True
         extra_headers: dict[str, str] | None = (
             {"X-MRMem-Compile-Profile": compile_profile.strip()}
             if compile_profile and compile_profile.strip()

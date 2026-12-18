@@ -880,7 +880,13 @@ class TrueSpanInlineMemoryEngine:
 
         window_id = ""
         flushed_count = 0
-        # Barrier Step 1: Synchronously flush all uncommitted folding messages to MR-Mem
+        receipt_msg_from = ""
+        receipt_msg_to = ""
+        start_iso = str(fold_dialogue[0]["timestamp"])
+        end_iso = str(fold_dialogue[-1]["timestamp"])
+        coord_res: Mapping[str, Any] | None = None
+        # Barrier Step 1: Synchronously fast-persist all uncommitted folding messages to MR-Mem
+        # via `defer_compile=True` (< 50ms WAL commit, 0 LLM wait, immediate session_search).
         try:
             if uncommitted:
                 if self._client is not None:
@@ -890,6 +896,7 @@ class TrueSpanInlineMemoryEngine:
                         messages=uncommitted,
                         compile_profile=eff_profile,
                         window_sha256=win_sha,
+                        defer_compile=True,
                     )
                 else:
                     assert self._service is not None
@@ -899,6 +906,7 @@ class TrueSpanInlineMemoryEngine:
                         "session_id": eff_session,
                         "messages": uncommitted,
                         "window_sha256": win_sha,
+                        "defer_compile": True,
                     }
                     if eff_profile is not None:
                         add_payload["compile_profile"] = eff_profile
@@ -907,20 +915,29 @@ class TrueSpanInlineMemoryEngine:
                     raise RuntimeError(f"unexpected MR-Mem add status: {add_res.get('status')!r}")
                 window_id = str(add_res.get("window_id") or "")
                 flushed_count = len(uncommitted)
+                raw_mr = add_res.get("msg_range")
+                if isinstance(raw_mr, (list, tuple)) and len(raw_mr) == 2:
+                    receipt_msg_from = str(raw_mr[0] or "")
+                    receipt_msg_to = str(raw_mr[1] or "")
                 seen_set = self._committed_turn_keys.setdefault(eff_session, set())
                 for m in uncommitted:
                     seen_set.add(_turn_fingerprint(str(m["role"]), str(m["content"])))
 
-            # Barrier Step 2: Confirm MR-Mem reachability & read back exact committed msg_range
-            start_iso = str(fold_dialogue[0]["timestamp"])
-            end_iso = str(fold_dialogue[-1]["timestamp"])
-            coord_res = self.session_search(
-                session_id=eff_session,
-                time_from=start_iso,
-                time_to=end_iso,
-                limit=20,
-                max_chars=4000,
-            )
+            # Barrier Step 2: Confirm MR-Mem reachability & resolve exact committed msg_range.
+            # When all folding turns were flushed in this call and receipt carries msg_range,
+            # reuse it directly without an extra lookup; otherwise query session_search.
+            if (
+                not receipt_msg_from
+                or not receipt_msg_to
+                or len(uncommitted) < len(fold_dialogue)
+            ):
+                coord_res = self.session_search(
+                    session_id=eff_session,
+                    time_from=start_iso,
+                    time_to=end_iso,
+                    limit=20,
+                    max_chars=4000,
+                )
         except Exception as exc:  # noqa: BLE001 — fail-closed barrier defers eviction
             _logger.warning(
                 "Compaction flush barrier deferred eviction session=%s err=%s",
@@ -936,16 +953,16 @@ class TrueSpanInlineMemoryEngine:
                 error=str(exc),
             )
 
-        msg_from = ""
-        msg_to = ""
+        msg_from = receipt_msg_from
+        msg_to = receipt_msg_to
         wins = coord_res.get("windows") if isinstance(coord_res, Mapping) else None
         if isinstance(wins, list) and wins:
             first_mr = wins[0].get("msg_range") if isinstance(wins[0], Mapping) else None
             last_mr = wins[-1].get("msg_range") if isinstance(wins[-1], Mapping) else None
-            if isinstance(first_mr, (list, tuple)) and len(first_mr) == 2:
-                msg_from = str(first_mr[0] or "")
-            if isinstance(last_mr, (list, tuple)) and len(last_mr) == 2:
-                msg_to = str(last_mr[1] or "")
+            if isinstance(first_mr, (list, tuple)) and len(first_mr) == 2 and first_mr[0]:
+                msg_from = str(first_mr[0])
+            if isinstance(last_mr, (list, tuple)) and len(last_mr) == 2 and last_mr[1]:
+                msg_to = str(last_mr[1])
         if not msg_from or not msg_to:
             msg_from = "M1"
             msg_to = f"M{len(fold_dialogue)}"
