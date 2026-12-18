@@ -1322,6 +1322,7 @@ class MultiAgentRuntimePool:
         mr_mem_admin_token_env: str | None = None,
         mr_mem_api_mode: str = "legacy",
         mr_mem_compile_profile: str | None = None,
+        mr_mem_decision_mode: str | None = None,
         mr_mem_agents: frozenset[str] | None = None,
         mr_mem_timeout_s: float = 30.0,
         mr_mem_async_write: bool = False,
@@ -1358,6 +1359,15 @@ class MultiAgentRuntimePool:
             mr_mem_compile_profile.strip()
             if mr_mem_compile_profile and mr_mem_compile_profile.strip()
             else None
+        )
+        raw_dm = (
+            mr_mem_decision_mode
+            if mr_mem_decision_mode is not None
+            else os.environ.get("MR_MEM_TRUESPAN_DECISION_MODE", "off")
+        )
+        norm_dm = str(raw_dm or "off").strip().lower()
+        self._mr_mem_decision_mode: str = (
+            norm_dm if norm_dm in {"off", "uncertain", "always"} else "off"
         )
         self._mr_mem_agents = (
             frozenset(validate_agent_id(a) for a in mr_mem_agents)
@@ -1590,6 +1600,11 @@ class MultiAgentRuntimePool:
                     timeout=self._mr_mem_timeout_s,
                     api_mode=self._mr_mem_api_mode,
                     compile_profile=self._mr_mem_compile_profile,
+                    decision_mode=(
+                        self._mr_mem_decision_mode
+                        if self._mr_mem_api_mode == "truespan_v41"
+                        else None
+                    ),
                 )
                 if self._truespan_inspiration_enabled:
                     truespan_inline_engine = TrueSpanInlineMemoryEngine.from_http(
@@ -3510,6 +3525,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     mr_mem_api_mode = os.environ.get("MR_MEM_API_MODE", "legacy").strip() or "legacy"
     mr_mem_compile_profile = os.environ.get("MR_MEM_COMPILE_PROFILE", "").strip() or None
+    mr_mem_decision_mode = (
+        os.environ.get("MR_MEM_TRUESPAN_DECISION_MODE", "off").strip().lower() or "off"
+    )
     mr_mem_timeout_s = float(os.environ.get("MR_MEM_TIMEOUT_S", "30"))
     mr_mem_async_write = os.environ.get("MR_MEM_ASYNC_WRITE", "").strip().lower() in {
         "1",
@@ -3534,6 +3552,7 @@ def main(argv: list[str] | None = None) -> None:
         mr_mem_admin_token_env=args.mr_mem_admin_token_env or None,
         mr_mem_api_mode=mr_mem_api_mode,
         mr_mem_compile_profile=mr_mem_compile_profile,
+        mr_mem_decision_mode=mr_mem_decision_mode,
         mr_mem_agents=mr_mem_agents,
         mr_mem_timeout_s=mr_mem_timeout_s,
         mr_mem_async_write=mr_mem_async_write,

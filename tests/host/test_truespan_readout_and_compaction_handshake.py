@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
+import time
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -425,4 +427,205 @@ def test_end_to_end_flush_handshake_compacted_window_and_verbatim_session_search
         server.shutdown()
         server.server_close()
         svc.close()
+        th.join(5)
+
+
+def test_compaction_handshake_uses_defer_compile_under_blocked_online_compiler(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compaction pre-flush passes `defer_compile=True`, completes in ms even with a blocked
+    MR-Mem online compiler, and immediately recalls folded verbatim lines via `session_search`."""
+    mr_mem_server_mod = pytest.importorskip("mr_mem_aml.server")
+    mr_mem_config_mod = pytest.importorskip("mr_mem_aml.config")
+    mr_mem_service_mod = pytest.importorskip("mr_mem_aml.truespan.service")
+
+    gate = threading.Event()
+    compiler_entered = threading.Event()
+
+    def _blocked_compiler(prompt: str) -> str:
+        compiler_entered.set()
+        gate.wait(timeout=15.0)
+        win_section = prompt.split("## WINDOW_SPANS", 1)[-1]
+        sids = list(dict.fromkeys(re.findall(r"\bM\d+\.\d+\b", win_section)))
+        joined = ", ".join(sids)
+        blocks = [
+            {
+                "id": "B1",
+                "text": "用户确认折叠前预刷写参数为 --fast-wal-sync=on 并验证毫秒级返回",
+                "standing": False,
+                "facets": ["运维配置"],
+                "after": [],
+                "updates": [],
+                "forgets": [],
+            }
+        ]
+        return (
+            f"ANALYSIS:\n{joined} -> B1 | deferred background compile\n\n"
+            f"JSON:\n{json.dumps(blocks, ensure_ascii=False)}"
+        )
+
+    monkeypatch.setenv("MR_TEST_DEFER_TOKEN", "defer-e2e-tok")
+    svc = mr_mem_service_mod.TrueSpanV41Service(
+        sqlite_path=tmp_path / "defer_e2e.sqlite",
+        compile_profile="work",
+        compile_fn=_blocked_compiler,
+    )
+    cfg = mr_mem_config_mod.RuntimeConfig(
+        data_dir=tmp_path,
+        compiler={"type": "command", "argv": ["true"]},
+        host="127.0.0.1",
+        port=0,
+        engine_mode="truespan_v41",
+        auth_token_env="MR_TEST_DEFER_TOKEN",
+    )
+    server, _ = mr_mem_server_mod.build_truespan_v41_server(cfg, service=svc)
+    port = server.server_address[1]
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+
+    try:
+        client = MrMemClient(
+            f"http://127.0.0.1:{port}",
+            user_id="jason",
+            token_env="MR_TEST_DEFER_TOKEN",
+            api_mode="truespan_v41",
+            compile_profile="work",
+            decision_mode="off",
+        )
+        engine = TrueSpanInlineMemoryEngine.from_http(
+            client,
+            agent_id="xiyue",
+            compile_profile="work",
+        )
+        history = [
+            {
+                "role": "user",
+                "speaker": "Jason",
+                "timestamp": "2026-12-18T10:00:00Z",
+                "content": "启动命令必须带上 --fast-wal-sync=on --max-batch=128，别漏了。",
+            },
+            {
+                "role": "assistant",
+                "speaker": "Xiyue",
+                "timestamp": "2026-12-18T10:00:10Z",
+                "content": "记下了，参数固定为 --fast-wal-sync=on --max-batch=128。",
+            },
+            {
+                "role": "user",
+                "speaker": "Jason",
+                "timestamp": "2026-12-18T10:05:00Z",
+                "content": "最近两轮热尾继续聊界面配色。",
+            },
+            {
+                "role": "assistant",
+                "speaker": "Xiyue",
+                "timestamp": "2026-12-18T10:05:08Z",
+                "content": "好的，界面配色保持深灰极简风格。",
+            },
+        ]
+
+        t0 = time.monotonic()
+        res = engine.compact_history_with_handshake(
+            session_id="sess_defer_mr",
+            messages=history,
+            keep_recent_turns=2,
+            summarize_fn=lambda _msgs: "此前确认过服务启动参数。",
+        )
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert res.compacted is True
+        assert res.deferred is False
+        assert elapsed_ms < 1000.0, f"Pre-flush blocked behind compiler: {elapsed_ms:.1f}ms"
+        assert res.window is not None
+        assert res.window.msg_from == "M1"
+        assert res.window.msg_to == "M2"
+        assert "[COMPACTED_SPAN_WINDOW" in res.compacted_summary
+
+        # Online compiler is STILL blocked, yet warm-layer recall & tool call recover verbatim flags
+        assert compiler_entered.wait(timeout=3.0)
+        assert not gate.is_set()
+
+        turn_ctx = engine.pre_turn(
+            session_id="sess_defer_mr",
+            user_message="前面说的那个启动命令参数原话是什么？",
+        )
+        rendered = turn_ctx.render_body_context()
+        assert "--fast-wal-sync=on" in rendered
+        assert "--max-batch=128" in rendered
+
+        gate.set()
+        drain = svc.drain_deferred_compile(timeout=10.0)
+        assert drain["idle"] is True
+        assert drain["remaining_pending"] == 0
+    finally:
+        gate.set()
+        server.shutdown()
+        server.server_close()
+        svc.close()
+        th.join(5)
+
+
+def test_decision_mode_off_default_in_client_and_http_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`MultiAgentRuntimePool` and `MrMemClient` default `decision_mode` to `'off'`."""
+    from mind_runtime import binding_registry_composition, runtime_binding
+    from mind_runtime.host.http_server import MultiAgentRuntimePool
+
+    isolated_home = tmp_path / "_isolated_home"
+    isolated_home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(isolated_home))
+    monkeypatch.setenv("USERPROFILE", str(isolated_home))
+    monkeypatch.setattr(
+        runtime_binding,
+        "DEFAULT_PRODUCTION_ROOT",
+        isolated_home / ".hermes" / "profiles" / "xiyue" / "runtime",
+    )
+    monkeypatch.setattr(
+        runtime_binding,
+        "DEFAULT_LAB_ROOT",
+        isolated_home / ".mind-runtime" / "lab",
+    )
+    monkeypatch.setattr(
+        binding_registry_composition,
+        "DEFAULT_PRODUCTION_REGISTRY_ROOT",
+        isolated_home / ".mind-runtime" / "registry",
+    )
+    monkeypatch.setattr(
+        binding_registry_composition,
+        "DEFAULT_LAB_REGISTRY_ROOT",
+        isolated_home / ".mind-runtime" / "lab" / "registry",
+    )
+    monkeypatch.delenv("MR_MEM_TRUESPAN_DECISION_MODE", raising=False)
+    reply_state: dict[str, Any] = {
+        "/v1/memory/search": lambda _body: (
+            200,
+            {"engine_mode": "truespan_v41", "summaries": [], "spans": [], "data": []},
+        ),
+    }
+    server, th, origin, seen = _start_stub_server(reply_state)
+    try:
+        client = MrMemClient(origin, user_id="jason", api_mode="truespan_v41", decision_mode="off")
+        client.search("最近吃饭记录", top_k=5)
+        client.truespan_search("最近吃饭记录")
+        assert len(seen) == 2
+        assert seen[0][1]["decision_mode"] == "off"
+        assert seen[1][1]["decision_mode"] == "off"
+
+        pool = MultiAgentRuntimePool(
+            storage_root=tmp_path / "agents",
+            default_user_id="jason",
+            mr_mem_url=origin,
+            mr_mem_api_mode="truespan_v41",
+        )
+        try:
+            slot = pool.get_slot("xiyue")
+            assert slot.mr_mem_client is not None
+            assert slot.mr_mem_client.decision_mode == "off"
+        finally:
+            pool.close()
+    finally:
+        server.shutdown()
+        server.server_close()
         th.join(5)
