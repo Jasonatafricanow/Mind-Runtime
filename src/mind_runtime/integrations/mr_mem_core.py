@@ -72,8 +72,78 @@ def _select_truespan_rows(
     tie-break for explicit relative-time queries), keeps DAG-linked `updated_by` /
     `conflict_with` partners together, and restores chronological order for LLM readability.
     """
+    tombstone_rows: list[dict[str, Any]] = []
+    for ft in result.get("forget_tombstones") or ():
+        if not isinstance(ft, Mapping):
+            continue
+        ft_text = str(ft.get("text") or "").strip()
+        if not ft_text:
+            continue
+        ft_gid = str(ft.get("global_id") or "").strip()
+        tombstone_rows.append(
+            {
+                "id": f"forget:{ft_gid}" if ft_gid else "forget:tombstone",
+                "content": ft_text,
+                "text": ft_text,
+                "timestamp": ft.get("timestamp"),
+                "occurred_at": ft.get("timestamp"),
+                "metadata": {
+                    "kind": "forget_tombstone",
+                    "global_id": ft_gid,
+                    "session_id": ft.get("session_id"),
+                    "target_ids": list(ft.get("target_ids") or ()),
+                },
+            }
+        )
+
     if result.get("abstained") is True:
-        return []
+        return tombstone_rows
+
+    prefix_rows: list[dict[str, Any]] = []
+    for sb_st in result.get("standing_blocks") or ():
+        if not isinstance(sb_st, Mapping):
+            continue
+        st_text = str(sb_st.get("text") or "").strip()
+        if not st_text:
+            continue
+        st_gid = str(sb_st.get("global_id") or "").strip()
+        rendered_st = st_text if st_text.startswith("[STANDING]") else f"[STANDING] {st_text}"
+        prefix_rows.append(
+            {
+                "id": f"standing:{st_gid}" if st_gid else "standing:pinned",
+                "content": rendered_st,
+                "text": rendered_st,
+                "timestamp": sb_st.get("timestamp"),
+                "occurred_at": sb_st.get("timestamp"),
+                "metadata": {
+                    "kind": "standing",
+                    "global_id": st_gid,
+                    "session_id": sb_st.get("session_id"),
+                    "facets": list(sb_st.get("facets") or ()),
+                    "pinned_standing": True,
+                },
+            }
+        )
+    prefix_rows.extend(tombstone_rows)
+    raw_macro = result.get("macro_overview")
+    if isinstance(raw_macro, Mapping):
+        macro_text = str(raw_macro.get("rendered_text") or "").strip()
+        if macro_text:
+            prefix_rows.append(
+                {
+                    "id": "macro:overview",
+                    "content": macro_text,
+                    "text": macro_text,
+                    "timestamp": "",
+                    "occurred_at": "",
+                    "metadata": {
+                        "kind": "macro_overview",
+                        "tree_count": len(raw_macro.get("trees") or ()),
+                        "stretch_count": len(raw_macro.get("stretches") or ()),
+                        "timeline_count": len(raw_macro.get("timeline") or ()),
+                    },
+                }
+            )
 
     raw_summaries = result.get("summaries")
     if isinstance(raw_summaries, list) and raw_summaries:
@@ -168,16 +238,22 @@ def _select_truespan_rows(
             out_rows: list[dict[str, Any]] = []
             for _, s in chosen_pairs:
                 gid = str(s["global_id"])
+                upd_by = [str(u) for u in (s.get("updated_by") or ()) if str(u).strip()]
                 cf = [str(c) for c in (s.get("conflict_with") or ()) if str(c).strip()]
-                cf_tag = f" [CONFLICT_WITH: {', '.join(cf)}]" if cf else ""
-                content = f"{s['text']}{cf_tag}"
+                tags: list[str] = []
+                if upd_by:
+                    tags.append(f"[UPDATED_BY: {', '.join(upd_by)}]")
+                if cf:
+                    tags.append(f"[CONFLICT_WITH: {', '.join(cf)}]")
+                tag_suffix = f" {' '.join(tags)}" if tags else ""
+                content = f"{s['text']}{tag_suffix}"
                 meta_d: dict[str, Any] = {
                     "kind": "summary",
                     "global_id": gid,
                     "session_id": s.get("session_id"),
                     "facets": list(s.get("facets") or ()),
                     "updates": list(s.get("updates") or ()),
-                    "updated_by": list(s.get("updated_by") or ()),
+                    "updated_by": upd_by,
                     "after": list(s.get("after") or ()),
                     "continued_by": list(s.get("continued_by") or ()),
                     "conflict_with": cf,
@@ -195,7 +271,10 @@ def _select_truespan_rows(
                         "metadata": meta_d,
                     }
                 )
-            return out_rows
+            return [*prefix_rows, *out_rows]
+
+    if prefix_rows:
+        return prefix_rows
 
     raw_data = result.get("data")
     if not isinstance(raw_data, list):
@@ -552,6 +631,107 @@ class MrMemClient:
         ):
             raise MrMemUnavailable("MR-Mem TrueSpan search returned malformed payload")
         return result
+
+    def truespan_session_search(
+        self,
+        query: str = "",
+        *,
+        match_mode: str = "hybrid",
+        session_id: str | None = None,
+        time_from: str | None = None,
+        time_to: str | None = None,
+        msg_from: str | int | None = None,
+        msg_to: str | int | None = None,
+        recent_turns: int | None = None,
+        context_turns: int = 1,
+        roles: list[str] | tuple[str, ...] | None = None,
+        as_of: str | None = None,
+        scope: str | None = None,
+        limit: int = 12,
+        max_chars: int = 8000,
+    ) -> dict[str, Any]:
+        """TrueSpan native `/v1/memory/session_search` over unsealed raw dialogue spans."""
+        q_clean = query.strip() if isinstance(query, str) else ""
+        has_coord = any(
+            v is not None and (not isinstance(v, str) or bool(v.strip()))
+            for v in (session_id, time_from, time_to, msg_from, msg_to)
+        )
+        if not q_clean and recent_turns is None and not has_coord:
+            raise ValueError(
+                "MR-Mem TrueSpan session_search needs a query, recent_turns, or coordinate filter"
+            )
+        if match_mode not in {"hybrid", "literal", "regex"}:
+            raise ValueError("MR-Mem session_search match_mode must be hybrid, literal, or regex")
+        if isinstance(context_turns, bool) or not 0 <= int(context_turns) <= 3:
+            raise ValueError("MR-Mem session_search context_turns must be in 0..3")
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "query": q_clean,
+            "match_mode": match_mode,
+            "context_turns": int(context_turns),
+            "limit": int(limit),
+            "max_chars": int(max_chars),
+        }
+        if session_id is not None and session_id.strip():
+            payload["session_id"] = session_id.strip()
+        if time_from is not None and time_from.strip():
+            payload["time_from"] = time_from.strip()
+        if time_to is not None and time_to.strip():
+            payload["time_to"] = time_to.strip()
+        if msg_from is not None and (not isinstance(msg_from, str) or msg_from.strip()):
+            payload["msg_from"] = msg_from.strip() if isinstance(msg_from, str) else int(msg_from)
+        if msg_to is not None and (not isinstance(msg_to, str) or msg_to.strip()):
+            payload["msg_to"] = msg_to.strip() if isinstance(msg_to, str) else int(msg_to)
+        if recent_turns is not None:
+            payload["recent_turns"] = int(recent_turns)
+        if roles is not None:
+            payload["roles"] = [str(r).strip() for r in roles if str(r).strip()]
+        if as_of is not None:
+            if not isinstance(as_of, str) or not as_of.strip():
+                raise ValueError("MR-Mem as_of must be a nonempty timestamp string")
+            payload["as_of"] = as_of.strip()
+        if scope is not None and scope.strip():
+            payload["scope"] = scope.strip()
+        result = self._request("/v1/memory/session_search", payload)
+        if not isinstance(result.get("windows"), list):
+            raise MrMemUnavailable("MR-Mem TrueSpan session_search returned malformed payload")
+        return result
+
+    def session_search(
+        self,
+        query: str = "",
+        *,
+        match_mode: str = "hybrid",
+        session_id: str | None = None,
+        time_from: str | None = None,
+        time_to: str | None = None,
+        msg_from: str | int | None = None,
+        msg_to: str | int | None = None,
+        recent_turns: int | None = None,
+        context_turns: int = 1,
+        roles: list[str] | tuple[str, ...] | None = None,
+        as_of: str | None = None,
+        scope: str | None = None,
+        limit: int = 12,
+        max_chars: int = 8000,
+    ) -> dict[str, Any]:
+        """Alias forwarding to TrueSpan `/v1/memory/session_search`."""
+        return self.truespan_session_search(
+            query=query,
+            match_mode=match_mode,
+            session_id=session_id,
+            time_from=time_from,
+            time_to=time_to,
+            msg_from=msg_from,
+            msg_to=msg_to,
+            recent_turns=recent_turns,
+            context_turns=context_turns,
+            roles=roles,
+            as_of=as_of,
+            scope=scope,
+            limit=limit,
+            max_chars=max_chars,
+        )
 
     def truespan_add(
         self,
