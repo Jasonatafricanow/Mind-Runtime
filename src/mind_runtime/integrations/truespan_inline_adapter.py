@@ -160,7 +160,9 @@ def _build_local_fallback_instruction(
         '<mr_mem_proposal>{"v":1,"items":[{"action":"new|extend|updates|contradicts|'
         'forgets|noop","target_id":"N<k>","anchors":["user"],"text":"..."}]}</mr_mem_proposal>',
         "Rules: user lang; keep entities/files/symbols; NO raw numbers/dates in text; "
-        "extend=OPEN_FRONTIER N<k>; updates!=contradicts; forgets=N<k>|SELF; "
+        "extend=OPEN_FRONTIER N<k>; updates!=contradicts; "
+        "forgets=prior N<k> (SELF only if same-turn); "
+        "standing=true only for durable health/diet/boundary/work rules (false=episodic); "
         "noop=all-green/ack only.",
         _STATIC_PREFIX_MARKER,
     ]
