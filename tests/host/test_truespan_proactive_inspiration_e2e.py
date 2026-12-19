@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import sqlite3
 import sys
@@ -87,12 +88,32 @@ def _make_persona(
     return PersonaProfile(persona_id=persona_id, dimensions=tuple(dims))
 
 
+def _offline_test_sleep_llm(prompt: str) -> str:
+    """Deterministic offline sleep LLM stub for E2E tests under MR-Mem v0.4.6 BP-03 fail-closed."""
+    cids = list(dict.fromkeys(re.findall(r"\b(C\d+)\b", prompt)))
+    if cids and "cand_id" in prompt:
+        return json.dumps(
+            [
+                {
+                    "cand_id": cid,
+                    "verdict": "ACCEPT",
+                    "content": "两次排查均指向异步回执漏记，可用独立持久化校验守卫提前拦截。",
+                    "reason": "offline_e2e_test_accept",
+                }
+                for cid in cids
+            ],
+            ensure_ascii=False,
+        )
+    return "[]"
+
+
 @contextmanager
 def _live_truespan_server(
     tmp_path: Path,
     *,
     scoped_tokens: dict[str, dict[str, Any]] | None = None,
     compile_fn: Any = None,
+    sleep_llm_fn: Any = None,
 ) -> Iterator[tuple[str, Any]]:
     from mr_mem_aml.server import _Server, make_handler
     from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
@@ -105,6 +126,8 @@ def _live_truespan_server(
         compile_profile="work",
         encode_fn=lambda texts: local_ngram_encode(texts, dim=256),
         compile_fn=compile_fn,
+        sleep_llm_fn=sleep_llm_fn,
+        sleep_llm_model="offline-test-sleep-llm" if sleep_llm_fn is not None else None,
         enable_audit=True,
     )
     auth = (
@@ -814,7 +837,9 @@ def test_e2e_scenario6_post_delivery_rebuttal_dismiss_and_zero_recurrence(tmp_pa
         compute_pair_sha256,
     )
 
-    with _live_truespan_server(tmp_path) as (base_url, ts_pool):
+    with _live_truespan_server(
+        tmp_path, sleep_llm_fn=_offline_test_sleep_llm
+    ) as (base_url, ts_pool):
         # 1. Seed 2 cross-session canonical SBs + 2 stretches + 1 SURFACE2_ANALOGY link
         ts_pool.add(
             {
@@ -1236,7 +1261,9 @@ def test_e2e_scenario8_fail_soft_and_throttled_daydream_and_zero_lce(
         pool.close()
 
     # Dual-rate refresh test: queue_only (0 calls) vs throttled_daydream (cooldown >= 60m)
-    with _live_truespan_server(tmp_path) as (base_url, ts_pool):
+    with _live_truespan_server(
+        tmp_path, sleep_llm_fn=_offline_test_sleep_llm
+    ) as (base_url, ts_pool):
         _seed_sb_and_inspiration(
             ts_pool,
             user_id="user:xiyue",
