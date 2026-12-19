@@ -60,6 +60,156 @@ DEFAULT_COMPACT_KEEP_HOT_TURNS: int = 4
 MIN_COMPACT_KEEP_HOT_TURNS: int = 2
 
 
+_EXPLICIT_STANDING_KINDS = frozenset(
+    {"standing", "long_term", "long-term", "rule", "preference", "boundary", "长期"}
+)
+_OCCURRED_AT_HINT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_EXPLICIT_WRITE_MAX_SOURCE_CHARS = 600
+
+
+def render_warm_session_context(warm_windows: Sequence[Mapping[str, Any]]) -> str:
+    """Render warm-layer verbatim session turns into a `[WARM_SESSION_CONTEXT]` block."""
+    if not warm_windows:
+        return ""
+    warm_lines: list[str] = ["[WARM_SESSION_CONTEXT]"]
+    for win in warm_windows:
+        if not isinstance(win, Mapping):
+            continue
+        wsess = str(win.get("session_id") or "").strip()
+        mrange = win.get("msg_range")
+        m_str = (
+            f"{mrange[0]}..{mrange[1]}"
+            if isinstance(mrange, (list, tuple)) and len(mrange) == 2
+            else ""
+        )
+        trange = win.get("time_range")
+        t_str = (
+            f"{trange[0]}..{trange[1]}"
+            if isinstance(trange, (list, tuple)) and len(trange) == 2
+            else ""
+        )
+        hdr_parts = [p for p in (f"session={wsess}" if wsess else "", m_str, t_str) if p]
+        if hdr_parts:
+            warm_lines.append(f"({', '.join(hdr_parts)})")
+        for turn in win.get("turns") or ():
+            if not isinstance(turn, Mapping):
+                continue
+            mid = str(turn.get("msg_id") or "").strip()
+            spk = str(turn.get("speaker") or turn.get("role") or "").strip()
+            txt = str(turn.get("text") or "").strip()
+            if txt:
+                prefix = f"[{mid}] {spk}: " if mid else f"{spk}: "
+                warm_lines.append(prefix + txt)
+    return "\n".join(warm_lines) if len(warm_lines) > 1 else ""
+
+
+@dataclass(frozen=True, slots=True)
+class ExplicitMemoryEntry:
+    """One host-confirmed explicit memory entry (e.g. from `mr_mem_write` or `<memory>`)."""
+
+    text: str
+    standing: bool = False
+    kind: str = ""
+    facets: tuple[str, ...] = ()
+    occurred_at_hint: str | None = None
+    source_message: str | None = None
+    action: str = "new"
+    target_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TrueSpanExplicitWriteReceipt:
+    """Commit receipt for canonical explicit memory writes via MR-Mem inline fast path."""
+
+    status: str
+    request_id: str
+    session_id: str
+    written_count: int
+    admission_path: str
+    compiler_used: str
+    compiler_llm_calls: int
+    idempotent_hit: bool
+    window_id: str
+    window_sha256: str
+    touched_ids: tuple[str, ...]
+    fallback_reason: str | None = None
+    repaired_block_ids: tuple[str, ...] = ()
+
+
+def build_explicit_write_payload(
+    entries: Sequence[ExplicitMemoryEntry],
+    *,
+    session_id: str,
+    occurred_at: datetime | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build `(messages, inline_proposal)` for zero-LLM explicit memory ingestion."""
+    eff_dt = (occurred_at or datetime.now(UTC)).astimezone(UTC)
+    messages: list[dict[str, Any]] = []
+    proposal_items: list[dict[str, Any]] = []
+
+    for idx, entry in enumerate(entries):
+        clean_text = " ".join(
+            extract_body_ir(strip_body_inline_proposal(entry.text).clean_reply).prose.split()
+        ).strip()
+        if not clean_text:
+            continue
+        action = (entry.action or "new").strip().lower()
+        if action not in {"new", "updates", "contradicts", "forgets"}:
+            raise ValueError(
+                f"Unsupported explicit write action {entry.action!r}; "
+                "expected new|updates|contradicts|forgets"
+            )
+        raw_src = (
+            " ".join(
+                extract_body_ir(
+                    strip_body_inline_proposal(entry.source_message).clean_reply
+                ).prose.split()
+            ).strip()
+            if isinstance(entry.source_message, str) and entry.source_message.strip()
+            else ""
+        )
+        msg_content = (
+            raw_src[:_EXPLICIT_WRITE_MAX_SOURCE_CHARS].strip()
+            if raw_src
+            else clean_text[:_EXPLICIT_WRITE_MAX_SOURCE_CHARS].strip()
+        )
+        msg_ts = (eff_dt + timedelta(seconds=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        msg_idx = len(messages)
+        messages.append(
+            {
+                "role": "user",
+                "speaker": "User",
+                "content": msg_content,
+                "timestamp": msg_ts,
+                "session_id": session_id,
+            }
+        )
+        eff_standing = bool(entry.standing) or (
+            (entry.kind or "").strip().lower() in _EXPLICIT_STANDING_KINDS
+        )
+        p_item: dict[str, Any] = {
+            "action": action,
+            "anchors": [f"msg:{msg_idx}"],
+            "text": clean_text,
+            "standing": eff_standing,
+        }
+        clean_facets = [f.strip() for f in entry.facets if isinstance(f, str) and f.strip()][:6]
+        if clean_facets:
+            p_item["facets"] = clean_facets
+        if (
+            isinstance(entry.occurred_at_hint, str)
+            and _OCCURRED_AT_HINT_RE.match(entry.occurred_at_hint.strip())
+        ):
+            p_item["occurred_at_hint"] = entry.occurred_at_hint.strip()
+        if isinstance(entry.target_id, str) and entry.target_id.strip():
+            p_item["target_id"] = entry.target_id.strip().upper()
+        proposal_items.append(p_item)
+
+    if not messages or not proposal_items:
+        raise ValueError("explicit memory write requires at least one nonempty entry")
+    return messages, {"v": 1, "items": proposal_items}
+
+
 @dataclass(frozen=True, slots=True)
 class CompactedSpanWindow:
     """Machine-readable anchor for a compacted span interval persisted in MR-Mem."""
@@ -439,37 +589,9 @@ class TrueSpanTurnContext:
 
         # 5. [WARM_SESSION_CONTEXT] (auto-padded verbatim turns from active compacted windows)
         if self.warm_session_windows and not (self.abstained and self.forget_tombstones):
-            warm_lines: list[str] = ["[WARM_SESSION_CONTEXT]"]
-            for win in self.warm_session_windows:
-                if not isinstance(win, Mapping):
-                    continue
-                wsess = str(win.get("session_id") or "").strip()
-                mrange = win.get("msg_range")
-                m_str = (
-                    f"{mrange[0]}..{mrange[1]}"
-                    if isinstance(mrange, (list, tuple)) and len(mrange) == 2
-                    else ""
-                )
-                trange = win.get("time_range")
-                t_str = (
-                    f"{trange[0]}..{trange[1]}"
-                    if isinstance(trange, (list, tuple)) and len(trange) == 2
-                    else ""
-                )
-                hdr_parts = [p for p in (f"session={wsess}" if wsess else "", m_str, t_str) if p]
-                if hdr_parts:
-                    warm_lines.append(f"({', '.join(hdr_parts)})")
-                for turn in win.get("turns") or ():
-                    if not isinstance(turn, Mapping):
-                        continue
-                    mid = str(turn.get("msg_id") or "").strip()
-                    spk = str(turn.get("speaker") or turn.get("role") or "").strip()
-                    txt = str(turn.get("text") or "").strip()
-                    if txt:
-                        prefix = f"[{mid}] {spk}: " if mid else f"{spk}: "
-                        warm_lines.append(prefix + txt)
-            if len(warm_lines) > 1:
-                blocks.append("\n".join(warm_lines))
+            warm_block = render_warm_session_context(self.warm_session_windows)
+            if warm_block:
+                blocks.append(warm_block)
 
         if self.body_piggyback_instruction.strip():
             blocks.append(self.body_piggyback_instruction.strip())
@@ -1365,16 +1487,97 @@ class TrueSpanInlineMemoryEngine:
             repaired_block_ids=tuple(str(x) for x in (res.get("repaired_block_ids") or ())),
         )
 
+    def write_explicit(
+        self,
+        *,
+        entries: Sequence[ExplicitMemoryEntry],
+        session_id: str,
+        request_id: str | None = None,
+        occurred_at: datetime | None = None,
+        compile_profile: str | None = None,
+    ) -> TrueSpanExplicitWriteReceipt:
+        """Persist host-confirmed explicit memories (`mr_mem_write`/`<memory>`) with 0 LLM calls."""
+        eff_session = session_id.strip() or f"default:{self.agent_id}"
+        eff_profile = (compile_profile or self.compile_profile or "").strip() or None
+        messages, inline_proposal = build_explicit_write_payload(
+            entries,
+            session_id=eff_session,
+            occurred_at=occurred_at,
+        )
+        canonical = json.dumps(
+            {
+                "user_id": self.user_id,
+                "session_id": eff_session,
+                "messages": messages,
+                "inline_proposal": inline_proposal,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        win_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        eff_req_id = (
+            request_id.strip()
+            if isinstance(request_id, str) and request_id.strip()
+            else f"mr-write:{self.agent_id}:{win_sha[:24]}"
+        )
+        if self._client is not None:
+            res = self._client.truespan_add(
+                request_id=eff_req_id,
+                session_id=eff_session,
+                messages=messages,
+                inline_proposal=inline_proposal,
+                compile_profile=eff_profile,
+                source_kind="user_authored",
+                window_sha256=win_sha,
+            )
+        else:
+            assert self._service is not None
+            add_payload: dict[str, Any] = {
+                "request_id": eff_req_id,
+                "user_id": self.user_id,
+                "session_id": eff_session,
+                "messages": messages,
+                "inline_proposal": inline_proposal,
+                "source_kind": "user_authored",
+                "window_sha256": win_sha,
+            }
+            if eff_profile is not None:
+                add_payload["compile_profile"] = eff_profile
+            res = self._service.add(add_payload)
+
+        return TrueSpanExplicitWriteReceipt(
+            status=str(res.get("status") or "committed"),
+            request_id=eff_req_id,
+            session_id=eff_session,
+            written_count=len(messages),
+            admission_path=str(res.get("admission_path") or "compiler_fallback"),
+            compiler_used=str(res.get("compiler_used") or ""),
+            compiler_llm_calls=int(res.get("compiler_llm_calls") or 0),
+            idempotent_hit=bool(res.get("idempotent_hit")),
+            window_id=str(res.get("window_id") or ""),
+            window_sha256=str(res.get("window_sha256") or win_sha),
+            touched_ids=tuple(str(x) for x in (res.get("touched_ids") or ())),
+            fallback_reason=(
+                str(res["fallback_reason"]) if res.get("fallback_reason") is not None else None
+            ),
+            repaired_block_ids=tuple(str(x) for x in (res.get("repaired_block_ids") or ())),
+        )
+
     def sleep(
         self,
         *,
         as_of: str | None = None,
         auto_wire_high_conf_after: bool = False,
+        discover_inspirations: bool = False,
+        inspiration_mode: str = "dream",
     ) -> dict[str, Any]:
         if self._client is not None:
             return self._client.truespan_sleep(
                 as_of=as_of,
                 auto_wire_high_conf_after=auto_wire_high_conf_after,
+                discover_inspirations=discover_inspirations,
+                inspiration_mode=inspiration_mode,
             )
         assert self._service is not None
         payload: dict[str, Any] = {
@@ -1383,6 +1586,12 @@ class TrueSpanInlineMemoryEngine:
         }
         if as_of is not None and as_of.strip():
             payload["as_of"] = as_of.strip()
+        if discover_inspirations:
+            mode_norm = inspiration_mode.strip().lower()
+            if mode_norm not in {"daydream", "dream"}:
+                raise ValueError("MR-Mem inspiration_mode must be 'daydream' or 'dream'")
+            payload["discover_inspirations"] = True
+            payload["inspiration_mode"] = mode_norm
         result: dict[str, Any] = self._service.sleep(payload)
         return result
 
@@ -1413,13 +1622,17 @@ __all__ = [
     "MIN_COMPACT_KEEP_HOT_TURNS",
     "CompactedSpanWindow",
     "CompactionHandshakeResult",
+    "ExplicitMemoryEntry",
     "StrippedInlineProposal",
+    "TrueSpanExplicitWriteReceipt",
     "TrueSpanInlineMemoryEngine",
     "TrueSpanPostTurnReceipt",
     "TrueSpanTurnContext",
+    "build_explicit_write_payload",
     "build_proactive_inspiration_dismiss_hint",
     "detect_near_term_backref",
     "format_compacted_summary",
     "parse_compacted_span_windows",
+    "render_warm_session_context",
     "strip_body_inline_proposal",
 ]

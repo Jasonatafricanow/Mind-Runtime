@@ -5,7 +5,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MR_HTTP_HOST=0.0.0.0 \
     MR_HTTP_PORT=8881 \
     MR_STORAGE_ROOT=/data/mind-runtime \
-    MR_HTTP_REQUIRE_ADMIN_TOKEN=1
+    MR_HTTP_REQUIRE_ADMIN_TOKEN=1 \
+    MR_MEM_API_MODE=truespan_v41 \
+    MR_MEM_TRUESPAN_DECISION_MODE=off \
+    MR_TRUESPAN_INSPIRATION_ENABLED=1 \
+    MR_TRUESPAN_INSPIRATION_TICK_REFRESH_MODE=queue_only
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

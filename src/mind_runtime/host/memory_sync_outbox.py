@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS memory_sync_outbox (
     attempts INTEGER NOT NULL DEFAULT 0,
     next_retry_at TEXT,
     last_error TEXT,
+    raw_assistant_reply TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -57,6 +58,15 @@ class MemorySyncOutbox:
         self._conn = sqlite3.connect(str(self._path), check_same_thread=check_same_thread)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
+        cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(memory_sync_outbox)").fetchall()
+        }
+        if "raw_assistant_reply" not in cols:
+            with self._conn:
+                self._conn.execute(
+                    "ALTER TABLE memory_sync_outbox ADD COLUMN raw_assistant_reply TEXT"
+                )
 
     def close(self) -> None:
         with self._lock:
@@ -74,6 +84,7 @@ class MemorySyncOutbox:
         occurred_at: datetime,
         timestamp_ms: int,
         last_error: str,
+        raw_assistant_reply: str | None = None,
         now: datetime | None = None,
     ) -> None:
         now_dt = (now or datetime.now(UTC)).astimezone(UTC)
@@ -99,8 +110,9 @@ class MemorySyncOutbox:
                 "INSERT INTO memory_sync_outbox ("
                 "request_id, agent_id, interaction_id, session_id, "
                 "user_message, assistant_prose, occurred_at, timestamp_ms, "
-                "status, attempts, next_retry_at, last_error, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?)",
+                "status, attempts, next_retry_at, last_error, raw_assistant_reply, "
+                "created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?)",
                 (
                     request_id,
                     agent_id,
@@ -112,6 +124,7 @@ class MemorySyncOutbox:
                     int(timestamp_ms),
                     now_iso,
                     err_short,
+                    raw_assistant_reply,
                     now_iso,
                     now_iso,
                 ),

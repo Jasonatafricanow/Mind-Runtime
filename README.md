@@ -66,10 +66,12 @@ docker run -d --name mind-runtime \
 | `MR_HTTP_ADMIN_TOKEN` | *(required when enforced)* | Dedicated bearer token for administrative endpoints |
 | `MR_PERSONAS_DIR` | *(empty)* | Optional external mounted directory of persona configs (zero private personas ship in this repo) |
 | `MR_MEM_URL` | *(empty)* | Optional HTTP URL of a standalone [MR-Mem](https://github.com/Jasonatafricanow/MR-Mem) (`v0.4.4`) service |
-| `MR_MEM_API_MODE` | `legacy` (`truespan_v41` for Gen-2) | Selects Gen-2 `TrueSpan v0.4.4` (`/v1/memory/*`) or legacy (`/add`, `/search`) sidecar contract |
+| `MR_MEM_API_MODE` | `truespan_v41` (Docker) / `legacy` (library) | Selects Gen-2 `TrueSpan` (`/v1/memory/*`) or legacy (`/add`, `/search`) sidecar contract |
+| `MR_MEM_TRUESPAN_DECISION_MODE` | `off` | Controls TrueSpan retrieval decision gate (`off` default prevents >3s timeout spikes) |
 | `MR_MEM_AGENTS` | *(empty = all)* | Optional comma-separated agent allowlist; isolate multi-agent writes per `agent:<id>:*` namespace to prevent cross-agent false consensus |
 | `MR_MEM_TOKEN_ENV` | `MRMEM_AML_TOKEN` | Environment variable name holding the MR-Mem bearer token |
-| `MR_TRUESPAN_INSPIRATION_ENABLED` | `0` (off) | Enables narrow-contract `TrueSpanInspirationPort` polling behind `IntentEngine` + `DeterministicActionPolicy` |
+| `MR_TRUESPAN_INSPIRATION_ENABLED` | `1` (Docker & `truespan_v41` CLI) / `0` (direct pool) | Activates `TrueSpanInlineMemoryEngine` (`<mr_mem_proposal>` zero-LLM inline compilation) and `TrueSpanInspirationBackgroundWorker` (sleep & proactive inspiration linkage) |
+| `MR_TRUESPAN_INSPIRATION_TICK_REFRESH_MODE` | `queue_only` | Tick refresh throttle (`queue_only` makes 0 LLM calls on routine ticks; `throttled_daydream` runs cooldown-gated daydream refresh) |
 | `MR_USER_ID` | `user` (compose: `default`) | Logical user namespace for storage and memory queries |
 | `MR_USER_TZ` | `Asia/Shanghai` | User timezone used for temporal windows and scheduling |
 | `MR_STORAGE_ROOT` | `/data/mind-runtime` | Persistent SQLite storage root |
