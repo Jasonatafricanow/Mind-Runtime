@@ -29,8 +29,15 @@ from urllib.parse import quote
 from mind_runtime.cognition.modes import CognitiveMode
 from mind_runtime.contracts import InspirationMaterial, Observation, Scope, ScopeDomain, Situation
 from mind_runtime.contracts.historical import HistoricalContextBundle, HistoricalContextItem
-from mind_runtime.integrations.mr_mem_core import MrMemClient
-from mind_runtime.integrations.mr_mem_core_history import MR_MEM_ELASTIC_SURFACE_BUDGET
+from mind_runtime.integrations.mr_mem_core import MrMemClient, _select_truespan_rows
+from mind_runtime.integrations.mr_mem_core_history import (
+    MR_MEM_ELASTIC_SURFACE_BUDGET,
+    _extract_row_kind,
+    _extract_row_session_id,
+    _normalize_for_dedup,
+    _overlaps_recent,
+    _parse_row_timestamp,
+)
 from mind_runtime.memory.retrieval import MemorySurfaceBudget
 from mind_runtime.memory.retrieval_composition import _query_text
 
@@ -648,6 +655,9 @@ class TrueSpanCoreHistory:
         in_process_service: Any | None = None,
         budget: MemorySurfaceBudget = MR_MEM_ELASTIC_SURFACE_BUDGET,
         enforce_bitemporal_cutoff: bool = False,
+        same_session_recent_window: timedelta | None = None,
+        global_recent_window: timedelta | None = None,
+        recent_context_provider: Callable[[], tuple[str | None, tuple[str, ...]]] | None = None,
     ) -> None:
         if (client is None) == (in_process_service is None):
             raise ValueError("Specify exactly one of client or in_process_service")
@@ -656,6 +666,9 @@ class TrueSpanCoreHistory:
         self._service = in_process_service
         self._budget = budget
         self._enforce_bitemporal_cutoff = bool(enforce_bitemporal_cutoff)
+        self._same_session_recent_window = same_session_recent_window
+        self._global_recent_window = global_recent_window
+        self._recent_context_provider = recent_context_provider
         origin_key = (
             client.base_url.rstrip("/") if client is not None else f"in_process:{self._user_id}"
         )
@@ -680,7 +693,26 @@ class TrueSpanCoreHistory:
         text = _query_text(interaction_id, observations)
         if not text.strip() or not self._budget.max_items or not self._budget.max_characters:
             return None
-        as_of_str = clock.astimezone(UTC).isoformat() if self._enforce_bitemporal_cutoff else None
+        clock_utc = clock.astimezone(UTC)
+        as_of_str = clock_utc.isoformat() if self._enforce_bitemporal_cutoff else None
+        current_session_id: str | None = None
+        recent_texts: tuple[str, ...] = ()
+        if self._recent_context_provider is not None:
+            current_session_id, recent_texts = self._recent_context_provider()
+        dedup_enabled = bool(
+            recent_texts
+            or (
+                self._same_session_recent_window
+                and self._same_session_recent_window > timedelta(0)
+            )
+            or (self._global_recent_window and self._global_recent_window > timedelta(0))
+        )
+        recent_norms: tuple[str, ...] = ()
+        if dedup_enabled:
+            refs = [*recent_texts, text]
+            recent_norms = tuple(
+                dict.fromkeys(n for n in (_normalize_for_dedup(r) for r in refs) if n)
+            )
         try:
             if self._client is not None:
                 raw: Mapping[str, Any] = self._client.truespan_search(
@@ -700,11 +732,32 @@ class TrueSpanCoreHistory:
             _logger.warning("TrueSpanCoreHistory read failed (fail-soft): %s", exc)
             return None
 
-        rows = raw.get("data")
-        if not isinstance(rows, list):
-            return None
+        has_rich_sections = any(
+            k in raw
+            for k in ("summaries", "standing_blocks", "forget_tombstones", "abstained")
+        )
+        rows: list[Any]
+        if has_rich_sections:
+            try:
+                rows = _select_truespan_rows(
+                    raw,
+                    query=text,
+                    top_k=min(self._budget.max_items, 100),
+                )
+            except Exception:  # noqa: BLE001
+                raw_data = raw.get("data")
+                if not isinstance(raw_data, list):
+                    return None
+                rows = raw_data
+        else:
+            raw_data = raw.get("data")
+            if not isinstance(raw_data, list):
+                return None
+            rows = raw_data
+
         remaining = self._budget.max_characters
         seen: set[str] = set()
+        seen_norms: set[str] = set()
         selected: list[HistoricalContextItem] = []
         for rank, row in enumerate(rows):
             if not isinstance(row, Mapping):
@@ -713,6 +766,38 @@ class TrueSpanCoreHistory:
             content = str(row.get("text") or row.get("content") or "").strip()
             if not key or not content or key in seen or len(content) > remaining:
                 continue
+            row_kind = _extract_row_kind(row)
+            is_pinned = row_kind in {"standing", "forget_tombstone", "macro_overview"}
+            if dedup_enabled and not is_pinned:
+                row_ts = _parse_row_timestamp(row)
+                row_session_id = _extract_row_session_id(row)
+                if (
+                    self._same_session_recent_window is not None
+                    and self._same_session_recent_window > timedelta(0)
+                    and current_session_id
+                    and row_session_id == current_session_id
+                ):
+                    if row_ts is not None:
+                        age = clock_utc - row_ts
+                        if timedelta(0) <= age <= self._same_session_recent_window:
+                            continue
+                    elif row_kind == "span":
+                        continue
+                if (
+                    self._global_recent_window is not None
+                    and self._global_recent_window > timedelta(0)
+                    and row_ts is not None
+                ):
+                    age = clock_utc - row_ts
+                    if timedelta(0) <= age <= self._global_recent_window:
+                        continue
+                cand_norm = _normalize_for_dedup(content)
+                if cand_norm and _overlaps_recent(cand_norm, recent_norms):
+                    continue
+                if cand_norm and cand_norm in seen_norms:
+                    continue
+                if cand_norm:
+                    seen_norms.add(cand_norm)
             locator = self._prefix + quote(key, safe="")
             selected.append(
                 HistoricalContextItem(
