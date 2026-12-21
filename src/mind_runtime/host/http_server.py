@@ -1616,8 +1616,9 @@ def _flush_memory_sync_outbox(
 
 def _handle_begin_turn(
     pool: MultiAgentRuntimePool,
-    slot: _AgentSlot,
     payload: BeginTurnPayload,
+    *,
+    resolve_slot: Callable[[str], _AgentSlot],
 ) -> dict[str, Any]:
     effective_occurred_at = (
         _require_aware_utc(payload.occurred_at, "occurred_at")
@@ -1625,6 +1626,7 @@ def _handle_begin_turn(
         else datetime.now(UTC)
     )
     effective_message_id = payload.message_id.strip() or f"srv-{uuid.uuid4().hex[:12]}"
+    slot = resolve_slot(payload.agent_id)
 
     def _do_begin() -> tuple[
         str,
@@ -1995,10 +1997,15 @@ def _handle_abort_turn(slot: _AgentSlot, payload: AbortTurnPayload) -> dict[str,
     return {"ok": slot.run(_do_abort)}
 
 
-def _handle_run_tick(slot: _AgentSlot, payload: TickPayload) -> dict[str, Any]:
+def _handle_run_tick(
+    payload: TickPayload,
+    *,
+    resolve_slot: Callable[[str], _AgentSlot],
+) -> dict[str, Any]:
     effective_now = (
         _require_aware_utc(payload.now, "now") if payload.now is not None else datetime.now(UTC)
     )
+    slot = resolve_slot(payload.agent_id)
 
     def _do_tick() -> dict[str, Any]:
         slot.expire_stale_handle_locked()
@@ -2100,7 +2107,12 @@ def _handle_run_tick(slot: _AgentSlot, payload: TickPayload) -> dict[str, Any]:
     return slot.run(_do_tick)
 
 
-def _handle_reflection(slot: _AgentSlot, payload: ReflectionPayload) -> dict[str, Any]:
+def _handle_reflection(
+    agent_id: str,
+    payload: ReflectionPayload,
+    *,
+    resolve_slot: Callable[[str], _AgentSlot],
+) -> dict[str, Any]:
     effective_at = (
         _require_aware_utc(payload.occurred_at, "occurred_at")
         if payload.occurred_at is not None
@@ -2109,6 +2121,7 @@ def _handle_reflection(slot: _AgentSlot, payload: ReflectionPayload) -> dict[str
     clean_text = payload.text.strip()
     if not clean_text:
         raise HTTPException(status_code=400, detail="reflection text must be non-empty")
+    slot = resolve_slot(agent_id)
 
     def _do_reflect() -> dict[str, Any]:
         if slot.mr_mem_client is None:
@@ -2137,12 +2150,18 @@ def _handle_reflection(slot: _AgentSlot, payload: ReflectionPayload) -> dict[str
     return slot.run(_do_reflect)
 
 
-def _handle_intimate_pulse(slot: _AgentSlot, payload: IntimatePulsePayload) -> dict[str, Any]:
+def _handle_intimate_pulse(
+    agent_id: str,
+    payload: IntimatePulsePayload,
+    *,
+    resolve_slot: Callable[[str], _AgentSlot],
+) -> dict[str, Any]:
     effective_at = (
         _require_aware_utc(payload.occurred_at, "occurred_at")
         if payload.occurred_at is not None
         else datetime.now(UTC)
     )
+    slot = resolve_slot(agent_id)
     tone_label = _INTIMATE_TONE_LABELS.get(payload.tone, "温存余韵")
     effective_intensity: Literal["low", "medium", "high"] = (
         "low" if payload.tone == "abrupt_stop" else payload.intensity
@@ -2367,35 +2386,27 @@ def create_app(
                 detail="agent_storage_locked_by_another_process",
             ) from None
 
-    def _resolve_payload_slot(
-        authorization: str | None,
-        agent_id: str,
-        *,
-        capability: str = "chat",
-    ) -> _AgentSlot:
-        _authorize_request(authorization, required_capability=capability, agent_id=agent_id)
-        return _resolve_slot(agent_id)
-
     def _require_auth_dep(required_capability: str = "chat") -> Callable[..., None]:
         def _dep(authorization: str | None = Header(default=None)) -> None:
             _authorize_request(authorization, required_capability=required_capability)
 
         return _dep
 
-    def _agent_slot_dep(required_capability: str = "chat") -> Callable[..., _AgentSlot]:
+    def _agent_auth_dep(required_capability: str = "chat") -> Callable[..., str]:
         def _dep(
             agent_id: str,
             authorization: str | None = Header(default=None),
-        ) -> _AgentSlot:
-            return _resolve_payload_slot(
-                authorization, agent_id, capability=required_capability
+        ) -> str:
+            _authorize_request(
+                authorization, required_capability=required_capability, agent_id=agent_id
             )
+            return agent_id
 
         return _dep
 
     chat_auth = Depends(_require_auth_dep("chat"))
-    chat_slot = Depends(_agent_slot_dep("chat"))
-    proactive_slot = Depends(_agent_slot_dep("proactive"))
+    chat_agent = Depends(_agent_auth_dep("chat"))
+    proactive_agent = Depends(_agent_auth_dep("proactive"))
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -2424,24 +2435,24 @@ def create_app(
         payload: BeginTurnPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        slot = _resolve_payload_slot(authorization, payload.agent_id, capability="chat")
-        return _handle_begin_turn(pool, slot, payload)
+        _authorize_request(authorization, required_capability="chat", agent_id=payload.agent_id)
+        return _handle_begin_turn(pool, payload, resolve_slot=_resolve_slot)
 
     @app.post("/v1/turns/commit")
     def commit_turn(
         payload: CommitTurnPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        slot = _resolve_payload_slot(authorization, payload.agent_id, capability="chat")
-        return _handle_commit_turn(pool, slot, payload)
+        _authorize_request(authorization, required_capability="chat", agent_id=payload.agent_id)
+        return _handle_commit_turn(pool, _resolve_slot(payload.agent_id), payload)
 
     @app.post("/v1/turns/abort")
     def abort_turn(
         payload: AbortTurnPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        slot = _resolve_payload_slot(authorization, payload.agent_id, capability="chat")
-        return _handle_abort_turn(slot, payload)
+        _authorize_request(authorization, required_capability="chat", agent_id=payload.agent_id)
+        return _handle_abort_turn(_resolve_slot(payload.agent_id), payload)
 
     @app.post("/v1/ticks")
     @app.post("/v1/ticks/run")
@@ -2449,13 +2460,16 @@ def create_app(
         payload: TickPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        slot = _resolve_payload_slot(authorization, payload.agent_id, capability="proactive")
-        return _handle_run_tick(slot, payload)
+        _authorize_request(
+            authorization, required_capability="proactive", agent_id=payload.agent_id
+        )
+        return _handle_run_tick(payload, resolve_slot=_resolve_slot)
 
     register_proactive_routes(
         app,
         pool=pool,
-        resolve_payload_slot=_resolve_payload_slot,
+        authorize_request=_authorize_request,
+        resolve_slot=_resolve_slot,
         pending_turn_cls=_PendingProactiveTurn,
         affect_shift_cues_fn=_slot_affect_shift_cues,
         behavior_signals_fn=_slot_behavior_signals,
@@ -2465,12 +2479,14 @@ def create_app(
     register_agent_memory_routes(
         app,
         pool=pool,
-        agent_slot_dep=_agent_slot_dep,
+        agent_auth_dep=_agent_auth_dep,
+        resolve_slot=_resolve_slot,
         flush_memory_sync_outbox=_flush_memory_sync_outbox,
     )
 
     @app.get("/v1/agents/{agent_id}/status")
-    def get_agent_status(slot: _AgentSlot = chat_slot) -> dict[str, Any]:
+    def get_agent_status(agent_id: str = chat_agent) -> dict[str, Any]:
+        slot = _resolve_slot(agent_id)
         return slot.run(
             lambda: {
                 "ok": True,
@@ -2488,24 +2504,24 @@ def create_app(
     @app.post("/v1/agents/{agent_id}/reflection")
     def record_private_reflection(
         payload: ReflectionPayload,
-        slot: _AgentSlot = proactive_slot,
+        agent_id: str = proactive_agent,
     ) -> dict[str, Any]:
-        return _handle_reflection(slot, payload)
+        return _handle_reflection(agent_id, payload, resolve_slot=_resolve_slot)
 
     @app.post("/v1/agents/{agent_id}/intimate-pulse")
     def record_intimate_pulse(
         payload: IntimatePulsePayload,
-        slot: _AgentSlot = chat_slot,
+        agent_id: str = chat_agent,
     ) -> dict[str, Any]:
         """Record a sanitized emotional-density pulse from the isolated intimate route."""
-        return _handle_intimate_pulse(slot, payload)
+        return _handle_intimate_pulse(agent_id, payload, resolve_slot=_resolve_slot)
 
     @app.get("/v1/agents/{agent_id}/interaction-quantification")
     def get_interaction_quantification(
         window_days: int = Query(default=7, ge=1, le=90),
-        slot: _AgentSlot = chat_slot,
+        agent_id: str = chat_agent,
     ) -> dict[str, Any]:
-        return _compute_slot_quantification(slot, window_days=window_days)
+        return _compute_slot_quantification(_resolve_slot(agent_id), window_days=window_days)
 
     @app.get("/ow")
     def ow_index(_: None = chat_auth) -> dict[str, Any]:
@@ -2528,16 +2544,18 @@ def create_app(
     @app.get("/ow/{agent_id}")
     async def ow_agent_root(
         request: Request,
-        slot: _AgentSlot = chat_slot,
+        agent_id: str = chat_agent,
     ) -> Response:
+        slot = _resolve_slot(agent_id)
         return await _forward_to_ow_app(slot.ow_app, request, "", slot.agent_id)
 
     @app.get("/ow/{agent_id}/{subpath:path}")
     async def ow_agent_subpath(
         subpath: str,
         request: Request,
-        slot: _AgentSlot = chat_slot,
+        agent_id: str = chat_agent,
     ) -> Response:
+        slot = _resolve_slot(agent_id)
         if subpath == "api/interaction-quantification":
             return JSONResponse(_compute_slot_quantification(slot, window_days=7))
         return await _forward_to_ow_app(slot.ow_app, request, subpath, slot.agent_id)
