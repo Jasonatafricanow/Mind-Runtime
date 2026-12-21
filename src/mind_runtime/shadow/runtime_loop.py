@@ -35,7 +35,6 @@ import os
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from enum import StrEnum
 from pathlib import Path
 
 from mind_runtime.binding_registry import BindingRegistryReader
@@ -116,20 +115,6 @@ class _UtcClock:
 
     def now(self) -> datetime:
         return datetime.now(UTC)
-
-
-class SourceProcessingState(StrEnum):
-    """Durable per-record outcome vocabulary for loop bookkeeping.
-
-    Maps onto C2 dispositions: PROCESSED covers NEW/REPAIRED admissions,
-    plus already-admitted ids detected before turn construction; BLOCKED
-    covers authority refusals; RETRYABLE is everything not yet decided.
-    """
-
-    PENDING = "pending"
-    PROCESSED = "processed"
-    BLOCKED = "blocked"
-    RETRYABLE = "retryable"
 
 
 @dataclass

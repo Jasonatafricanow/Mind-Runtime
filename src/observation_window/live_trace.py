@@ -139,27 +139,6 @@ def _observed_decision(
     )
 
 
-def _observed_appraisal(appraisal: Any) -> ObservedAppraisal:
-    """Map a ResolvedAppraisal to OW-3 immutable form.
-
-    The production ResolvedAppraisal at J8-E3 Gate 8 carries:
-    appraisal_id, source_kind, source_candidate_id, polarity, status,
-    meanings, relevance, applicability, causal_status, confidence,
-    evidence_refs, audit_refs, authority_ref, state_decisions,
-    abstain_code, reject_code. OW-3 only surfaces the ones useful for
-    provenance / decision inspection.
-    """
-    return ObservedAppraisal(
-        appraisal_id=AppraisalId(appraisal.appraisal_id),
-        polarity=str(appraisal.polarity.value) if appraisal.polarity is not None else "unknown",
-        authority=str(appraisal.source_kind),
-        causal_status=str(appraisal.causal_status.value) if appraisal.causal_status is not None else "unknown",
-        provider_confidence=appraisal.confidence,
-        primary_evidence_refs=appraisal.evidence_refs,
-        secondary_evidence_refs=appraisal.audit_refs,
-    )
-
-
 def _observed_appraisal_source(
     result: Any | None,
 ) -> ObservedAppraisalSourceOutput | None:

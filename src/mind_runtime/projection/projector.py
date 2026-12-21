@@ -532,10 +532,6 @@ class SettledActionProjector:
         )
 
 
-def _fact_evidence_id(*, receipt_id: str, fact_key: str) -> str:
-    return f"settled-fact-{receipt_id}-{fact_key}"
-
-
 def _parse_int_or_zero(value: str | None) -> int:
     if value is None:
         return 0

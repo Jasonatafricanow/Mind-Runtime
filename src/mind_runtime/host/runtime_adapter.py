@@ -241,17 +241,6 @@ def _bounded_context(orchestrator: TurnOrchestrator) -> HostDecisionContext | No
     )
 
 
-def _empty_bounded_context(reason: str) -> HostDecisionContext:
-    """Return a minimal bounded context for replay/already-processed cases."""
-    return HostDecisionContext(
-        intent_summary=reason,
-        emotional_state=reason,
-        situation_summary=reason,
-        action_taken=None,
-        next_steps=None,
-    )
-
-
 def _replay_key(request: HostTurnRequest) -> tuple[str, Scope, str]:
     return (request.runtime_id, request.scope, request.interaction_id)
 
