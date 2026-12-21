@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta
 
-from mind_runtime.validation.contracts import CertificationPlan, SimulationEvent
+from certification.validation.contracts import CertificationPlan, SimulationEvent
 
 
 def _require_utc(value: datetime) -> None:

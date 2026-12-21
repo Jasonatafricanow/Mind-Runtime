@@ -8,10 +8,9 @@ from typing import Any, cast
 
 import pytest
 
-from mind_runtime.contracts import AssessmentContribution
-from mind_runtime.validation import HorizonDayCapture, HorizonRun, HorizonRunner
-from mind_runtime.validation import invariants as invariant_subject
-from mind_runtime.validation.invariants import (
+from certification.validation import HorizonDayCapture, HorizonRun, HorizonRunner
+from certification.validation import invariants as invariant_subject
+from certification.validation.invariants import (
     CapturedContribution,
     FalseHistoryInvariantResult,
     HistoryStepCapture,
@@ -21,6 +20,7 @@ from mind_runtime.validation.invariants import (
     check_registered_time_dynamics,
     check_replay,
 )
+from mind_runtime.contracts import AssessmentContribution
 from tests.validation.test_horizon import make_factory, make_plan
 
 

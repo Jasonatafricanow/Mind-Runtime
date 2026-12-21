@@ -176,7 +176,7 @@ def _imports_validation(tree: ast.Module) -> bool:
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             module = node.module or ""
-            if module.startswith("mind_runtime.validation"):
+            if module.startswith(("mind_runtime.validation", "certification")):
                 return True
             if module == "mind_runtime" and any(alias.name == "validation" for alias in node.names):
                 return True
@@ -187,7 +187,8 @@ def _imports_validation(tree: ast.Module) -> bool:
             ):
                 return True
         elif isinstance(node, ast.Import) and any(
-            alias.name.startswith("mind_runtime.validation") for alias in node.names
+            alias.name.startswith(("mind_runtime.validation", "certification"))
+            for alias in node.names
         ):
             return True
     return False
@@ -198,6 +199,8 @@ def _imports_validation(tree: ast.Module) -> bool:
     [
         "from mind_runtime import validation",
         "from mind_runtime import validation as certification",
+        "from certification import validation",
+        "import certification.validation",
         "from . import validation",
         "from .. import validation as certification",
         "from .validation import schedule",

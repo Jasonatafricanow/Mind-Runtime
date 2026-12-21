@@ -27,6 +27,7 @@ def _run_ruff() -> list[dict[str, object]]:
             "check",
             "src",
             "tests",
+            "certification",
             "--extend-select",
             "BLE001",
             "--output-format=json",

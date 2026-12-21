@@ -7,9 +7,9 @@ from typing import Any, cast
 
 import pytest
 
+from certification.validation import CertificationPlan, load_horizon_template, sha256_bytes
+from certification.validation.model_swap import ModelSwapResult, compare_model_swap
 from mind_runtime.pipeline.fake_agent import FakeAgent
-from mind_runtime.validation import CertificationPlan, load_horizon_template, sha256_bytes
-from mind_runtime.validation.model_swap import ModelSwapResult, compare_model_swap
 
 ROOT = Path(__file__).resolve().parents[2]
 INPUTS = ROOT / "certification/d11s/inputs"
@@ -181,7 +181,7 @@ def test_inconsistent_recording_fails_closed(tmp_path: Path) -> None:
 
 
 def test_swap_validity_rejects_different_contexts() -> None:
-    from mind_runtime.validation.model_swap import _verify_swap_validity
+    from certification.validation.model_swap import _verify_swap_validity
 
     with pytest.raises(ValueError, match="byte-identical contexts"):
         _verify_swap_validity(
@@ -195,7 +195,7 @@ def test_swap_validity_rejects_different_contexts() -> None:
 
 
 def test_swap_validity_rejects_empty_expression() -> None:
-    from mind_runtime.validation.model_swap import _verify_swap_validity
+    from certification.validation.model_swap import _verify_swap_validity
 
     with pytest.raises(ValueError, match="non-empty accepted expression"):
         _verify_swap_validity(
@@ -209,15 +209,15 @@ def test_swap_validity_rejects_empty_expression() -> None:
 
 
 def test_capture_expression_fails_closed_without_outcome() -> None:
-    from mind_runtime.validation.model_swap import _capture_expression
+    from certification.validation.model_swap import _capture_expression
 
     with pytest.raises(ValueError, match="no expression outcome"):
         _capture_expression(None)
 
 
 def test_capture_expression_fails_closed_without_accepted_prose() -> None:
+    from certification.validation.model_swap import _capture_expression
     from mind_runtime.contracts import ExpressionDisposition
-    from mind_runtime.validation.model_swap import _capture_expression
 
     class RejectedOutcome:
         accepted_expression: str | None = None

@@ -8,10 +8,7 @@ from typing import Any, cast
 
 import pytest
 
-from mind_runtime.contracts import IntentStatus
-from mind_runtime.pipeline.checkpoints import RecoveryDecision
-from mind_runtime.pipeline.fake_agent import FakeAgent
-from mind_runtime.validation import (
+from certification.validation import (
     CanonicalCertificationComposition,
     CertificationPlan,
     CertificationRuntimeConfig,
@@ -24,9 +21,12 @@ from mind_runtime.validation import (
     load_horizon_template,
     sha256_bytes,
 )
-from mind_runtime.validation import composition as composition_subject
-from mind_runtime.validation import horizon as horizon_subject
-from mind_runtime.validation.contracts import DailyDecisionDigest, DecisionAuthoritySnapshot
+from certification.validation import composition as composition_subject
+from certification.validation import horizon as horizon_subject
+from certification.validation.contracts import DailyDecisionDigest, DecisionAuthoritySnapshot
+from mind_runtime.contracts import IntentStatus
+from mind_runtime.pipeline.checkpoints import RecoveryDecision
+from mind_runtime.pipeline.fake_agent import FakeAgent
 
 ROOT = Path(__file__).parents[2]
 INPUTS = ROOT / "certification/d11s/inputs"

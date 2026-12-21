@@ -42,7 +42,7 @@ observation_window = ["py.typed", "web/static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 markers = ["live: Live integration test that makes real external API calls; skipped by default via -m 'not live'"]
 addopts = ["--strict-config", "--strict-markers", "-m", "not live"]
 
@@ -55,9 +55,12 @@ exclude = [".pytest_cache", ".pytest-tmp", "pt*", "sb-copy"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["certification"]
+
 [tool.mypy]
 python_version = "3.12"
-files = ["src", "tests"]
+files = ["src", "tests", "certification"]
 strict = true
 warn_unused_configs = true
 explicit_package_bases = true

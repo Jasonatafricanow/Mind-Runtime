@@ -7,6 +7,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from certification.validation.contracts import (
+    CertificationPlan,
+    DecisionAuthoritySnapshot,
+    DecodedRuntimeConfig,
+    RuntimeConfigManifest,
+    SimulationEvent,
+    decode_horizon_template_bytes,
+    decode_runtime_config_manifest_bytes,
+    decode_runtime_manifest,
+    verify_fixture_artifacts,
+)
+from certification.validation.digest import sha256_bytes
+from certification.validation.schedule import SimulationClock
 from mind_runtime.contracts import (
     ActionPolicyResult,
     ActionReceipt,
@@ -66,19 +79,6 @@ from mind_runtime.slow_plasticity.writer import SlowPlasticityWriter
 from mind_runtime.state.persistence import SqliteCommitMarkerStore, SqliteStateBackend
 from mind_runtime.state.ports import ResolverEffectiveStatePort
 from mind_runtime.state.resolver import EffectiveStateResolver
-from mind_runtime.validation.contracts import (
-    CertificationPlan,
-    DecisionAuthoritySnapshot,
-    DecodedRuntimeConfig,
-    RuntimeConfigManifest,
-    SimulationEvent,
-    decode_horizon_template_bytes,
-    decode_runtime_config_manifest_bytes,
-    decode_runtime_manifest,
-    verify_fixture_artifacts,
-)
-from mind_runtime.validation.digest import sha256_bytes
-from mind_runtime.validation.schedule import SimulationClock
 
 _EXPECTED_TABLES = {
     "facts": ("evidence", "interactions", "observations"),
@@ -555,6 +555,7 @@ def build_composition(config: CertificationRuntimeConfig) -> CanonicalCertificat
         )
         situation = decoded.situation
         strategy_config = decoded.appraisal_producer_strategy
+        appraisal_model: ModelBackedSemanticAppraisalModel | ConfiguredSemanticAppraisalModel
         if strategy_config.strategy == "model_backed":
             appraisal_model = ModelBackedSemanticAppraisalModel(
                 endpoint_url=strategy_config.endpoint_url,

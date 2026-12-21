@@ -175,7 +175,9 @@ def _load_production_composition() -> dict[str, object]:
         FixedSalienceThresholdConfig,
         SalienceThresholdPolicy,
     )
-    from mind_runtime.validation.contracts import (
+    repo_root = str(Path(_MR_SRC).parent)
+    sys.path[:] = list(dict.fromkeys((repo_root, *sys.path)))
+    from certification.validation.contracts import (
         decode_runtime_manifest,
         load_runtime_config_manifest,
     )

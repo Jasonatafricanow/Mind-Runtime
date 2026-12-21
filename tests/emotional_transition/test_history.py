@@ -16,12 +16,12 @@ from mind_runtime.contracts import (
     Situation,
     SyncFields,
 )
+from mind_runtime.contracts.digest import canonical_json_bytes, sha256_bytes
 from mind_runtime.emotional_transition.history import (
     BoundedHistoricalContextAdapter,
     HistoryProviderUnavailable,
     NullHistoricalContext,
 )
-from mind_runtime.validation.digest import canonical_json_bytes, sha256_bytes
 
 NOW = datetime(2026, 8, 22, 12, 0, tzinfo=UTC)
 SCOPE = Scope(domain=ScopeDomain.USER, user_id="user-1")

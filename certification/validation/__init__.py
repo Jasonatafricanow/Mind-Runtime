@@ -1,12 +1,12 @@
 """D11S deterministic certification records and evidence hashing."""
 
-from mind_runtime.validation.composition import (
+from certification.validation.composition import (
     CanonicalCertificationComposition,
     CertificationRuntimeConfig,
     DurablePaths,
     build_composition,
 )
-from mind_runtime.validation.contracts import (
+from certification.validation.contracts import (
     DECODER_REGISTRY,
     REQUIRED_COMPONENT_IDS,
     ArtifactManifest,
@@ -46,15 +46,15 @@ from mind_runtime.validation.contracts import (
     load_runtime_config_manifest,
     verify_fixture_artifacts,
 )
-from mind_runtime.validation.digest import artifact_manifest, canonical_json_bytes, sha256_bytes
-from mind_runtime.validation.history_audit import (
+from certification.validation.digest import artifact_manifest, canonical_json_bytes, sha256_bytes
+from certification.validation.history_audit import (
     DecisionInfluence,
     HistoryAuditResult,
     audit_repeated_history,
     derive_expected_history_effect,
 )
-from mind_runtime.validation.horizon import HorizonDayCapture, HorizonRun, HorizonRunner
-from mind_runtime.validation.invariants import (
+from certification.validation.horizon import HorizonDayCapture, HorizonRun, HorizonRunner
+from certification.validation.invariants import (
     CapturedContribution,
     FalseHistoryInvariantResult,
     HistoryStepCapture,
@@ -67,10 +67,10 @@ from mind_runtime.validation.invariants import (
     check_replay,
     long_horizon_semantic_hash,
 )
-from mind_runtime.validation.model_swap import ModelSwapResult, compare_model_swap
-from mind_runtime.validation.report import render_certification_summary, write_certification_report
-from mind_runtime.validation.restart import RestartCertificationResult, certify_restart
-from mind_runtime.validation.schedule import SimulationClock, ordered_events
+from certification.validation.model_swap import ModelSwapResult, compare_model_swap
+from certification.validation.report import render_certification_summary, write_certification_report
+from certification.validation.restart import RestartCertificationResult, certify_restart
+from certification.validation.schedule import SimulationClock, ordered_events
 
 __all__ = [
     "DECODER_REGISTRY",

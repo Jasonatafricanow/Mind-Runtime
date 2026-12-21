@@ -7,8 +7,8 @@ import os
 import tempfile
 from pathlib import Path
 
-from mind_runtime.validation.contracts import ArtifactManifest, CertificationReport
-from mind_runtime.validation.digest import artifact_manifest, canonical_json_bytes, sha256_bytes
+from certification.validation.contracts import ArtifactManifest, CertificationReport
+from certification.validation.digest import artifact_manifest, canonical_json_bytes, sha256_bytes
 
 
 def write_certification_report(

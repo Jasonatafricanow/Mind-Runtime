@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from mind_runtime.validation.digest import artifact_manifest, canonical_json_bytes, sha256_bytes
+from certification.validation.digest import artifact_manifest, canonical_json_bytes, sha256_bytes
 
 
 class Mode(StrEnum):

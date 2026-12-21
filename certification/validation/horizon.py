@@ -6,17 +6,17 @@ from datetime import datetime, timedelta
 from math import isfinite
 from time import perf_counter
 
-from mind_runtime.validation.composition import (
+from certification.validation.composition import (
     CanonicalCertificationComposition,
     _DailyAuthorityRecords,
 )
-from mind_runtime.validation.contracts import (
+from certification.validation.contracts import (
     CertificationPlan,
     DailyDecisionDigest,
     DecisionAuthoritySnapshot,
 )
-from mind_runtime.validation.digest import canonical_json_bytes, sha256_bytes
-from mind_runtime.validation.schedule import SimulationClock, ordered_events
+from certification.validation.digest import canonical_json_bytes, sha256_bytes
+from certification.validation.schedule import SimulationClock, ordered_events
 
 CompositionFactory = Callable[
     [CertificationPlan, SimulationClock], CanonicalCertificationComposition

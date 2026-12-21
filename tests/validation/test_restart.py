@@ -8,27 +8,27 @@ from pathlib import Path
 
 import pytest
 
-import mind_runtime.validation.restart as restart_subject
+import certification.validation.restart as restart_subject
+from certification.validation import RestartFixture, load_restart_fixture
+from certification.validation.composition import DurablePaths
+from certification.validation.digest import (
+    canonical_json_bytes as actual_canonical_json_bytes,
+)
+from certification.validation.digest import (
+    sha256_bytes as actual_sha256_bytes,
+)
+from certification.validation.restart import (
+    RestartCertificationResult,
+    _capture_canonical_runtime,
+    _highest_states,
+    certify_restart,
+)
 from mind_runtime.contracts import DeliveryStatus, HistoricalContextBundle, ScopeDomain
 from mind_runtime.pipeline.checkpoints import (
     SqliteCheckpointStore,
 )
 from mind_runtime.pipeline.checkpoints import (
     recovery_decision as actual_recovery_decision,
-)
-from mind_runtime.validation import RestartFixture, load_restart_fixture
-from mind_runtime.validation.composition import DurablePaths
-from mind_runtime.validation.digest import (
-    canonical_json_bytes as actual_canonical_json_bytes,
-)
-from mind_runtime.validation.digest import (
-    sha256_bytes as actual_sha256_bytes,
-)
-from mind_runtime.validation.restart import (
-    RestartCertificationResult,
-    _capture_canonical_runtime,
-    _highest_states,
-    certify_restart,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -170,7 +170,7 @@ def test_conflicting_equal_version_state_fails_closed(tmp_path: Path) -> None:
 
 def test_missing_durable_database_fails_closed(tmp_path: Path) -> None:
     """A missing plane must not be silently recreated during restart loading."""
-    from mind_runtime.validation.restart import _capture_reopened_records
+    from certification.validation.restart import _capture_reopened_records
 
     paths = DurablePaths.under(tmp_path)
     with pytest.raises(ValueError, match="missing durable database"):

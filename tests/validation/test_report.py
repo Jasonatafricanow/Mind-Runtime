@@ -11,10 +11,10 @@ from pathlib import Path
 
 import pytest
 
-import mind_runtime.validation.report as report_subject
-from mind_runtime.validation import CertificationReport, DailyDecisionDigest, InvariantResult
-from mind_runtime.validation.digest import canonical_json_bytes as actual_canonical_json_bytes
-from mind_runtime.validation.report import render_certification_summary, write_certification_report
+import certification.validation.report as report_subject
+from certification.validation import CertificationReport, DailyDecisionDigest, InvariantResult
+from certification.validation.digest import canonical_json_bytes as actual_canonical_json_bytes
+from certification.validation.report import render_certification_summary, write_certification_report
 
 SHA_A = "a" * 64
 SHA_B = "b" * 64
@@ -133,7 +133,7 @@ def test_concurrent_target_creation_is_never_overwritten(
         actual_link(source, target)
 
     monkeypatch.setattr(
-        "mind_runtime.validation.report.os.link",
+        "certification.validation.report.os.link",
         create_competing_target_then_link,
     )
 
@@ -176,7 +176,7 @@ def test_replace_backup_failure_preserves_existing_report(
     def fail_link(_source: Path, _target: Path) -> None:
         raise OSError("backup link failed")
 
-    monkeypatch.setattr("mind_runtime.validation.report.os.link", fail_link)
+    monkeypatch.setattr("certification.validation.report.os.link", fail_link)
 
     with pytest.raises(OSError, match="backup link failed"):
         write_certification_report(make_report(), path, replace=True)
@@ -194,7 +194,7 @@ def test_fsync_failure_leaves_no_partial_new_report(
     def fail_fsync(_fd: int) -> None:
         raise OSError("fsync failed")
 
-    monkeypatch.setattr("mind_runtime.validation.report.os.fsync", fail_fsync)
+    monkeypatch.setattr("certification.validation.report.os.fsync", fail_fsync)
 
     with pytest.raises(OSError, match="fsync failed"):
         write_certification_report(make_report(), path)
@@ -213,7 +213,7 @@ def test_fsync_failure_preserves_existing_report_during_replace(
     def fail_fsync(_fd: int) -> None:
         raise OSError("fsync failed")
 
-    monkeypatch.setattr("mind_runtime.validation.report.os.fsync", fail_fsync)
+    monkeypatch.setattr("certification.validation.report.os.fsync", fail_fsync)
 
     with pytest.raises(OSError, match="fsync failed"):
         write_certification_report(make_report(), path, replace=True)
@@ -233,7 +233,7 @@ def test_writer_rejects_final_bytes_changed_during_publication(
         actual_link(source, target)
         Path(target).write_bytes(b"tampered-after-publication")
 
-    monkeypatch.setattr("mind_runtime.validation.report.os.link", link_then_tamper)
+    monkeypatch.setattr("certification.validation.report.os.link", link_then_tamper)
 
     with pytest.raises(ValueError, match="final report bytes changed"):
         write_certification_report(make_report(), path)
@@ -275,7 +275,7 @@ def test_concurrent_replacement_after_publication_is_preserved(
         competing.write_bytes(b"concurrent-authoritative-report")
         os.replace(competing, target)
 
-    monkeypatch.setattr("mind_runtime.validation.report.os.link", link_then_replace)
+    monkeypatch.setattr("certification.validation.report.os.link", link_then_replace)
 
     with pytest.raises(ValueError, match="final report bytes changed"):
         write_certification_report(make_report(), path)
@@ -322,7 +322,7 @@ def test_failed_explicit_replace_restores_previous_authoritative_report(
         if calls == 1:
             Path(target).write_bytes(b"tampered-new-report")
 
-    monkeypatch.setattr("mind_runtime.validation.report.os.replace", replace_then_tamper)
+    monkeypatch.setattr("certification.validation.report.os.replace", replace_then_tamper)
 
     with pytest.raises(ValueError, match="final report bytes changed"):
         write_certification_report(make_report(), path, replace=True)
@@ -350,7 +350,7 @@ def test_failed_replace_rollback_retains_recoverable_authoritative_backup(
         raise OSError("rollback replace failed")
 
     monkeypatch.setattr(
-        "mind_runtime.validation.report.os.replace",
+        "certification.validation.report.os.replace",
         replace_tamper_then_fail_rollback,
     )
 
@@ -380,7 +380,7 @@ def test_failed_new_report_rollback_reports_absence_of_prior_backup(
             raise OSError("rollback unlink failed")
         actual_unlink(candidate, missing_ok=missing_ok)
 
-    monkeypatch.setattr("mind_runtime.validation.report.os.link", link_then_tamper)
+    monkeypatch.setattr("certification.validation.report.os.link", link_then_tamper)
     monkeypatch.setattr(Path, "unlink", fail_target_unlink)
 
     with pytest.raises(RuntimeError, match="no prior authoritative backup"):

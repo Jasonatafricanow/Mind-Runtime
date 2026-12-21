@@ -11,6 +11,7 @@ The baseline was generated from the two shipped source packages. Run mypy from
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -25,6 +26,8 @@ ERROR_RE = re.compile(r"^(.*?\.py):\d+(?::\d+)?: error: .*  \[([^\]]+)\]$")
 
 
 def _run_mypy(args: list[str], *, cwd: Path) -> tuple[Counter[str], str, int]:
+    env = dict(os.environ)
+    env["MYPYPATH"] = os.pathsep.join(filter(None, (str(SRC_ROOT), env.get("MYPYPATH", ""))))
     proc = subprocess.run(
         [
             sys.executable,
@@ -35,6 +38,7 @@ def _run_mypy(args: list[str], *, cwd: Path) -> tuple[Counter[str], str, int]:
             *args,
         ],
         cwd=cwd,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -61,8 +65,8 @@ def main() -> int:
     allowed = Counter({str(k): int(v) for k, v in baseline_raw["entries"].items()})
 
     current, output, returncode = _run_mypy(
-        ["-p", "mind_runtime", "-p", "observation_window"],
-        cwd=SRC_ROOT,
+        ["-p", "mind_runtime", "-p", "observation_window", "-p", "certification"],
+        cwd=ROOT,
     )
     if returncode not in {0, 1}:
         sys.stderr.write(output)

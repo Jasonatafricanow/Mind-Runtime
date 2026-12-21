@@ -15,23 +15,23 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 
-from mind_runtime.pipeline.fake_agent import FakeAgent
-from mind_runtime.pipeline.ports import AgentPort
-from mind_runtime.validation.composition import (
+from certification.validation.composition import (
     CertificationRuntimeConfig,
     DurablePaths,
     _DailyAuthorityRecords,
     build_composition,
 )
-from mind_runtime.validation.contracts import (
+from certification.validation.contracts import (
     CertificationPlan,
     SimulationEvent,
     decode_horizon_template_bytes,
     decode_runtime_config_manifest_bytes,
     verify_fixture_artifacts,
 )
-from mind_runtime.validation.digest import canonical_json_bytes, sha256_bytes
-from mind_runtime.validation.schedule import SimulationClock
+from certification.validation.digest import canonical_json_bytes, sha256_bytes
+from certification.validation.schedule import SimulationClock
+from mind_runtime.pipeline.fake_agent import FakeAgent
+from mind_runtime.pipeline.ports import AgentPort
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +90,7 @@ def compare_model_swap(
     non-empty certification root, an agent that fails or is not called exactly
     once, provider contexts that differ, or equal accepted prose.
     """
-    repository = Path(__file__).resolve().parents[3]
+    repository = Path(__file__).resolve().parents[2]
     if repository_root is not None:
         repository = repository_root.resolve()
     current_head = _current_source_head(repository)

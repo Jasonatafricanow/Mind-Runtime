@@ -7,14 +7,14 @@ from typing import Any, cast
 
 import pytest
 
-from mind_runtime.facts.persistence import SqliteFactBackend
-from mind_runtime.validation import CertificationPlan, load_horizon_template, sha256_bytes
-from mind_runtime.validation.invariants import (
+from certification.validation import CertificationPlan, load_horizon_template, sha256_bytes
+from certification.validation.invariants import (
     LongHorizonCertification,
     _run_in_empty_root,
     certify_horizon,
     long_horizon_semantic_hash,
 )
+from mind_runtime.facts.persistence import SqliteFactBackend
 
 ROOT = Path(__file__).parents[2]
 INPUTS = ROOT / "certification/d11s/inputs"

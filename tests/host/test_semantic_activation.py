@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from mind_runtime.validation.digest import canonical_json_bytes
+from mind_runtime.contracts.digest import canonical_json_bytes
 
 REPO = Path(__file__).resolve().parents[2]
 MANIFEST = REPO / "certification" / "d11s" / "inputs" / "runtime-config.json"
@@ -50,7 +50,7 @@ def _write_disabled_manifest(tmp_path: Path) -> Path:
 
 
 def test_semantic_provider_mode_accepts_disabled_and_enabled() -> None:
-    from mind_runtime.validation.contracts import _semantic
+    from certification.validation.contracts import _semantic
 
     disabled = _semantic({"mode": "disabled", "minimum_confidence": 0.75, "conflict_margin": 0.1})
     assert disabled.mode == "disabled"
@@ -59,7 +59,7 @@ def test_semantic_provider_mode_accepts_disabled_and_enabled() -> None:
 
 
 def test_semantic_provider_rejects_invalid_mode() -> None:
-    from mind_runtime.validation.contracts import _semantic
+    from certification.validation.contracts import _semantic
 
     for bad in ("model_backed", "on", "true", "bogus", ""):
         with pytest.raises(ValueError):
