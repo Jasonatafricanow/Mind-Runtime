@@ -33,7 +33,6 @@ from observation_window.contracts import (
     ProvenanceNode,
     ProvenanceEdge,
     ProvenanceGraph,
-    ProvenanceNodeKind,
     EvidenceSourceKind,
     ObservedLifecycleStatus,
     # Identifiers
@@ -68,20 +67,6 @@ def _classify_evidence_source(source_type: str) -> EvidenceSourceKind:
         "external": EvidenceSourceKind.EXTERNAL,
     }
     return mapping.get(source_type, EvidenceSourceKind.UNKNOWN)
-
-
-def _classify_provenance_kind(kind_str: str) -> ProvenanceNodeKind:
-    """Classify a TraceKind string or 'state'/'evidence' into a node kind."""
-    mapping: dict[str, ProvenanceNodeKind] = {
-        "state": ProvenanceNodeKind.STATE,
-        "evidence": ProvenanceNodeKind.EVIDENCE,
-        "transition": ProvenanceNodeKind.TRANSITION,
-        "appraisal": ProvenanceNodeKind.APPRAISAL,
-        "action": ProvenanceNodeKind.ACTION,
-        "interaction": ProvenanceNodeKind.INTERACTION,
-        "observation": ProvenanceNodeKind.OBSERVATION,
-    }
-    return mapping.get(kind_str, ProvenanceNodeKind.UNKNOWN)
 
 
 # ---------------------------------------------------------------------------

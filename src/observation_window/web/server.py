@@ -135,22 +135,6 @@ def _agent_scope() -> Scope:
     return Scope(domain=ScopeDomain.AGENT, agent_id="a-debug", persona_id="p-debug")
 
 
-def _user_authority() -> Authority:
-    return Authority(
-        scope=_user_scope(),
-        level=AuthorityLevel.ASSERTED,
-        source_id="debug-user",
-    )
-
-
-def _agent_authority() -> Authority:
-    return Authority(
-        scope=_agent_scope(),
-        level=AuthorityLevel.SYSTEM,
-        source_id="debug-system",
-    )
-
-
 def _seed_demo_data(
     state_be: SqliteStateBackend,
     fact_be: SqliteFactBackend,

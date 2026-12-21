@@ -84,10 +84,6 @@ class PersonaRegistry:
 _GLOBAL_PERSONA_REGISTRY = PersonaRegistry()
 
 
-def get_global_persona_registry() -> PersonaRegistry:
-    return _GLOBAL_PERSONA_REGISTRY
-
-
 def clear_persona_registry() -> None:
     _GLOBAL_PERSONA_REGISTRY.clear()
 

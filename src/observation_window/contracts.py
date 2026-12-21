@@ -28,30 +28,6 @@ InteractionId = NewType("InteractionId", str)
 
 
 # ---------------------------------------------------------------------------
-# Lifecycle
-# ---------------------------------------------------------------------------
-
-class LifecycleStatus(StrEnum):
-    """Observed lifecycle status of a canonical state row.
-
-    Mirrors the seven ``StateLifecycle`` values that can appear in the
-    ``RuntimeState.status`` field. No new statuses are invented here.
-
-    ``CURRENT_LIKE`` marks the two statuses that can represent the
-    current value of a dimension (ACTIVE, IMPROVING). ``TERMINAL``
-    marks the four statuses that answer "what happened?" and never
-    become CURRENT_LIKE (RESOLVED, COMPLETED, CANCELLED, SUPERSEDED).
-    ``VALIDITY_OUTCOME`` marks EXPIRED (a validity outcome, not a
-    lifecycle terminal — per D4.1 baseline).
-    """
-
-    CURRENT_LIKE = "current_like"  # ACTIVE, IMPROVING
-    TERMINAL = "terminal"          # RESOLVED, COMPLETED, CANCELLED, SUPERSEDED
-    VALIDITY_OUTCOME = "validity_outcome"  # EXPIRED
-    UNKNOWN = "unknown"            # any other string — pass-through only
-
-
-# ---------------------------------------------------------------------------
 # Evidence
 # ---------------------------------------------------------------------------
 

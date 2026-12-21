@@ -24,16 +24,6 @@ from dataclasses import dataclass
 from datetime import datetime
 
 
-def _parse_ts(value: str | None) -> datetime | None:
-    """Parse an ISO-8601 legacy timestamp to aware UTC (or None)."""
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError:
-        return None
-
-
 @dataclass(frozen=True, slots=True)
 class LegacySourceRef:
     """Stable provenance identity for one legacy row.
