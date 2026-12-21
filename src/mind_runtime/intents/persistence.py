@@ -95,18 +95,6 @@ CREATE TABLE IF NOT EXISTS intent_transitions (
 """
 
 
-def _scope_values(scope: Scope) -> tuple[str, ...]:
-    return (
-        scope.domain.value,
-        scope.user_id or "",
-        scope.agent_id or "",
-        scope.persona_id or "",
-        scope.relationship_id or "",
-        scope.world_id or "",
-        scope.interaction_id or "",
-    )
-
-
 def _scope_from_row(row: sqlite3.Row) -> Scope:
     kwargs: dict[str, str] = {}
     for column, field_name in zip(_SCOPE_COLUMNS[1:], _SCOPE_FIELD_NAMES, strict=True):
@@ -432,7 +420,7 @@ class SqliteIntentBackend:
     def current(self, scope: Scope) -> tuple[Intent, ...]:
         rows = self._conn.execute(
             f"SELECT * FROM intents WHERE {_SCOPE_WHERE} ORDER BY intent_id, version",
-            _scope_values(scope),
+            scope.identity_tuple(),
         ).fetchall()
         latest: dict[str, Intent] = {}
         for row in rows:
@@ -450,7 +438,7 @@ class SqliteIntentBackend:
         rows = self._conn.execute(
             f"SELECT * FROM intent_transitions WHERE {_SCOPE_WHERE} "
             "AND intent_id = ? ORDER BY version",
-            (*_scope_values(scope), intent_id),
+            (*scope.identity_tuple(), intent_id),
         ).fetchall()
         if not rows and not self._history_or_empty(scope, intent_id):
             raise KeyError(f"missing Intent {intent_id}")
@@ -459,7 +447,7 @@ class SqliteIntentBackend:
     def _history_or_empty(self, scope: Scope, intent_id: str) -> tuple[Intent, ...]:
         rows = self._conn.execute(
             f"SELECT * FROM intents WHERE {_SCOPE_WHERE} AND intent_id = ? ORDER BY version",
-            (*_scope_values(scope), intent_id),
+            (*scope.identity_tuple(), intent_id),
         ).fetchall()
         return tuple(_intent_from_row(row) for row in rows)
 
@@ -472,7 +460,7 @@ class SqliteIntentBackend:
     ) -> Intent | None:
         row = self._conn.execute(
             f"SELECT * FROM intents WHERE {_SCOPE_WHERE} AND intent_id = ? AND sync_idem_key = ?",
-            (*_scope_values(scope), intent_id, idempotency_key),
+            (*scope.identity_tuple(), intent_id, idempotency_key),
         ).fetchone()
         return _intent_from_row(row) if row is not None else None
 
@@ -482,7 +470,7 @@ class SqliteIntentBackend:
         row = self._conn.execute(
             f"SELECT * FROM intent_transitions WHERE {_SCOPE_WHERE} "
             "AND intent_id = ? AND version = ?",
-            (*_scope_values(scope), intent_id, version),
+            (*scope.identity_tuple(), intent_id, version),
         ).fetchone()
         return _transition_from_row(row) if row is not None else None
 
@@ -494,7 +482,7 @@ class SqliteIntentBackend:
             "state_refs, status, sync_idem_key, surface_use"
             f") VALUES ({_SCOPE_PLACEHOLDERS}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                *_scope_values(intent.scope),
+                *intent.scope.identity_tuple(),
                 intent.intent_id,
                 intent.sync.version,
                 intent.origin_runtime_id,
@@ -519,7 +507,7 @@ class SqliteIntentBackend:
             "to_status, reason_codes, occurred_at, version, sync_idem_key"
             f") VALUES ({_SCOPE_PLACEHOLDERS}, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                *_scope_values(transition.scope),
+                *transition.scope.identity_tuple(),
                 transition.transition_id,
                 transition.origin_runtime_id,
                 transition.intent_id,

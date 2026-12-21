@@ -61,6 +61,18 @@ class Scope:
             elif value is not None:
                 raise ValueError(f"{self.domain.value} scope forbids {field_name}")
 
+    def identity_tuple(self) -> tuple[str, ...]:
+        """Return canonical 7-column string tuple for persistence & identity keys."""
+        return (
+            self.domain.value,
+            self.user_id or "",
+            self.agent_id or "",
+            self.persona_id or "",
+            self.relationship_id or "",
+            self.world_id or "",
+            self.interaction_id or "",
+        )
+
 
 class AuthorityLevel(StrEnum):
     """Strength of authority attached to a scope."""

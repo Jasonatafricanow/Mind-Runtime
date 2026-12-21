@@ -73,18 +73,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS checkpoints_interaction_idx
 """
 
 
-def _scope_values(scope: Scope) -> tuple[str, ...]:
-    return (
-        scope.domain.value,
-        scope.user_id or "",
-        scope.agent_id or "",
-        scope.persona_id or "",
-        scope.relationship_id or "",
-        scope.world_id or "",
-        scope.interaction_id or "",
-    )
-
-
 def _scope_from_row(row: sqlite3.Row) -> Scope:
     kwargs: dict[str, str] = {}
     for column, field_name in zip(_SCOPE_COLUMNS[1:], _SCOPE_FIELD_NAMES, strict=True):
@@ -182,7 +170,7 @@ class SqliteCheckpointStore:
                 f"{', '.join('?' * 7)}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
                 ")",
                 (
-                    *_scope_values(checkpoint.scope),
+                    *checkpoint.scope.identity_tuple(),
                     checkpoint.checkpoint_id,
                     checkpoint.interaction_id,
                     checkpoint.origin_runtime_id,

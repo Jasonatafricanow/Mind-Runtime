@@ -444,25 +444,13 @@ class CanonicalCertificationComposition:
             raise RuntimeError("canonical certification composition is closed")
 
 
-def _scope_identity(scope: Scope) -> tuple[str, ...]:
-    return (
-        scope.domain.value,
-        scope.user_id or "",
-        scope.agent_id or "",
-        scope.persona_id or "",
-        scope.relationship_id or "",
-        scope.world_id or "",
-        scope.interaction_id or "",
-    )
-
-
 def _state_identity(state: RuntimeState) -> tuple[object, ...]:
-    return (*_scope_identity(state.scope), state.dimension, state.state_id, state.version)
+    return (*state.scope.identity_tuple(), state.dimension, state.state_id, state.version)
 
 
 def _state_transition_identity(transition: StateTransition) -> tuple[object, ...]:
     return (
-        *_scope_identity(transition.scope),
+        *transition.scope.identity_tuple(),
         transition.to_state.dimension,
         transition.transition_id,
         transition.sync.version,
@@ -470,12 +458,12 @@ def _state_transition_identity(transition: StateTransition) -> tuple[object, ...
 
 
 def _intent_identity(intent: Intent) -> tuple[object, ...]:
-    return (*_scope_identity(intent.scope), intent.intent_id, intent.sync.version)
+    return (*intent.scope.identity_tuple(), intent.intent_id, intent.sync.version)
 
 
 def _intent_transition_identity(transition: IntentTransition) -> tuple[object, ...]:
     return (
-        *_scope_identity(transition.scope),
+        *transition.scope.identity_tuple(),
         transition.intent_id,
         transition.version,
         transition.transition_id,
@@ -483,7 +471,7 @@ def _intent_transition_identity(transition: IntentTransition) -> tuple[object, .
 
 
 def _policy_identity(result: ActionPolicyResult) -> tuple[str, ...]:
-    return (*_scope_identity(result.scope), result.intent_id, result.policy_id)
+    return (*result.scope.identity_tuple(), result.intent_id, result.policy_id)
 
 
 def _current_source_head(repository_root: Path) -> str:

@@ -177,18 +177,6 @@ def _parse_dt(text: str) -> datetime:
     return datetime.fromisoformat(text)
 
 
-def _scope_values(scope: Scope) -> tuple[str, ...]:
-    return (
-        scope.domain.value,
-        scope.user_id or "",
-        scope.agent_id or "",
-        scope.persona_id or "",
-        scope.relationship_id or "",
-        scope.world_id or "",
-        scope.interaction_id or "",
-    )
-
-
 def _scope_where(alias: str = "") -> str:
     """SQL WHERE fragment matching the full scope columns ('' matches NULL-ish)."""
     prefix = f"{alias}." if alias else ""
@@ -281,7 +269,7 @@ def _observation_values(observation: Observation) -> tuple[object, ...]:
         )
 
     return (
-        *_scope_values(observation.scope),
+        *observation.scope.identity_tuple(),
         observation.id,
         observation.interaction_id,
         observation.origin_runtime_id,
@@ -384,14 +372,14 @@ class SqliteFactReader:
     def find_evidence(self, scope: Scope, evidence_id: str) -> tuple[Evidence, str] | None:
         row = self._conn.execute(
             f"SELECT * FROM evidence WHERE {_scope_where()} AND id = ?",
-            (*_scope_values(scope), evidence_id),
+            (*scope.identity_tuple(), evidence_id),
         ).fetchone()
         return _evidence_from_row(row) if row is not None else None
 
     def find_observation(self, scope: Scope, observation_id: str) -> Observation | None:
         row = self._conn.execute(
             f"SELECT * FROM observations WHERE {_scope_where()} AND id = ?",
-            (*_scope_values(scope), observation_id),
+            (*scope.identity_tuple(), observation_id),
         ).fetchone()
         return _observation_from_row(row) if row is not None else None
 
@@ -507,7 +495,7 @@ class SqliteFactBackend:
                 f"{', '.join('?' * 7)}, ?, ?, ?, ?, ?, ?, ?"
                 ")",
                 (
-                    *_scope_values(interaction.scope),
+                    *interaction.scope.identity_tuple(),
                     interaction.interaction_id,
                     interaction.channel,
                     interaction.session_id,
@@ -538,7 +526,7 @@ class SqliteFactBackend:
                     f"{', '.join('?' * 7)}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
                     ")",
                     (
-                        *_scope_values(evidence.scope),
+                        *evidence.scope.identity_tuple(),
                         evidence.id,
                         evidence.origin_runtime_id,
                         evidence.source_type,
@@ -580,14 +568,14 @@ class SqliteFactBackend:
     def find_evidence(self, scope: Scope, evidence_id: str) -> tuple[Evidence, str] | None:
         row = self._conn.execute(
             f"SELECT * FROM evidence WHERE {_scope_where()} AND id = ?",
-            (*_scope_values(scope), evidence_id),
+            (*scope.identity_tuple(), evidence_id),
         ).fetchone()
         return _evidence_from_row(row) if row is not None else None
 
     def find_observation(self, scope: Scope, observation_id: str) -> Observation | None:
         row = self._conn.execute(
             f"SELECT * FROM observations WHERE {_scope_where()} AND id = ?",
-            (*_scope_values(scope), observation_id),
+            (*scope.identity_tuple(), observation_id),
         ).fetchone()
         return _observation_from_row(row) if row is not None else None
 
@@ -613,7 +601,7 @@ class SqliteFactBackend:
                     f"{', '.join('?' * 7)}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
                     ")",
                     (
-                        *_scope_values(evidence.scope),
+                        *evidence.scope.identity_tuple(),
                         evidence.id,
                         evidence.origin_runtime_id,
                         evidence.source_type,

@@ -205,18 +205,6 @@ def _parse_required_dt(text: str) -> datetime:
     return datetime.fromisoformat(text)
 
 
-def _scope_values(scope: Scope) -> tuple[str, ...]:
-    return (
-        scope.domain.value,
-        scope.user_id or "",
-        scope.agent_id or "",
-        scope.persona_id or "",
-        scope.relationship_id or "",
-        scope.world_id or "",
-        scope.interaction_id or "",
-    )
-
-
 def _scope_from_row(row: sqlite3.Row) -> Scope:
     kwargs: dict[str, str] = {}
     for column, field_name in zip(_SCOPE_COLUMNS[1:], _SCOPE_FIELD_NAMES, strict=True):
@@ -478,7 +466,7 @@ class SqliteStateBackend:
             f"{', '.join('?' * 7)}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
             ")",
             (
-                *_scope_values(state.scope),
+                *state.scope.identity_tuple(),
                 state.state_id,
                 state.dimension,
                 state.status,
@@ -530,7 +518,7 @@ class SqliteStateBackend:
             f"{', '.join('?' * 7)}, ?, ?, ?, ?, ?, ?, ?, ?"
             ")",
             (
-                *_scope_values(transition.scope),
+                *transition.scope.identity_tuple(),
                 transition.transition_id,
                 transition.origin_runtime_id,
                 transition.intent_id,
@@ -566,7 +554,7 @@ class SqliteStateBackend:
         after the call (this method returns the FULL persisted buffer so the
         writer can detect trim/append).
         """
-        scope_vals = _scope_values(scope)
+        scope_vals = scope.identity_tuple()
         rows = self._conn.execute(
             "SELECT * FROM slow_contribution_window WHERE "
             f"{' AND '.join(f'{col} = ?' for col in _SCOPE_COLUMNS)}"
@@ -597,7 +585,7 @@ class SqliteStateBackend:
         Convenience method for tests and audit. The general
         `load_states()` returns all canonical state across all dimensions.
         """
-        scope_vals = _scope_values(scope)
+        scope_vals = scope.identity_tuple()
         rows = self._conn.execute(
             "SELECT * FROM states WHERE "
             f"{' AND '.join(f'{col} = ?' for col in _SCOPE_COLUMNS)}"
@@ -608,7 +596,7 @@ class SqliteStateBackend:
 
     def list_slow_window_dimensions(self, scope: Scope) -> tuple[tuple[Scope, str], ...]:
         """Enumerate (scope, target_dimension) pairs with persisted slow window rows."""
-        scope_vals = _scope_values(scope)
+        scope_vals = scope.identity_tuple()
         rows = self._conn.execute(
             "SELECT DISTINCT "
             f"{', '.join(_SCOPE_COLUMNS)}, target_dimension "
@@ -620,7 +608,7 @@ class SqliteStateBackend:
 
     def max_slow_window_sequence(self, scope: Scope, dimension: str) -> int:
         """Return the current max sequence for (scope, dimension), or 0 if none."""
-        scope_vals = _scope_values(scope)
+        scope_vals = scope.identity_tuple()
         row = self._conn.execute(
             "SELECT MAX(sequence) FROM slow_contribution_window WHERE "
             f"{' AND '.join(f'{col} = ?' for col in _SCOPE_COLUMNS)}"
@@ -637,7 +625,7 @@ class SqliteStateBackend:
         trim_keys: tuple[Scope, str],
         window_size: int,
     ) -> None:
-        scope_vals = _scope_values(state.scope)
+        scope_vals = state.scope.identity_tuple()
         # 1. Insert new ledger rows.
         for row in new_rows:
             self._conn.execute(
@@ -678,7 +666,7 @@ class SqliteStateBackend:
         trim_dim: str,
         window_size: int,
     ) -> None:
-        trim_scope_vals = _scope_values(trim_scope)
+        trim_scope_vals = trim_scope.identity_tuple()
         # Keep the latest N: drop the oldest (count - N).
         self._conn.execute(
             "DELETE FROM slow_contribution_window WHERE "

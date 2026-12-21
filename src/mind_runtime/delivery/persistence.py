@@ -164,18 +164,6 @@ def _parse_required_dt(text: str) -> datetime:
     return value
 
 
-def _scope_values(scope: Scope) -> tuple[str, ...]:
-    return (
-        scope.domain.value,
-        scope.user_id or "",
-        scope.agent_id or "",
-        scope.persona_id or "",
-        scope.relationship_id or "",
-        scope.world_id or "",
-        scope.interaction_id or "",
-    )
-
-
 def _scope_from_row(row: sqlite3.Row) -> Scope:
     kwargs: dict[str, str] = {}
     for column, field_name in zip(_SCOPE_COLUMNS[1:], _SCOPE_FIELD_NAMES, strict=True):
@@ -668,7 +656,7 @@ class SqliteDeliveryBackend:
                 (
                     request.request_id,
                     request.message_id,
-                    *_scope_values(request.scope),
+                    *request.scope.identity_tuple(),
                     request.origin_runtime_id,
                     request.channel,
                     request.target,
@@ -835,7 +823,7 @@ class SqliteDeliveryBackend:
                     receipt.receipt_id,
                     request_id,
                     receipt.message_id,
-                    *_scope_values(receipt.scope),
+                    *receipt.scope.identity_tuple(),
                     receipt.origin_runtime_id,
                     receipt.delivery_status.value,
                     _format_dt(receipt.delivered_at) if receipt.delivered_at is not None else None,
