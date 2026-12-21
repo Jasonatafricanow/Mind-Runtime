@@ -14,7 +14,6 @@
     "src/mind_runtime/emotional_transition/glm_provider.py|BLE001": 1,
     "src/mind_runtime/emotional_transition/semantic.py|I001": 1,
     "src/mind_runtime/emotional_transition/semantic.py|UP017": 1,
-    "src/mind_runtime/emotional_transition/zen_provider.py|BLE001": 1,
     "src/mind_runtime/expression/coordinator.py|BLE001": 1,
     "src/mind_runtime/facts/service.py|BLE001": 1,
     "src/mind_runtime/homeostasis/contracts.py|I001": 1,

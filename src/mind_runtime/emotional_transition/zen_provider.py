@@ -19,197 +19,58 @@ from __future__ import annotations
 
 import json
 import os
-import time
-from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
-from mind_runtime.contracts import (
-    Observation,
-    Scope,
-    SemanticEventCandidate,
-    Situation,
-)
-from mind_runtime.contracts.telemetry import TelemetrySinkProtocol, emit_llm_usage
+from mind_runtime.contracts.telemetry import TelemetrySinkProtocol
 
 # Both vendor adapters implement the same open, bounded proposal contract.
 from mind_runtime.emotional_transition.glm_provider import (
     SYSTEM_PROMPT,
-    _validated_event_payload,
+    _OpenAICompatSemanticProvider,
+    _parse_json_reply,
 )
-from mind_runtime.emotional_transition.semantic import (
-    ProviderExecutionResult,
-    SemanticCandidateProvider,
-)
+from mind_runtime.emotional_transition.provider import validate_egress_url
 
-ZEN_URL = "https://opencode.ai/zen/v1/chat/completions"
+_DEFAULT_ZEN_URL = "https://opencode.ai/zen/v1/chat/completions"
+ZEN_URL = _DEFAULT_ZEN_URL
 ZEN_MODEL = os.environ.get("ZEN_MODEL", "hy3-free")
+_DEFAULT_ZEN_ALLOWED_HOSTS: tuple[str, ...] = ("opencode.ai",)
+
+__all__ = ["SYSTEM_PROMPT", "ZEN_MODEL", "ZEN_URL", "ZenHy3Provider"]
 
 
-def _require_safe_host(url: str) -> None:
-    """Refuse reserved/private IP hosts to prevent SSRF from poisoned configuration."""
-    from urllib.parse import urlsplit
-
-    host = urlsplit(url).hostname or ""
-    if not host:
-        raise ValueError("Zen endpoint URL missing hostname")
-    import ipaddress
-
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_link_local or ip.is_multicast:
-            raise ValueError(f"Zen endpoint host {host} is private/reserved (SSRF)")
-    except ValueError as exc:
-        if "does not appear to be an IPv4 or IPv6 address" in str(exc):
-            return
-        raise
+def _validate_zen_egress(url: str, *, allowed_hosts: tuple[str, ...] = ()) -> None:
+    """Validate Zen egress URL via shared SSRF guard while avoiding offline DNS for default host."""
+    effective_hosts = allowed_hosts
+    if not effective_hosts and url == _DEFAULT_ZEN_URL:
+        effective_hosts = _DEFAULT_ZEN_ALLOWED_HOSTS
+    validate_egress_url(url, allowed_hosts=effective_hosts)
 
 
-class ZenHy3Provider(SemanticCandidateProvider):
+class ZenHy3Provider(_OpenAICompatSemanticProvider):
     """Classify raw observations via the free zen hy3-free endpoint."""
+
+    _provider_name = "zen"
+    _requires_api_key = False
 
     def __init__(
         self,
         *,
         model: str = ZEN_MODEL,
+        endpoint_url: str | None = None,
+        allowed_hosts: tuple[str, ...] = (),
         timeout_s: float = 60.0,
         max_tokens: int = 320,
         telemetry_sink: TelemetrySinkProtocol | None = None,
     ) -> None:
-        self._model = model
-        self._timeout_s = timeout_s
-        self._max_tokens = max_tokens
-        self._telemetry_sink = telemetry_sink
-
-    def propose(
-        self,
-        *,
-        observations: tuple[Observation, ...],
-        context: Situation,
-        scope: Scope,
-        telemetry_sink: TelemetrySinkProtocol | None = None,
-        **kwargs: Any,
-    ) -> tuple[SemanticEventCandidate, ...]:
-        res = self.propose_with_telemetry(
-            observations=observations,
-            context=context,
-            scope=scope,
+        super().__init__(
+            model=model,
+            timeout_s=timeout_s,
+            max_tokens=max_tokens,
             telemetry_sink=telemetry_sink,
         )
-        return res.candidates
-
-    def propose_with_telemetry(
-        self,
-        *,
-        observations: tuple[Observation, ...],
-        context: Situation,
-        scope: Scope,
-        telemetry_sink: TelemetrySinkProtocol | None = None,
-    ) -> ProviderExecutionResult:
-        if not observations:
-            return ProviderExecutionResult(
-                candidates=(),
-                provider_name="zen",
-                model=self._model,
-                latency_ms=0.0,
-                success=True,
-                explicit_abstain=False,
-            )
-        obs = observations[0]
-        interaction_id = getattr(obs, "interaction_id", "unknown")
-        text = (
-            obs.value if isinstance(obs.value, str) else json.dumps(obs.value, ensure_ascii=False)
-        )
-        prompt = (
-            "User message:\n"
-            f"{text}\n\n"
-            "Propose at most ONE event; novel kinds are allowed. Reply with ONLY JSON."
-        )
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
-        ]
-
-        sink = telemetry_sink or self._telemetry_sink
-        t0 = time.perf_counter()
-        success = True
-        error_msg: str | None = None
-        payload: dict[str, Any] = {}
-
-        try:
-            payload = self._classify(messages)
-        except Exception as exc:
-            success = False
-            error_msg = str(exc)
-
-        latency_ms = (time.perf_counter() - t0) * 1000
-
-        # Zen does not expose token usage -> UNAVAILABLE
-        emit_llm_usage(
-            sink,
-            interaction_id=interaction_id,
-            stage="SEMANTIC_APPRAISAL",
-            provider="zen",
-            model=self._model,
-            prompt_tokens=None,
-            completion_tokens=None,
-            total_tokens=None,
-            usage_source="UNAVAILABLE",
-            latency_ms=round(latency_ms, 2),
-            success=success,
-            retry_count=0,
-            error_message=error_msg,
-            occurred_at=datetime.now(UTC),
-        )
-
-        if not success:
-            return ProviderExecutionResult(
-                candidates=(),
-                provider_name="zen",
-                model=self._model,
-                latency_ms=latency_ms,
-                success=False,
-                error=error_msg,
-            )
-
-        try:
-            kind, confidence, attributes = _validated_event_payload(payload)
-        except ValueError:
-            return ProviderExecutionResult(
-                candidates=(),
-                provider_name="zen",
-                model=self._model,
-                latency_ms=latency_ms,
-                success=True,
-                explicit_abstain=False,
-                error="invalid_candidate_schema",
-            )
-        if kind in {"abstain", "none"}:
-            return ProviderExecutionResult(
-                candidates=(),
-                provider_name="zen",
-                model=self._model,
-                latency_ms=latency_ms,
-                success=True,
-                explicit_abstain=True,
-            )
-
-        cand = SemanticEventCandidate(
-            candidate_id=f"zen-{obs.id}",
-            scope=scope,
-            origin_runtime_id=obs.origin_runtime_id,
-            kind=kind,
-            attributes=attributes,
-            confidence=confidence,
-            evidence_refs=obs.evidence_refs,
-        )
-        return ProviderExecutionResult(
-            candidates=(cand,),
-            provider_name="zen",
-            model=self._model,
-            latency_ms=latency_ms,
-            success=True,
-            explicit_abstain=False,
-        )
+        self._endpoint_url = endpoint_url
+        self._allowed_hosts = allowed_hosts
 
     def _classify(self, messages: list[dict[str, str]]) -> dict[str, Any]:
         body = {
@@ -218,8 +79,9 @@ class ZenHy3Provider(SemanticCandidateProvider):
             "max_tokens": self._max_tokens,
             "temperature": 0.0,
         }
+        url = self._endpoint_url if self._endpoint_url is not None else ZEN_URL
         # Gate: validate URL host before any network I/O to prevent SSRF.
-        _require_safe_host(ZEN_URL)
+        _validate_zen_egress(url, allowed_hosts=self._allowed_hosts)
         # Lazy import so the module can be imported on systems without
         # curl_cffi installed (the factory must still be importable).
         from curl_cffi import requests as curl_requests
@@ -229,10 +91,9 @@ class ZenHy3Provider(SemanticCandidateProvider):
         if key:
             headers["Authorization"] = "Bearer " + key
         # allow_redirects=False: curl_cffi would otherwise follow any
-        # 30x redirect to a private address, defeating the
-        # _require_safe_host check above.
+        # 30x redirect to a private address, defeating validate_egress_url above.
         r = curl_requests.post(
-            ZEN_URL,
+            url,
             json=body,
             headers=headers,
             impersonate="chrome120",
@@ -243,21 +104,5 @@ class ZenHy3Provider(SemanticCandidateProvider):
             raise RuntimeError(f"Zen {r.status_code}: {r.text[:300]}")
         j = json.loads(r.text)
         msg = j.get("choices", [{}])[0].get("message", {})
-        content = msg.get("content", "") or ""
-        # strip markdown fences if present
-        content = content.strip()
-        if content.startswith("```"):
-            content = content.split("```", 2)[1]
-            content = content.lstrip("json").strip()
-        try:
-            return json.loads(content)
-        except json.JSONDecodeError:
-            # try to find first {...} block
-            start = content.find("{")
-            end = content.rfind("}")
-            if start != -1 and end != -1 and end > start:
-                try:
-                    return json.loads(content[start : end + 1])
-                except json.JSONDecodeError:
-                    pass
-            raise RuntimeError(f"Zen returned non-JSON: {content[:200]}") from None
+        parsed, _ = _parse_json_reply(msg.get("content", "") or "", provider_label="Zen")
+        return cast(dict[str, Any], parsed)
