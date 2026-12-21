@@ -13,10 +13,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import tempfile
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -28,7 +26,6 @@ from observation_window.human_causal_trace import (
 from observation_window.web.api import (
     _CAUSAL_TRACE_CACHE,
     _is_terminal_trace,
-    build_router,
 )
 from observation_window.web.runtime import build_ow_app_from_db_dir
 

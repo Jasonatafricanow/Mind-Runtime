@@ -24,7 +24,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .contracts import ShadowRecordStore as ShadowRecordStoreProtocol
 from .contracts import (
     ComparisonResult,
     HostOutcome,

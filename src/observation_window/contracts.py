@@ -12,7 +12,7 @@ layer without side-effect risk.
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Literal, NewType
+from typing import Literal, NewType
 
 from mind_runtime.contracts.scope import Scope
 

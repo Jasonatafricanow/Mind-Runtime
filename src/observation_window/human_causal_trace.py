@@ -23,7 +23,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
-from typing import Any, Optional, Sequence
+from typing import Any, Sequence
 
 _logger = logging.getLogger(__name__)
 

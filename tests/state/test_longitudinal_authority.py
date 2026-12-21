@@ -16,7 +16,6 @@ evidence_refs are appraisal surface authority, NOT static-rule authority.
 from __future__ import annotations
 
 import inspect
-from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import pytest
@@ -25,7 +24,6 @@ from mind_runtime.contracts import (
     AffectiveDimensionProfile,
     AppraisalPath,
     AppraisalRouteDecision,
-    Observation,
     Scope,
     ScopeDomain,
     SemanticAppraisal,
@@ -37,10 +35,6 @@ from mind_runtime.contracts import (
 from mind_runtime.dynamics.engine import Contribution, DynamicsEngine, Impulse
 from mind_runtime.dynamics.persona import PersonaProfile
 from mind_runtime.emotional_transition.effects import EffectMapper, EventEffectRule
-from mind_runtime.emotional_transition.semantic import (
-    SemanticCandidateProvider,
-    SemanticRouter,
-)
 from mind_runtime.homeostasis.contracts import HomeostasisDisposition
 from mind_runtime.homeostasis.policy import (
     FixedSalienceThresholdConfig,

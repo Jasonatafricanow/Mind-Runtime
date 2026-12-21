@@ -33,14 +33,12 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone, timedelta
-from pathlib import Path
 import sqlite3
-from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from mind_runtime.contracts.telemetry import TelemetryStage, TelemetrySinkProtocol
+from mind_runtime.contracts.telemetry import TelemetryStage
 from mind_runtime.contracts import (
     AffectiveDimensionProfile,
     EmotionalTransitionInput,

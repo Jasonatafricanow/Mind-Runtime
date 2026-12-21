@@ -24,10 +24,7 @@ Tests use deterministic fixtures only (no LLM).
 from __future__ import annotations
 
 import sys
-from dataclasses import replace as _replace
 from pathlib import Path
-
-import pytest
 
 # Ensure the main tree's src/ is preferred over any worktree paths
 _main_src = Path(__file__).resolve().parents[2] / "src"
@@ -41,11 +38,10 @@ if _main_src.exists():
 from datetime import UTC, datetime
 
 from mind_runtime.contracts import (
-    ExpressionContextItem,
     ExpressionContextKind,
+    Intent,
     Interaction,
     InteractionStatus,
-    Intent,
     Scope,
     ScopeDomain,
 )
@@ -54,15 +50,14 @@ from mind_runtime.contracts.action import (
     ActionPermission,
     ActionPolicyResult,
 )
+from mind_runtime.contracts.observation import Observation
 from mind_runtime.expression.context import (
     DecisionContextCompiler,
     DecisionContextCompilerInput,
     DecisionContextConfig,
 )
-from mind_runtime.contracts.observation import Observation
 from mind_runtime.memory.pending import (
     PendingStatus,
-    PendingWorkingEvidence,
     PendingWorkingOverlay,
 )
 from mind_runtime.pipeline.orchestrator import TurnOrchestrator

@@ -12,21 +12,15 @@ Normative authority:
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from mind_runtime.binding_registry import (
-    BindingDescriptor,
-    BindingRegistry,
-    BindingRegistryError,
-    RegistryFailureCode,
     build_binding_registry,
 )
 from mind_runtime.runtime_binding import (
@@ -36,15 +30,10 @@ from mind_runtime.runtime_binding import (
 from observation_window.binding import (
     AssistantMessageSource,
     ObservationBindingCatalog,
-    ObservationBindingResolver,
-    ObservationContext,
-    ProductionObservationBindingResolver,
     ResolvedObservationBinding,
-    ScopedBindingError,
     StateSurface,
     TelemetrySource,
 )
-from observation_window.web.api import build_router
 from observation_window.web.runtime import (
     build_ow_app_from_db_dir,
     compose_ow_app,

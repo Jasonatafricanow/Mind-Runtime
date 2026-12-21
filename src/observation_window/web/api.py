@@ -38,9 +38,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from observation_window.causal_contracts import (
-    CausalChainLink,
     ObservedTurnSnapshot,
-    ResolvedCausalChain,
 )
 from observation_window.human_causal_trace import (
     build_human_causal_trace,

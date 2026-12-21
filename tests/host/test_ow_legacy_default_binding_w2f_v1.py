@@ -13,7 +13,6 @@ from mind_runtime.binding_registry import build_binding_registry
 from mind_runtime.runtime_binding import RuntimeBinding, RuntimeEnvironment
 from observation_window.binding import ObservationBindingCatalog
 from observation_window.web.runtime import compose_ow_app
-from tests.host.test_ow_binding_scoped_api_w2d_v1 import multi_binding_setup
 
 
 def _catalog(setup):

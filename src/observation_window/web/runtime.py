@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 from observation_window.web.wiring import (
     OrchestratorLiveTraceSink,
     build_dashboard_data_sources,
-    wire_live_trace_for_orchestrator,
 )
 
 

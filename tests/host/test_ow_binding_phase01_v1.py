@@ -30,7 +30,6 @@ from observation_window.binding import (
     BindingScopeError,
     CausalTraceStore,
     ResolvedObservationBinding,
-    RuntimeStatusProjection,
     SingleBindingRegistryAdapter,
     StateSurface,
     TelemetrySource,
@@ -171,7 +170,6 @@ class TestStateSurfaceDescriptor:
 
     def test_unknown_dimension_display_fails_safe_to_raw(self):
         # Dictionary-level fail-safe (page rendering routes through this).
-        import importlib
 
         import sys
 

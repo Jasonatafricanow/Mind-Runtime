@@ -13,13 +13,10 @@ Verifies:
 
 from __future__ import annotations
 
-import os
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
-import pytest
 from fastapi.testclient import TestClient
 
 from mind_runtime.contracts.common import SyncFields
@@ -31,7 +28,6 @@ from observation_window.web.api import (
     _group_latest_states,
 )
 from observation_window.web.server import build_app
-from observation_window.web.sources import OWDashboardDataSources
 
 
 def _make_dummy_scope(domain: ScopeDomain = ScopeDomain.AGENT, agent_id: str = "xiyue") -> Scope:

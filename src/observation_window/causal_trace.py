@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from observation_window.causal_contracts import (
     CausalChainLink,
-    InteractionId,
     ResolvedCausalChain,
     SourceRef,
 )

@@ -18,7 +18,6 @@ which has its own HI-1 suite):
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from pathlib import Path
 
 import pytest
 

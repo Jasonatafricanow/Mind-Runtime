@@ -27,7 +27,7 @@ from mind_runtime.contracts import (
     SyncFields,
 )
 from mind_runtime.contracts.state import state_domain_for_scope
-from mind_runtime.dynamics.engine import Contribution, DynamicsEngine
+from mind_runtime.dynamics.engine import DynamicsEngine
 from mind_runtime.emotional_transition.appraisal import SemanticAppraisalProducer
 from mind_runtime.emotional_transition.effects import (
     AppraisalProjector,
@@ -41,7 +41,6 @@ from mind_runtime.state.definitions import StateDefinitionRegistry
 from mind_runtime.homeostasis.contracts import (
     CandidateStateDelta,
     HomeostasisDecision,
-    HomeostasisDisposition,
     HomeostasisGate,
 )
 from mind_runtime.contracts.telemetry import TelemetrySinkProtocol, TelemetryStage

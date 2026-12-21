@@ -33,16 +33,13 @@ import ast
 import json
 import sqlite3
 from pathlib import Path
-from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from mind_runtime.binding_registry import (
     BindingDescriptor,
-    BindingRegistry,
     BindingRegistryError,
-    BindingRegistryReader,
     RegistryFailureCode,
     build_binding_registry,
 )
@@ -53,8 +50,6 @@ from mind_runtime.runtime_binding import (
 from observation_window.binding import (
     BindingResolver,
     ObservationBindingCatalog,
-    ObservationBindingResolver,
-    ObservationContext,
     ProductionObservationBindingResolver,
     ResolvedObservationBinding,
     ScopedBindingError,

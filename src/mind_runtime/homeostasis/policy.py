@@ -42,12 +42,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Protocol
 
-from mind_runtime.contracts.common import require_non_empty
 from mind_runtime.homeostasis.contracts import (
     CandidateStateDelta,
     StateUpdateDecision,
     StateUpdateDisposition,
-    StateUpdatePolicy,
 )
 
 
