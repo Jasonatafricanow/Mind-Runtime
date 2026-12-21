@@ -38,12 +38,13 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -55,9 +56,6 @@ from mind_runtime.cognition.tick import (
     observation_fact_reader,
 )
 from mind_runtime.contracts import (
-    ExpressionDisposition,
-    HostTurnStatus,
-    InspirationMaterial,
     IntentStatus,
     PreviousExpression,
     Scope,
@@ -115,6 +113,15 @@ from mind_runtime.host.memory_watermark import (
     MemoryWatermarkStore,
 )
 from mind_runtime.host.proactive_ledger import ProactiveDeliveryLedger
+from mind_runtime.host.proactive_routes import (  # noqa: F401
+    ProactiveAbortPayload,
+    ProactiveBeginPayload,
+    ProactiveCommitPayload,
+    ProactiveGuardPayload,
+    WakeSignalPayload,
+    _settle_recovered_intent,
+    register_proactive_routes,
+)
 from mind_runtime.host.process_lock import (
     AgentDirectoryLock,
     AgentDirectoryLockedError,
@@ -1445,44 +1452,6 @@ class TickPayload(BaseModel):
     now: datetime | None = None
 
 
-class WakeSignalPayload(BaseModel):
-    wake_id: str = Field(..., min_length=1)
-    runtime_id: str = Field(..., min_length=1)
-    intent_id: str = Field(..., min_length=1)
-    action_type: str = Field(..., min_length=1)
-    policy_decision_ref: str = Field(..., min_length=1)
-    interaction_id: str = Field(..., min_length=1)
-    woken_at: datetime
-    reason: str = Field(default="proactive_intent_allowed", min_length=1)
-    intent_version: int = Field(default=1, ge=1)
-    scope: dict[str, Any] | None = None
-
-
-class ProactiveBeginPayload(BaseModel):
-    agent_id: str = Field(..., min_length=1, max_length=64)
-    wake: WakeSignalPayload
-
-
-class ProactiveGuardPayload(BaseModel):
-    agent_id: str = Field(..., min_length=1, max_length=64)
-    wake_id: str = Field(..., min_length=1)
-    raw_body_response: str = Field(...)
-
-
-class ProactiveCommitPayload(BaseModel):
-    agent_id: str = Field(..., min_length=1, max_length=64)
-    wake_id: str = Field(..., min_length=1)
-    delivery_receipt_id: str = Field(...)
-    channel: str = Field(default="workbench_outbox", min_length=1)
-    delivered_at: datetime | None = None
-
-
-class ProactiveAbortPayload(BaseModel):
-    agent_id: str = Field(..., min_length=1, max_length=64)
-    wake_id: str = Field(..., min_length=1)
-    reason: str = Field(default="delivery_failed", min_length=1)
-
-
 class ReflectionPayload(BaseModel):
     text: str = Field(..., min_length=1, max_length=1200)
     mood_tag: str = Field(default="sadness", min_length=1, max_length=64)
@@ -1581,44 +1550,6 @@ def _write_turn_to_mr_mem(
     return []
 
 
-def _settle_recovered_intent(
-    slot: _AgentSlot,
-    intent_id: str,
-    target_status: IntentStatus,
-    *,
-    reason_codes: tuple[str, ...],
-    occurred_at: datetime,
-    idempotency_prefix: str,
-) -> None:
-    """Idempotently advance a recovered ALLOWED intent in intents.sqlite to its terminal status."""
-    try:
-        history = slot.intent_lifecycle.backend.history(slot.user_scope, intent_id)
-    except KeyError:
-        return
-    if not history:
-        return
-    current = history[-1]
-    if current.status is target_status:
-        return
-    if current.status is not IntentStatus.ALLOWED:
-        _logger.warning(
-            "Recovered intent %s for agent=%s has unexpected status=%s (wanted %s); skipping",
-            intent_id,
-            slot.agent_id,
-            current.status.value,
-            target_status.value,
-        )
-        return
-    slot.intent_lifecycle.transition(
-        scope=slot.user_scope,
-        intent_id=intent_id,
-        to_status=target_status,
-        reason_codes=reason_codes,
-        occurred_at=occurred_at,
-        idempotency_key=f"{idempotency_prefix}-{intent_id}-v{current.sync.version}",
-    )
-
-
 def _flush_memory_sync_outbox(
     slot: _AgentSlot,
     *,
@@ -1681,6 +1612,641 @@ def _flush_memory_sync_outbox(
                 )
         counts = slot.memory_sync_outbox.counts()
     return {"synced": flushed, "pending": counts["pending"], "dead": counts["dead"]}
+
+
+def _handle_begin_turn(
+    pool: MultiAgentRuntimePool,
+    slot: _AgentSlot,
+    payload: BeginTurnPayload,
+) -> dict[str, Any]:
+    effective_occurred_at = (
+        _require_aware_utc(payload.occurred_at, "occurred_at")
+        if payload.occurred_at is not None
+        else datetime.now(UTC)
+    )
+    effective_message_id = payload.message_id.strip() or f"srv-{uuid.uuid4().hex[:12]}"
+
+    def _do_begin() -> tuple[
+        str,
+        MrTurnHandle | None,
+        str | None,
+        str,
+        str,
+        str,
+        str,
+        tuple[str, ...],
+        dict[str, Any],
+    ]:
+        slot.expire_stale_handle_locked()
+        if slot.active_handle is not None:
+            return "busy", None, None, "", "", "", "", (), {}
+        slot.clock.set(effective_occurred_at)
+        slot.history_context.set_active(
+            payload.session_id,
+            tuple(payload.recent_messages),
+        )
+        try:
+            h = slot.adapter.begin_turn(
+                message=payload.message,
+                channel=payload.channel,
+                session_id=payload.session_id,
+                message_id=effective_message_id,
+                occurred_at=effective_occurred_at,
+            )
+        finally:
+            slot.history_context.clear_active()
+            slot.clock.set(None)
+        if h is None:
+            return "failed", None, None, "", "", "", "", (), {}
+        slot.active_handle = h
+        slot.active_expires_at = time.monotonic() + slot.turn_ttl_s
+        pending_insp_id: str | None = None
+        proposal_instruction = ""
+        proposal_static_prefix = ""
+        proposal_dynamic_tail = ""
+        warm_session_context = ""
+        if slot.truespan_inline_engine is not None:
+            pending_insp_id = slot.proactive_ledger.get_pending_proactive_inspiration(
+                agent_id=slot.agent_id,
+                now=effective_occurred_at,
+            )
+            try:
+                turn_ctx = slot.truespan_inline_engine.pre_turn(
+                    session_id=payload.session_id,
+                    user_message=payload.message,
+                    as_of=effective_occurred_at,
+                    pending_proactive_inspiration_id=pending_insp_id,
+                )
+                proposal_instruction = turn_ctx.body_piggyback_instruction
+                proposal_static_prefix = turn_ctx.body_piggyback_static_prefix
+                proposal_dynamic_tail = turn_ctx.body_piggyback_dynamic_tail
+                if turn_ctx.warm_session_windows and not (
+                    turn_ctx.abstained and turn_ctx.forget_tombstones
+                ):
+                    warm_session_context = render_warm_session_context(
+                        turn_ctx.warm_session_windows
+                    )
+            except Exception as exc:  # noqa: BLE001 — fail-soft TrueSpan pre-turn
+                _logger.warning(
+                    "TrueSpan pre_turn failed (fail-soft) agent=%s: %s",
+                    slot.agent_id,
+                    exc,
+                )
+                if pending_insp_id:
+                    proposal_instruction = build_proactive_inspiration_dismiss_hint(
+                        pending_insp_id
+                    )
+                    proposal_dynamic_tail = proposal_instruction
+        cues = _slot_affect_shift_cues(slot, effective_occurred_at)
+        signals = _slot_behavior_signals(slot, effective_occurred_at)
+        return (
+            "ok",
+            h,
+            pending_insp_id,
+            proposal_instruction,
+            proposal_static_prefix,
+            proposal_dynamic_tail,
+            warm_session_context,
+            cues,
+            signals,
+        )
+
+    (
+        status,
+        handle,
+        pending_insp_id,
+        proposal_instruction,
+        proposal_static_prefix,
+        proposal_dynamic_tail,
+        warm_session_context,
+        affect_cues,
+        signals,
+    ) = slot.run(_do_begin)
+    if status == "busy":
+        raise HTTPException(status_code=409, detail="agent_turn_in_progress")
+    if handle is None:
+        raise HTTPException(status_code=503, detail="begin_turn_failed")
+
+    raw_rendered = render_bounded_context(handle.bounded_context) or ""
+    rendered = project_turn_context(
+        raw_rendered,
+        config=pool._injection_config,
+        baseline_guidance=slot.baseline_guidance,
+        affect_shift_cues=affect_cues,
+        cadence_style=str(signals.get("cadence_style", "normal")),
+        is_proactive=False,
+    )
+    if warm_session_context:
+        rendered = (
+            f"{rendered}\n\n{warm_session_context}" if rendered else warm_session_context
+        )
+    prompt_block = (
+        f"{rendered}\n\n{BODY_IR_INSTRUCTION}" if rendered else BODY_IR_INSTRUCTION
+    )
+    if proposal_instruction:
+        prompt_block = f"{prompt_block}\n\n{proposal_instruction}"
+    resp_body: dict[str, Any] = {
+        "ok": True,
+        "agent_id": validate_agent_id(payload.agent_id),
+        "interaction_id": handle.interaction_id,
+        "turn_id": handle.turn_id,
+        "prompt_block": prompt_block,
+        "static_system_instruction": BODY_IR_INSTRUCTION,
+        "static_instruction_sha256": _STATIC_INSTRUCTION_SHA256,
+        "turn_context_block": rendered,
+        "raw_turn_context_block": raw_rendered,
+        "behavior_signals": signals,
+    }
+    if slot.truespan_inline_engine is not None:
+        resp_body["truespan_proposal_instruction"] = proposal_instruction
+        resp_body["truespan_proposal_static_prefix"] = proposal_static_prefix
+        resp_body["truespan_proposal_dynamic_tail"] = proposal_dynamic_tail
+        resp_body["pending_proactive_inspiration_id"] = pending_insp_id
+        if warm_session_context:
+            resp_body["warm_session_context"] = warm_session_context
+    return resp_body
+
+
+def _handle_commit_turn(
+    pool: MultiAgentRuntimePool,
+    slot: _AgentSlot,
+    payload: CommitTurnPayload,
+) -> dict[str, Any]:
+    def _unapplied(reason: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "reason": reason,
+            "prose": extract_body_ir(payload.raw_body_response).prose,
+            "applied": False,
+            "affect_deltas": {},
+            "durable_units": [],
+            "memory_receipts": [],
+        }
+
+    def _do_commit() -> dict[str, Any]:
+        if slot.expire_stale_handle_locked() == payload.interaction_id:
+            return _unapplied("turn_expired")
+        handle = slot.active_handle
+        if handle is None or handle.interaction_id != payload.interaction_id:
+            return _unapplied("unknown_interaction_id")
+        slot.active_handle = None
+        slot.active_expires_at = 0.0
+        stripped_proposal = (
+            strip_body_inline_proposal(payload.raw_body_response)
+            if slot.truespan_inline_engine is not None
+            else None
+        )
+        ir_input_reply = (
+            stripped_proposal.clean_reply
+            if stripped_proposal is not None
+            else payload.raw_body_response
+        )
+        slot.clock.set(handle.occurred_at)
+        try:
+            ir_result = slot.adapter.apply_body_semantic_ir(
+                handle,
+                ir_input_reply,
+                occurred_at=handle.occurred_at,
+            )
+            guard_ok = slot.adapter.guard_turn_prose(handle, ir_result.prose)
+            committed = slot.adapter.commit_turn(handle)
+        finally:
+            slot.clock.set(None)
+        memory_receipts: list[dict[str, Any]] = []
+        memory_enabled = (
+            slot.truespan_inline_engine is not None
+            or slot.mr_mem_binding is not None
+            or slot.mr_mem_client is not None
+        )
+        memory_sync_status = "disabled" if not memory_enabled else "skipped"
+        memory_request_id: str | None = None
+        if committed:
+            if slot.truespan_inline_engine is not None:
+                slot.proactive_ledger.clear_pending_proactive_inspiration(
+                    agent_id=slot.agent_id
+                )
+            effective_commit_at = handle.occurred_at or datetime.now(UTC)
+            effective_commit_session = handle.session_id.strip() or f"default:{slot.agent_id}"
+            if handle.user_message.strip():
+                slot.history_context.record_committed(
+                    occurred_at=effective_commit_at,
+                    session_id=effective_commit_session,
+                    text=handle.user_message,
+                )
+            if ir_result.prose.strip():
+                slot.history_context.record_committed(
+                    occurred_at=effective_commit_at,
+                    session_id=effective_commit_session,
+                    text=ir_result.prose,
+                )
+                slot.proactive_ledger.record_sent_expression(
+                    expression_id=f"reply-{handle.interaction_id}",
+                    prose=ir_result.prose,
+                    receipt_ref=f"turn:{handle.interaction_id}",
+                    sent_at=effective_commit_at,
+                )
+            if memory_enabled and not pool._mr_mem_async_write:
+                _flush_memory_sync_outbox(slot, limit=5)
+            if (
+                memory_enabled
+                and guard_ok
+                and handle.user_message.strip()
+                and ir_result.prose.strip()
+            ):
+                request_id = f"mr-turn:{slot.agent_id}:{handle.interaction_id}"
+                memory_request_id = request_id
+                ts_ms = int(effective_commit_at.astimezone(UTC).timestamp() * 1000)
+                if pool._mr_mem_async_write and slot.truespan_inline_engine is None:
+                    slot.memory_sync_outbox.enqueue(
+                        request_id=request_id,
+                        agent_id=slot.agent_id,
+                        interaction_id=handle.interaction_id,
+                        session_id=effective_commit_session,
+                        user_message=handle.user_message,
+                        assistant_prose=ir_result.prose,
+                        occurred_at=effective_commit_at,
+                        timestamp_ms=ts_ms,
+                        last_error="async_queued",
+                    )
+                    memory_sync_status = "queued"
+                    slot.trigger_async_memory_sync(limit=10)
+                else:
+                    try:
+                        memory_receipts = _write_turn_to_mr_mem(
+                            slot,
+                            request_id=request_id,
+                            interaction_id=handle.interaction_id,
+                            session_id=effective_commit_session,
+                            user_message=handle.user_message,
+                            assistant_prose=ir_result.prose,
+                            occurred_at=effective_commit_at,
+                            timestamp_ms=ts_ms,
+                            raw_assistant_reply=payload.raw_body_response,
+                        )
+                        memory_sync_status = "synced"
+                        win_id = (
+                            str(memory_receipts[0].get("window_id") or "")
+                            if memory_receipts and isinstance(memory_receipts[0], Mapping)
+                            else ""
+                        )
+                        slot.memory_watermark_store.record_committed_turn(
+                            session_id=effective_commit_session,
+                            user_message=handle.user_message,
+                            assistant_prose=ir_result.prose,
+                            occurred_at=effective_commit_at,
+                            interaction_id=handle.interaction_id,
+                            window_id=win_id,
+                        )
+                    except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
+                        slot.memory_sync_outbox.enqueue(
+                            request_id=request_id,
+                            agent_id=slot.agent_id,
+                            interaction_id=handle.interaction_id,
+                            session_id=effective_commit_session,
+                            user_message=handle.user_message,
+                            assistant_prose=ir_result.prose,
+                            occurred_at=effective_commit_at,
+                            timestamp_ms=ts_ms,
+                            last_error=str(exc),
+                            raw_assistant_reply=payload.raw_body_response,
+                        )
+                        memory_sync_status = "queued"
+                        _logger.warning(
+                            "MR-Mem commit queued for durable replay agent=%s "
+                            "interaction=%s: %s",
+                            slot.agent_id,
+                            handle.interaction_id,
+                            exc,
+                        )
+            if (
+                memory_sync_status != "synced"
+                and stripped_proposal is not None
+                and isinstance(stripped_proposal.proposal, Mapping)
+                and slot.truespan_inline_engine is not None
+                and slot.truespan_inspiration_worker is not None
+            ):
+                raw_dismissed = stripped_proposal.proposal.get("dismissed_inspiration_ids")
+                raw_items = (
+                    raw_dismissed if isinstance(raw_dismissed, (list, tuple)) else ()
+                )
+                dismissed_ids = (
+                    [raw_dismissed.strip()]
+                    if isinstance(raw_dismissed, str) and raw_dismissed.strip()
+                    else [
+                        str(mid).strip()
+                        for mid in raw_items
+                        if isinstance(mid, str) and mid.strip()
+                    ]
+                )
+                for mid in dismissed_ids:
+                    slot.truespan_inspiration_worker.dismiss_material(
+                        mid, reason="user_dismissed"
+                    )
+            try:
+                wire_live_trace_after_turn(
+                    slot.orchestrator, slot.ow_sink, handle.interaction_id
+                )
+            except Exception as exc:  # noqa: BLE001 — fail-open OW observer
+                _logger.warning(
+                    "OW live trace wiring failed (fail-open) agent=%s interaction=%s: %s",
+                    slot.agent_id,
+                    handle.interaction_id,
+                    exc,
+                )
+        return {
+            "ok": committed,
+            "agent_id": validate_agent_id(payload.agent_id),
+            "interaction_id": handle.interaction_id,
+            "prose": ir_result.prose,
+            "applied": bool(committed and ir_result.applied),
+            "affect_deltas": dict(ir_result.affect_deltas) if committed else {},
+            "durable_units": [
+                {
+                    "evidence_id": u.evidence_id,
+                    "summary": u.summary,
+                    "quote": u.quote,
+                    "kind": u.kind,
+                    "action": u.action,
+                    "time_expr": u.time_expr,
+                }
+                for u in ir_result.durable_units
+            ],
+            "memory_receipts": memory_receipts,
+            "memory_sync_status": memory_sync_status,
+            "memory_request_id": memory_request_id,
+            "dropped_ungrounded": ir_result.dropped_ungrounded,
+            "parse_error": ir_result.parse_error,
+        }
+
+    return slot.run(_do_commit)
+
+
+def _handle_abort_turn(slot: _AgentSlot, payload: AbortTurnPayload) -> dict[str, Any]:
+    def _do_abort() -> bool:
+        if slot.expire_stale_handle_locked() == payload.interaction_id:
+            return False
+        handle = slot.active_handle
+        if handle is None or handle.interaction_id != payload.interaction_id:
+            return False
+        slot.active_handle = None
+        slot.active_expires_at = 0.0
+        return slot.adapter.abort_turn(handle, reason=payload.reason)
+
+    return {"ok": slot.run(_do_abort)}
+
+
+def _handle_run_tick(slot: _AgentSlot, payload: TickPayload) -> dict[str, Any]:
+    effective_now = (
+        _require_aware_utc(payload.now, "now") if payload.now is not None else datetime.now(UTC)
+    )
+
+    def _do_tick() -> dict[str, Any]:
+        slot.expire_stale_handle_locked()
+        if slot.active_handle is not None:
+            return {
+                "ok": True,
+                "agent_id": slot.agent_id,
+                "skipped": "turn_in_progress",
+                "wake": None,
+                "workbench_dedupe_key": None,
+            }
+        slot.clock.set(effective_now)
+        try:
+            for existing in slot.intent_lifecycle.backend.current(slot.user_scope):
+                if (
+                    existing.status is IntentStatus.DEFERRED
+                    and existing.reconsideration_policy
+                    is ReconsiderationPolicy.ON_CONTEXT_CHANGE
+                ):
+                    prev_tx = slot.intent_lifecycle.backend.transitions(
+                        slot.user_scope, existing.intent_id
+                    )
+                    if not prev_tx or prev_tx[-1].occurred_at < effective_now:
+                        slot.intent_lifecycle.transition(
+                            slot.user_scope,
+                            existing.intent_id,
+                            IntentStatus.SUPERSEDED,
+                            ("context_changed_reconsider",),
+                            effective_now,
+                            f"tick-reconsider-{existing.intent_id}-{effective_now.isoformat()}",
+                        )
+            if slot.truespan_inspiration_worker is not None:
+                try:
+                    bg_report = slot.truespan_inspiration_worker.refresh(
+                        mode=CognitiveMode.DAYDREAM,
+                        now=effective_now,
+                    )
+                    if bg_report.refreshed or (
+                        bg_report.skipped_reason
+                        and bg_report.skipped_reason.startswith("error:")
+                    ):
+                        slot.orchestrator.trace.record(
+                            f"cognitive-tick-{effective_now.isoformat()}",
+                            "background_truespan_inspiration",
+                            outcome=(
+                                f"refreshed={bg_report.refreshed};"
+                                f"new={bg_report.new_memory_ids};"
+                                f"discovered={bg_report.discovered_materials};"
+                                f"pending={bg_report.pending_materials};"
+                                f"skip={bg_report.skipped_reason or 'none'}"
+                            ),
+                            at=effective_now,
+                        )
+                except Exception as exc:  # noqa: BLE001 — fail-soft tick refresh
+                    _logger.warning(
+                        "TrueSpan background refresh failed (fail-soft) agent=%s: %s",
+                        slot.agent_id,
+                        exc,
+                    )
+            report = slot.ticker.tick(scope=slot.user_scope, now=effective_now)
+            deferred_reasons: list[str] = []
+            for current_intent in slot.intent_lifecycle.backend.current(slot.user_scope):
+                if current_intent.status is not IntentStatus.DEFERRED:
+                    continue
+                transitions = slot.intent_lifecycle.backend.transitions(
+                    slot.user_scope, current_intent.intent_id
+                )
+                if transitions and transitions[-1].occurred_at == effective_now:
+                    deferred_reasons.extend(transitions[-1].reason_codes)
+        finally:
+            slot.clock.set(None)
+
+        signals = _slot_behavior_signals(slot, effective_now)
+        wake = report.wake_signal
+        if wake is not None and signals.get("cooling_off"):
+            wake = None
+            if "affect_cooling_off" not in deferred_reasons:
+                deferred_reasons.append("affect_cooling_off")
+        _flush_memory_sync_outbox(slot, limit=5)
+        return {
+            "ok": True,
+            "agent_id": slot.agent_id,
+            "tick_ref": report.tick_ref,
+            "allowed": 0 if signals.get("cooling_off") else report.policy_allowed,
+            "deferred": (
+                report.policy_deferred + (1 if report.wake_signal is not None else 0)
+                if signals.get("cooling_off")
+                else report.policy_deferred
+            ),
+            "denied": report.policy_denied,
+            "deferred_reasons": deferred_reasons,
+            "behavior_signals": signals,
+            "wake": wake.as_dict() if wake is not None else None,
+            "workbench_dedupe_key": (
+                f"mr-proactive:{slot.agent_id}:{wake.wake_id}" if wake is not None else None
+            ),
+        }
+
+    return slot.run(_do_tick)
+
+
+def _handle_reflection(slot: _AgentSlot, payload: ReflectionPayload) -> dict[str, Any]:
+    effective_at = (
+        _require_aware_utc(payload.occurred_at, "occurred_at")
+        if payload.occurred_at is not None
+        else datetime.now(UTC)
+    )
+    clean_text = payload.text.strip()
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="reflection text must be non-empty")
+
+    def _do_reflect() -> dict[str, Any]:
+        if slot.mr_mem_client is None:
+            return {"ok": True, "agent_id": slot.agent_id, "status": "memory_disabled"}
+        req_id = f"reflect-{slot.agent_id}-{uuid.uuid4().hex[:12]}"
+        ts_ms = int(effective_at.timestamp() * 1000)
+        slot.memory_sync_outbox.enqueue(
+            request_id=req_id,
+            agent_id=slot.agent_id,
+            interaction_id=req_id,
+            session_id=f"reflection:{slot.agent_id}",
+            user_message=f"[离线心情独白 · {payload.mood_tag}]",
+            assistant_prose=clean_text,
+            occurred_at=effective_at,
+            timestamp_ms=ts_ms,
+            last_error="reflection_queued",
+        )
+        _flush_memory_sync_outbox(slot, limit=1)
+        return {
+            "ok": True,
+            "agent_id": slot.agent_id,
+            "status": "queued",
+            "request_id": req_id,
+        }
+
+    return slot.run(_do_reflect)
+
+
+def _handle_intimate_pulse(slot: _AgentSlot, payload: IntimatePulsePayload) -> dict[str, Any]:
+    effective_at = (
+        _require_aware_utc(payload.occurred_at, "occurred_at")
+        if payload.occurred_at is not None
+        else datetime.now(UTC)
+    )
+    tone_label = _INTIMATE_TONE_LABELS.get(payload.tone, "温存余韵")
+    effective_intensity: Literal["low", "medium", "high"] = (
+        "low" if payload.tone == "abrupt_stop" else payload.intensity
+    )
+    marker = (
+        f"[私密陪伴 · 情感浓度:{effective_intensity} · {tone_label} · {payload.turns}轮]"
+    )
+    fallback_prose = f"刚才结束了一段私密陪伴（{tone_label}），心里还留着余温。"
+    clean_note = " ".join(_INTIMATE_TAG_RE.sub("", payload.afterglow_note or "").split()).strip()[
+        :180
+    ]
+    prose = clean_note or fallback_prose
+    ir_json = json.dumps(
+        {
+            "schema_version": "semantic_ir_v1",
+            "units": [
+                {
+                    "quote": marker,
+                    "kind": "interpersonal",
+                    "status": "settled",
+                    "durable": False,
+                    "summary": marker,
+                    "relational_signal": {
+                        "polarity": "warm",
+                        "intensity": effective_intensity,
+                        "facet": "closeness",
+                    },
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+    def _skipped(reason: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "agent_id": slot.agent_id,
+            "reason": reason,
+            "applied": False,
+            "affect_deltas": {},
+            "memory_sync_status": "isolated_skipped",
+        }
+
+    def _do_pulse() -> dict[str, Any]:
+        slot.expire_stale_handle_locked()
+        if slot.active_handle is not None:
+            return _skipped("agent_turn_in_progress")
+        slot.clock.set(effective_at)
+        handle: MrTurnHandle | None = None
+        committed = False
+        try:
+            handle = slot.adapter.begin_turn(
+                message=marker,
+                channel="intimate_specialist",
+                session_id=f"intimate:{slot.agent_id}",
+                message_id=f"intimate-{uuid.uuid4().hex[:12]}",
+                occurred_at=effective_at,
+            )
+            if handle is None:
+                return _skipped("begin_pulse_failed")
+            ir_result = slot.adapter.apply_body_semantic_ir(
+                handle,
+                f"{prose}\n<mr_ir>{ir_json}</mr_ir>",
+                occurred_at=effective_at,
+            )
+            guard_ok = slot.adapter.guard_turn_prose(handle, ir_result.prose)
+            if not guard_ok and ir_result.prose != fallback_prose:
+                slot.adapter.guard_turn_prose(handle, fallback_prose)
+            committed = slot.adapter.commit_turn(handle)
+            if not committed:
+                slot.adapter.abort_turn(handle, reason="intimate_pulse_commit_failed")
+            return {
+                "ok": committed,
+                "agent_id": slot.agent_id,
+                "interaction_id": handle.interaction_id,
+                "intensity": effective_intensity,
+                "tone": payload.tone,
+                "applied": ir_result.applied,
+                "affect_deltas": dict(ir_result.affect_deltas),
+                "memory_sync_status": "isolated_skipped",
+            }
+        finally:
+            if handle is not None and not committed:
+                with suppress(Exception):
+                    slot.adapter.abort_turn(handle, reason="intimate_pulse_error")
+            slot.clock.set(None)
+
+    return slot.run(_do_pulse)
+
+
+def _compute_slot_quantification(slot: _AgentSlot, *, window_days: int) -> dict[str, Any]:
+    tz_name = os.environ.get("MR_USER_TZ", "Asia/Shanghai")
+
+    def _compute() -> dict[str, Any]:
+        return build_interaction_quantification_payload(
+            slot.fact_backend,
+            scope_id=slot.agent_id,
+            now=datetime.now(UTC),
+            window_days=window_days,
+            historical_baseline=load_interaction_baseline(slot.storage_dir),
+            timezone_name=tz_name,
+        )
+
+    return slot.run(_compute)
 
 
 def create_app(
@@ -1779,18 +2345,6 @@ def create_app(
             if norm_aid not in matched_agents:
                 raise HTTPException(status_code=403, detail="agent_scope_forbidden")
 
-    def _check_auth(
-        authorization: str | None,
-        *,
-        required_capability: str = "chat",
-        agent_id: str | None = None,
-    ) -> None:
-        _authorize_request(
-            authorization,
-            required_capability=required_capability,
-            agent_id=agent_id,
-        )
-
     def _resolve_slot(agent_id: str) -> _AgentSlot:
         try:
             return pool.get_slot(agent_id)
@@ -1813,6 +2367,36 @@ def create_app(
                 detail="agent_storage_locked_by_another_process",
             ) from None
 
+    def _resolve_payload_slot(
+        authorization: str | None,
+        agent_id: str,
+        *,
+        capability: str = "chat",
+    ) -> _AgentSlot:
+        _authorize_request(authorization, required_capability=capability, agent_id=agent_id)
+        return _resolve_slot(agent_id)
+
+    def _require_auth_dep(required_capability: str = "chat") -> Callable[..., None]:
+        def _dep(authorization: str | None = Header(default=None)) -> None:
+            _authorize_request(authorization, required_capability=required_capability)
+
+        return _dep
+
+    def _agent_slot_dep(required_capability: str = "chat") -> Callable[..., _AgentSlot]:
+        def _dep(
+            agent_id: str,
+            authorization: str | None = Header(default=None),
+        ) -> _AgentSlot:
+            return _resolve_payload_slot(
+                authorization, agent_id, capability=required_capability
+            )
+
+        return _dep
+
+    chat_auth = Depends(_require_auth_dep("chat"))
+    chat_slot = Depends(_agent_slot_dep("chat"))
+    proactive_slot = Depends(_agent_slot_dep("proactive"))
+
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {
@@ -1827,10 +2411,7 @@ def create_app(
         }
 
     @app.get("/v1/prompt-contract")
-    def prompt_contract(
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, Any]:
-        _check_auth(authorization)
+    def prompt_contract(_: None = chat_auth) -> dict[str, Any]:
         return {
             "schema_version": "semantic_ir_v1",
             "static_system_instruction": BODY_IR_INSTRUCTION,
@@ -1843,406 +2424,24 @@ def create_app(
         payload: BeginTurnPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization, required_capability="chat", agent_id=payload.agent_id)
-        if payload.occurred_at is not None:
-            if payload.occurred_at.tzinfo is None or payload.occurred_at.utcoffset() is None:
-                raise HTTPException(
-                    status_code=400, detail="occurred_at must include timezone info"
-                )
-            effective_occurred_at = payload.occurred_at.astimezone(UTC)
-        else:
-            effective_occurred_at = datetime.now(UTC)
-
-        slot = _resolve_slot(payload.agent_id)
-        effective_message_id = payload.message_id.strip() or f"srv-{uuid.uuid4().hex[:12]}"
-
-        def _do_begin() -> tuple[
-            str,
-            MrTurnHandle | None,
-            str | None,
-            str,
-            str,
-            str,
-            str,
-            tuple[str, ...],
-            dict[str, Any],
-        ]:
-            slot.expire_stale_handle_locked()
-            if slot.active_handle is not None:
-                return "busy", None, None, "", "", "", "", (), {}
-            slot.clock.set(effective_occurred_at)
-            slot.history_context.set_active(
-                payload.session_id,
-                tuple(payload.recent_messages),
-            )
-            try:
-                h = slot.adapter.begin_turn(
-                    message=payload.message,
-                    channel=payload.channel,
-                    session_id=payload.session_id,
-                    message_id=effective_message_id,
-                    occurred_at=effective_occurred_at,
-                )
-            finally:
-                slot.history_context.clear_active()
-                slot.clock.set(None)
-            if h is not None:
-                slot.active_handle = h
-                slot.active_expires_at = time.monotonic() + slot.turn_ttl_s
-                pending_insp_id: str | None = None
-                proposal_instruction = ""
-                proposal_static_prefix = ""
-                proposal_dynamic_tail = ""
-                warm_session_context = ""
-                if slot.truespan_inline_engine is not None:
-                    pending_insp_id = slot.proactive_ledger.get_pending_proactive_inspiration(
-                        agent_id=slot.agent_id,
-                        now=effective_occurred_at,
-                    )
-                    try:
-                        turn_ctx = slot.truespan_inline_engine.pre_turn(
-                            session_id=payload.session_id,
-                            user_message=payload.message,
-                            as_of=effective_occurred_at,
-                            pending_proactive_inspiration_id=pending_insp_id,
-                        )
-                        proposal_instruction = turn_ctx.body_piggyback_instruction
-                        proposal_static_prefix = turn_ctx.body_piggyback_static_prefix
-                        proposal_dynamic_tail = turn_ctx.body_piggyback_dynamic_tail
-                        if turn_ctx.warm_session_windows and not (
-                            turn_ctx.abstained and turn_ctx.forget_tombstones
-                        ):
-                            warm_session_context = render_warm_session_context(
-                                turn_ctx.warm_session_windows
-                            )
-                    except Exception as exc:  # noqa: BLE001 — fail-soft TrueSpan pre-turn
-                        _logger.warning(
-                            "TrueSpan pre_turn failed (fail-soft) agent=%s: %s",
-                            slot.agent_id,
-                            exc,
-                        )
-                        if pending_insp_id:
-                            proposal_instruction = build_proactive_inspiration_dismiss_hint(
-                                pending_insp_id
-                            )
-                            proposal_dynamic_tail = proposal_instruction
-                cues = _slot_affect_shift_cues(slot, effective_occurred_at)
-                signals = _slot_behavior_signals(slot, effective_occurred_at)
-                return (
-                    "ok",
-                    h,
-                    pending_insp_id,
-                    proposal_instruction,
-                    proposal_static_prefix,
-                    proposal_dynamic_tail,
-                    warm_session_context,
-                    cues,
-                    signals,
-                )
-            return "failed", None, None, "", "", "", "", (), {}
-
-        (
-            status,
-            handle,
-            pending_insp_id,
-            proposal_instruction,
-            proposal_static_prefix,
-            proposal_dynamic_tail,
-            warm_session_context,
-            affect_cues,
-            signals,
-        ) = slot.run(_do_begin)
-        if status == "busy":
-            raise HTTPException(status_code=409, detail="agent_turn_in_progress")
-        if handle is None:
-            raise HTTPException(status_code=503, detail="begin_turn_failed")
-
-        raw_rendered = render_bounded_context(handle.bounded_context) or ""
-        rendered = project_turn_context(
-            raw_rendered,
-            config=pool._injection_config,
-            baseline_guidance=slot.baseline_guidance,
-            affect_shift_cues=affect_cues,
-            cadence_style=str(signals.get("cadence_style", "normal")),
-            is_proactive=False,
-        )
-        if warm_session_context:
-            rendered = (
-                f"{rendered}\n\n{warm_session_context}" if rendered else warm_session_context
-            )
-        prompt_block = (
-            f"{rendered}\n\n{BODY_IR_INSTRUCTION}" if rendered else BODY_IR_INSTRUCTION
-        )
-        if proposal_instruction:
-            prompt_block = f"{prompt_block}\n\n{proposal_instruction}"
-        resp_body: dict[str, Any] = {
-            "ok": True,
-            "agent_id": validate_agent_id(payload.agent_id),
-            "interaction_id": handle.interaction_id,
-            "turn_id": handle.turn_id,
-            "prompt_block": prompt_block,
-            "static_system_instruction": BODY_IR_INSTRUCTION,
-            "static_instruction_sha256": _STATIC_INSTRUCTION_SHA256,
-            "turn_context_block": rendered,
-            "raw_turn_context_block": raw_rendered,
-            "behavior_signals": signals,
-        }
-        if slot.truespan_inline_engine is not None:
-            resp_body["truespan_proposal_instruction"] = proposal_instruction
-            resp_body["truespan_proposal_static_prefix"] = proposal_static_prefix
-            resp_body["truespan_proposal_dynamic_tail"] = proposal_dynamic_tail
-            resp_body["pending_proactive_inspiration_id"] = pending_insp_id
-            if warm_session_context:
-                resp_body["warm_session_context"] = warm_session_context
-        return resp_body
+        slot = _resolve_payload_slot(authorization, payload.agent_id, capability="chat")
+        return _handle_begin_turn(pool, slot, payload)
 
     @app.post("/v1/turns/commit")
     def commit_turn(
         payload: CommitTurnPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization, required_capability="chat", agent_id=payload.agent_id)
-        slot = _resolve_slot(payload.agent_id)
-
-        def _do_commit() -> dict[str, Any]:
-            expired_id = slot.expire_stale_handle_locked()
-            if expired_id == payload.interaction_id:
-                extracted = extract_body_ir(payload.raw_body_response)
-                return {
-                    "ok": False,
-                    "reason": "turn_expired",
-                    "prose": extracted.prose,
-                    "applied": False,
-                    "affect_deltas": {},
-                    "durable_units": [],
-                    "memory_receipts": [],
-                }
-            handle = slot.active_handle
-            if handle is None or handle.interaction_id != payload.interaction_id:
-                extracted = extract_body_ir(payload.raw_body_response)
-                return {
-                    "ok": False,
-                    "reason": "unknown_interaction_id",
-                    "prose": extracted.prose,
-                    "applied": False,
-                    "affect_deltas": {},
-                    "durable_units": [],
-                    "memory_receipts": [],
-                }
-            slot.active_handle = None
-            slot.active_expires_at = 0.0
-            stripped_proposal = (
-                strip_body_inline_proposal(payload.raw_body_response)
-                if slot.truespan_inline_engine is not None
-                else None
-            )
-            ir_input_reply = (
-                stripped_proposal.clean_reply
-                if stripped_proposal is not None
-                else payload.raw_body_response
-            )
-            # Stage Body <mr_ir> proposals INSIDE the active turn lease first,
-            # run ExpressionGuard on the clean prose (required by SURFACE_V1),
-            # then commit atomically through TurnOrchestrator.commit_turn().
-            slot.clock.set(handle.occurred_at)
-            try:
-                ir_result = slot.adapter.apply_body_semantic_ir(
-                    handle,
-                    ir_input_reply,
-                    occurred_at=handle.occurred_at,
-                )
-                guard_ok = slot.adapter.guard_turn_prose(handle, ir_result.prose)
-                committed = slot.adapter.commit_turn(handle)
-            finally:
-                slot.clock.set(None)
-            memory_receipts: list[dict[str, Any]] = []
-            memory_enabled = (
-                slot.truespan_inline_engine is not None
-                or slot.mr_mem_binding is not None
-                or slot.mr_mem_client is not None
-            )
-            memory_sync_status = "disabled" if not memory_enabled else "skipped"
-            memory_request_id: str | None = None
-            if committed:
-                if slot.truespan_inline_engine is not None:
-                    slot.proactive_ledger.clear_pending_proactive_inspiration(
-                        agent_id=slot.agent_id
-                    )
-                effective_commit_at = handle.occurred_at or datetime.now(UTC)
-                effective_commit_session = handle.session_id.strip() or f"default:{slot.agent_id}"
-                if handle.user_message.strip():
-                    slot.history_context.record_committed(
-                        occurred_at=effective_commit_at,
-                        session_id=effective_commit_session,
-                        text=handle.user_message,
-                    )
-                if ir_result.prose.strip():
-                    slot.history_context.record_committed(
-                        occurred_at=effective_commit_at,
-                        session_id=effective_commit_session,
-                        text=ir_result.prose,
-                    )
-                    slot.proactive_ledger.record_sent_expression(
-                        expression_id=f"reply-{handle.interaction_id}",
-                        prose=ir_result.prose,
-                        receipt_ref=f"turn:{handle.interaction_id}",
-                        sent_at=effective_commit_at,
-                    )
-                if memory_enabled and not pool._mr_mem_async_write:
-                    _flush_memory_sync_outbox(slot, limit=5)
-                if (
-                    memory_enabled
-                    and guard_ok
-                    and handle.user_message.strip()
-                    and ir_result.prose.strip()
-                ):
-                    effective_at = handle.occurred_at or datetime.now(UTC)
-                    effective_session = (
-                        handle.session_id.strip() or f"default:{slot.agent_id}"
-                    )
-                    request_id = f"mr-turn:{slot.agent_id}:{handle.interaction_id}"
-                    memory_request_id = request_id
-                    ts_ms = int(effective_at.astimezone(UTC).timestamp() * 1000)
-                    if pool._mr_mem_async_write and slot.truespan_inline_engine is None:
-                        slot.memory_sync_outbox.enqueue(
-                            request_id=request_id,
-                            agent_id=slot.agent_id,
-                            interaction_id=handle.interaction_id,
-                            session_id=effective_session,
-                            user_message=handle.user_message,
-                            assistant_prose=ir_result.prose,
-                            occurred_at=effective_at,
-                            timestamp_ms=ts_ms,
-                            last_error="async_queued",
-                        )
-                        memory_sync_status = "queued"
-                        slot.trigger_async_memory_sync(limit=10)
-                    else:
-                        try:
-                            memory_receipts = _write_turn_to_mr_mem(
-                                slot,
-                                request_id=request_id,
-                                interaction_id=handle.interaction_id,
-                                session_id=effective_session,
-                                user_message=handle.user_message,
-                                assistant_prose=ir_result.prose,
-                                occurred_at=effective_at,
-                                timestamp_ms=ts_ms,
-                                raw_assistant_reply=payload.raw_body_response,
-                            )
-                            memory_sync_status = "synced"
-                            win_id = (
-                                str(memory_receipts[0].get("window_id") or "")
-                                if memory_receipts and isinstance(memory_receipts[0], Mapping)
-                                else ""
-                            )
-                            slot.memory_watermark_store.record_committed_turn(
-                                session_id=effective_session,
-                                user_message=handle.user_message,
-                                assistant_prose=ir_result.prose,
-                                occurred_at=effective_at,
-                                interaction_id=handle.interaction_id,
-                                window_id=win_id,
-                            )
-                        except Exception as exc:  # noqa: BLE001 — fail-soft host memory boundary
-                            slot.memory_sync_outbox.enqueue(
-                                request_id=request_id,
-                                agent_id=slot.agent_id,
-                                interaction_id=handle.interaction_id,
-                                session_id=effective_session,
-                                user_message=handle.user_message,
-                                assistant_prose=ir_result.prose,
-                                occurred_at=effective_at,
-                                timestamp_ms=ts_ms,
-                                last_error=str(exc),
-                                raw_assistant_reply=payload.raw_body_response,
-                            )
-                            memory_sync_status = "queued"
-                            _logger.warning(
-                                "MR-Mem commit queued for durable replay agent=%s "
-                                "interaction=%s: %s",
-                                slot.agent_id,
-                                handle.interaction_id,
-                                exc,
-                            )
-                if (
-                    memory_sync_status != "synced"
-                    and stripped_proposal is not None
-                    and isinstance(stripped_proposal.proposal, Mapping)
-                    and slot.truespan_inspiration_worker is not None
-                ):
-                    raw_dismissed = stripped_proposal.proposal.get("dismissed_inspiration_ids")
-                    dismissed_ids: list[str] = []
-                    if isinstance(raw_dismissed, str) and raw_dismissed.strip():
-                        dismissed_ids.append(raw_dismissed.strip())
-                    elif isinstance(raw_dismissed, (list, tuple)):
-                        dismissed_ids.extend(
-                            str(mid).strip()
-                            for mid in raw_dismissed
-                            if isinstance(mid, str) and mid.strip()
-                        )
-                    for mid in dismissed_ids:
-                        slot.truespan_inspiration_worker.dismiss_material(
-                            mid, reason="user_dismissed"
-                        )
-                try:
-                    wire_live_trace_after_turn(
-                        slot.orchestrator, slot.ow_sink, handle.interaction_id
-                    )
-                except Exception as exc:  # noqa: BLE001 — fail-open OW observer
-                    _logger.warning(
-                        "OW live trace wiring failed (fail-open) agent=%s interaction=%s: %s",
-                        slot.agent_id,
-                        handle.interaction_id,
-                        exc,
-                    )
-            return {
-                "ok": committed,
-                "agent_id": validate_agent_id(payload.agent_id),
-                "interaction_id": handle.interaction_id,
-                "prose": ir_result.prose,
-                "applied": bool(committed and ir_result.applied),
-                "affect_deltas": dict(ir_result.affect_deltas) if committed else {},
-                "durable_units": [
-                    {
-                        "evidence_id": u.evidence_id,
-                        "summary": u.summary,
-                        "quote": u.quote,
-                        "kind": u.kind,
-                        "action": u.action,
-                        "time_expr": u.time_expr,
-                    }
-                    for u in ir_result.durable_units
-                ],
-                "memory_receipts": memory_receipts,
-                "memory_sync_status": memory_sync_status,
-                "memory_request_id": memory_request_id,
-                "dropped_ungrounded": ir_result.dropped_ungrounded,
-                "parse_error": ir_result.parse_error,
-            }
-
-        return slot.run(_do_commit)
+        slot = _resolve_payload_slot(authorization, payload.agent_id, capability="chat")
+        return _handle_commit_turn(pool, slot, payload)
 
     @app.post("/v1/turns/abort")
     def abort_turn(
         payload: AbortTurnPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization, required_capability="chat", agent_id=payload.agent_id)
-        slot = _resolve_slot(payload.agent_id)
-
-        def _do_abort() -> bool:
-            expired_id = slot.expire_stale_handle_locked()
-            if expired_id == payload.interaction_id:
-                return False
-            handle = slot.active_handle
-            if handle is None or handle.interaction_id != payload.interaction_id:
-                return False
-            slot.active_handle = None
-            slot.active_expires_at = 0.0
-            return slot.adapter.abort_turn(handle, reason=payload.reason)
-
-        return {"ok": slot.run(_do_abort)}
+        slot = _resolve_payload_slot(authorization, payload.agent_id, capability="chat")
+        return _handle_abort_turn(slot, payload)
 
     @app.post("/v1/ticks")
     @app.post("/v1/ticks/run")
@@ -2250,554 +2449,28 @@ def create_app(
         payload: TickPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization, required_capability="proactive", agent_id=payload.agent_id)
-        effective_now = (
-            _require_aware_utc(payload.now, "now")
-            if payload.now is not None
-            else datetime.now(UTC)
-        )
-        slot = _resolve_slot(payload.agent_id)
+        slot = _resolve_payload_slot(authorization, payload.agent_id, capability="proactive")
+        return _handle_run_tick(slot, payload)
 
-        def _do_tick() -> dict[str, Any]:
-            slot.expire_stale_handle_locked()
-            if slot.active_handle is not None:
-                return {
-                    "ok": True,
-                    "agent_id": slot.agent_id,
-                    "skipped": "turn_in_progress",
-                    "wake": None,
-                    "workbench_dedupe_key": None,
-                }
-            slot.clock.set(effective_now)
-            try:
-                # Supersede stale DEFERRED ON_CONTEXT_CHANGE intents from earlier
-                # ticks so context transitions (quiet hours end, active window end,
-                # user reply) are freshly reconsidered without blocking forever.
-                for existing in slot.intent_lifecycle.backend.current(slot.user_scope):
-                    if (
-                        existing.status is IntentStatus.DEFERRED
-                        and existing.reconsideration_policy
-                        is ReconsiderationPolicy.ON_CONTEXT_CHANGE
-                    ):
-                        prev_tx = slot.intent_lifecycle.backend.transitions(
-                            slot.user_scope, existing.intent_id
-                        )
-                        if not prev_tx or prev_tx[-1].occurred_at < effective_now:
-                            slot.intent_lifecycle.transition(
-                                slot.user_scope,
-                                existing.intent_id,
-                                IntentStatus.SUPERSEDED,
-                                ("context_changed_reconsider",),
-                                effective_now,
-                                f"tick-reconsider-{existing.intent_id}-{effective_now.isoformat()}",
-                            )
-                if slot.truespan_inspiration_worker is not None:
-                    try:
-                        bg_report = slot.truespan_inspiration_worker.refresh(
-                            mode=CognitiveMode.DAYDREAM,
-                            now=effective_now,
-                        )
-                        if bg_report.refreshed or (
-                            bg_report.skipped_reason
-                            and bg_report.skipped_reason.startswith("error:")
-                        ):
-                            slot.orchestrator.trace.record(
-                                f"cognitive-tick-{effective_now.isoformat()}",
-                                "background_truespan_inspiration",
-                                outcome=(
-                                    f"refreshed={bg_report.refreshed};"
-                                    f"new={bg_report.new_memory_ids};"
-                                    f"discovered={bg_report.discovered_materials};"
-                                    f"pending={bg_report.pending_materials};"
-                                    f"skip={bg_report.skipped_reason or 'none'}"
-                                ),
-                                at=effective_now,
-                            )
-                    except Exception as exc:  # noqa: BLE001 — fail-soft tick refresh
-                        _logger.warning(
-                            "TrueSpan background refresh failed (fail-soft) agent=%s: %s",
-                            slot.agent_id,
-                            exc,
-                        )
-                report = slot.ticker.tick(scope=slot.user_scope, now=effective_now)
-                deferred_reasons: list[str] = []
-                for current_intent in slot.intent_lifecycle.backend.current(slot.user_scope):
-                    if current_intent.status is not IntentStatus.DEFERRED:
-                        continue
-                    transitions = slot.intent_lifecycle.backend.transitions(
-                        slot.user_scope, current_intent.intent_id
-                    )
-                    if transitions and transitions[-1].occurred_at == effective_now:
-                        deferred_reasons.extend(transitions[-1].reason_codes)
-            finally:
-                slot.clock.set(None)
-
-            signals = _slot_behavior_signals(slot, effective_now)
-            wake = report.wake_signal
-            if wake is not None and signals.get("cooling_off"):
-                wake = None
-                if "affect_cooling_off" not in deferred_reasons:
-                    deferred_reasons.append("affect_cooling_off")
-            _flush_memory_sync_outbox(slot, limit=5)
-            return {
-                "ok": True,
-                "agent_id": slot.agent_id,
-                "tick_ref": report.tick_ref,
-                "allowed": 0 if signals.get("cooling_off") else report.policy_allowed,
-                "deferred": (
-                    report.policy_deferred + (1 if report.wake_signal is not None else 0)
-                    if signals.get("cooling_off")
-                    else report.policy_deferred
-                ),
-                "denied": report.policy_denied,
-                "deferred_reasons": deferred_reasons,
-                "behavior_signals": signals,
-                "wake": wake.as_dict() if wake is not None else None,
-                "workbench_dedupe_key": (
-                    f"mr-proactive:{slot.agent_id}:{wake.wake_id}"
-                    if wake is not None
-                    else None
-                ),
-            }
-
-        return slot.run(_do_tick)
-
-    @app.post("/v1/proactive/begin")
-    def proactive_begin(
-        payload: ProactiveBeginPayload,
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, Any]:
-        _check_auth(authorization, required_capability="proactive", agent_id=payload.agent_id)
-        woken_at_utc = _require_aware_utc(payload.wake.woken_at, "wake.woken_at")
-        slot = _resolve_slot(payload.agent_id)
-        if payload.wake.scope is not None:
-            raw_domain = payload.wake.scope.get("domain")
-            raw_user_id = payload.wake.scope.get("user_id")
-            if raw_domain != slot.user_scope.domain.value or (
-                raw_user_id is not None and raw_user_id != slot.user_scope.user_id
-            ):
-                raise HTTPException(status_code=422, detail="wake_scope_mismatch")
-
-        wake = WakeSignal(
-            wake_id=payload.wake.wake_id,
-            runtime_id=payload.wake.runtime_id,
-            scope=slot.user_scope,
-            intent_id=payload.wake.intent_id,
-            action_type=payload.wake.action_type,
-            policy_decision_ref=payload.wake.policy_decision_ref,
-            interaction_id=payload.wake.interaction_id,
-            woken_at=woken_at_utc,
-            reason=payload.wake.reason,
-            intent_version=payload.wake.intent_version,
-        )
-
-        def _do_proactive_begin() -> tuple[int, dict[str, Any]]:
-            slot.clock.set(woken_at_utc)
-            try:
-                pending_ctx = slot.ticker.get_pending_wake_context(wake.wake_id)
-                transition_result = (
-                    pending_ctx.get("transition_result")
-                    if isinstance(pending_ctx, dict)
-                    else None
-                )
-                result = slot.adapter.begin_proactive_turn(wake)
-            finally:
-                slot.clock.set(None)
-
-            if result.status is HostTurnStatus.FAILED:
-                status_code = 409 if "wake_conflict" in result.reason_codes else 422
-                return status_code, {
-                    "ok": False,
-                    "wake_id": result.wake_id,
-                    "reason_codes": list(result.reason_codes),
-                }
-
-            if wake.wake_id not in slot.pending_proactive:
-                insp_mat_id: str | None = None
-                if isinstance(pending_ctx, dict):
-                    insp_obj = pending_ctx.get("inspiration_material")
-                    if isinstance(insp_obj, InspirationMaterial):
-                        insp_mat_id = insp_obj.material_id
-                if insp_mat_id is None and slot.truespan_inspiration_worker is not None:
-                    insp_mat_id = slot.truespan_inspiration_worker.get_material_id_for_wake(
-                        wake.wake_id
-                    )
-                slot.pending_proactive[wake.wake_id] = _PendingProactiveTurn(
-                    wake=wake,
-                    transition_result=(
-                        transition_result
-                        if isinstance(transition_result, EmotionalTransitionResult)
-                        else None
-                    ),
-                    inspiration_material_id=insp_mat_id,
-                )
-            raw_rendered = render_bounded_context(result.bounded_context) or ""
-            affect_cues = _slot_affect_shift_cues(slot, wake.woken_at)
-            signals = _slot_behavior_signals(slot, wake.woken_at)
-            recalled_memories = _recall_mood_memories(slot, signals.get("recall_bias"), limit=2)
-            rendered = project_turn_context(
-                raw_rendered,
-                config=pool._injection_config,
-                baseline_guidance=slot.baseline_guidance,
-                affect_shift_cues=affect_cues,
-                cadence_style=str(signals.get("cadence_style", "normal")),
-                is_proactive=True,
-            )
-            return 200, {
-                "ok": True,
-                "agent_id": slot.agent_id,
-                "wake_id": result.wake_id,
-                "interaction_id": result.interaction_id,
-                "action_type": wake.action_type,
-                "status": result.status.value,
-                "turn_context_block": rendered,
-                "raw_turn_context_block": raw_rendered,
-                "behavior_signals": signals,
-                "recalled_memories": recalled_memories,
-            }
-
-        code, body = slot.run(_do_proactive_begin)
-        if code != 200:
-            raise HTTPException(status_code=code, detail=body)
-        return body
-
-    @app.post("/v1/proactive/guard")
-    def proactive_guard(
-        payload: ProactiveGuardPayload,
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, Any]:
-        _check_auth(authorization, required_capability="proactive", agent_id=payload.agent_id)
-        clean_prose = extract_body_ir(payload.raw_body_response).prose.strip()
-        if not clean_prose:
-            raise HTTPException(status_code=400, detail="proactive prose must be non-empty")
-        slot = _resolve_slot(payload.agent_id)
-
-        def _do_proactive_guard() -> tuple[int, dict[str, Any]]:
-            pending = slot.pending_proactive.get(payload.wake_id)
-            if pending is not None:
-                slot.clock.set(pending.wake.woken_at)
-            try:
-                result = slot.adapter.guard_proactive_prose(payload.wake_id, clean_prose)
-            finally:
-                slot.clock.set(None)
-
-            if result.status is HostTurnStatus.FAILED and result.disposition is None:
-                return 409, {
-                    "ok": False,
-                    "wake_id": result.wake_id,
-                    "reason_codes": list(result.reason_codes),
-                }
-            accepted = result.disposition is ExpressionDisposition.ACCEPT
-            if result.disposition is ExpressionDisposition.REJECT:
-                slot.pending_proactive.pop(payload.wake_id, None)
-            if accepted and pending is not None:
-                pending.clean_prose = clean_prose
-                try:
-                    slot.proactive_ledger.record_authorization(
-                        wake_id=payload.wake_id,
-                        agent_id=slot.agent_id,
-                        interaction_id=pending.wake.interaction_id,
-                        intent_id=pending.wake.intent_id,
-                        action_type=pending.wake.action_type,
-                        woken_at=pending.wake.woken_at,
-                        clean_prose=clean_prose,
-                        inspiration_material_id=pending.inspiration_material_id,
-                    )
-                except ValueError as exc:
-                    return 409, {
-                        "ok": False,
-                        "wake_id": payload.wake_id,
-                        "reason_codes": [str(exc)],
-                    }
-            return 200, {
-                "ok": accepted,
-                "agent_id": slot.agent_id,
-                "wake_id": result.wake_id,
-                "disposition": (
-                    result.disposition.value if result.disposition is not None else "reject"
-                ),
-                "clean_prose": clean_prose if accepted else None,
-                "reason_codes": list(result.reason_codes),
-            }
-
-        code, body = slot.run(_do_proactive_guard)
-        if code != 200:
-            raise HTTPException(status_code=code, detail=body)
-        return body
-
-    @app.post("/v1/proactive/commit")
-    def proactive_commit(
-        payload: ProactiveCommitPayload,
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, Any]:
-        _check_auth(authorization, required_capability="proactive", agent_id=payload.agent_id)
-        receipt_id = payload.delivery_receipt_id.strip()
-        if not receipt_id:
-            raise HTTPException(
-                status_code=400, detail="delivery_receipt_id must be non-empty"
-            )
-        channel = payload.channel.strip()
-        if not channel:
-            raise HTTPException(status_code=400, detail="channel must be non-empty")
-        explicit_delivered_at = (
-            _require_aware_utc(payload.delivered_at, "delivered_at")
-            if payload.delivered_at is not None
-            else None
-        )
-        slot = _resolve_slot(payload.agent_id)
-
-        def _do_proactive_commit() -> tuple[int, dict[str, Any]]:
-            # Step 1: Durable ledger short-circuit (cross-restart idempotent replay).
-            existing_receipt = slot.proactive_ledger.get_receipt(payload.wake_id)
-            if existing_receipt is not None:
-                if existing_receipt["agent_id"] != slot.agent_id:
-                    return 409, {
-                        "ok": False,
-                        "wake_id": payload.wake_id,
-                        "reason_codes": ["wake_agent_mismatch"],
-                    }
-                if existing_receipt["delivery_receipt_id"] == receipt_id:
-                    committed_dt = datetime.fromisoformat(
-                        existing_receipt["committed_at"]
-                    ).astimezone(UTC)
-                    pending_mem = slot.pending_proactive.pop(payload.wake_id, None)
-                    if pending_mem is not None:
-                        slot.clock.set(committed_dt)
-                        try:
-                            slot.adapter.commit_proactive_turn(payload.wake_id)
-                        finally:
-                            slot.clock.set(None)
-                    elif slot.truespan_inspiration_worker is not None:
-                        slot.truespan_inspiration_worker.consume_for_wake(payload.wake_id)
-                    _settle_recovered_intent(
-                        slot,
-                        existing_receipt["intent_id"],
-                        IntentStatus.COMPLETED,
-                        reason_codes=("proactive_delivery_committed",),
-                        occurred_at=committed_dt,
-                        idempotency_prefix="proactive-commit",
-                    )
-                    auth_row = slot.proactive_ledger.get_authorization(payload.wake_id)
-                    return 200, {
-                        "ok": True,
-                        "agent_id": slot.agent_id,
-                        "wake_id": payload.wake_id,
-                        "interaction_id": (
-                            auth_row["interaction_id"]
-                            if auth_row is not None
-                            else existing_receipt["intent_id"]
-                        ),
-                        "status": HostTurnStatus.ALREADY_PROCESSED.value,
-                        "delivery_receipt_id": receipt_id,
-                        "channel": existing_receipt["channel"],
-                        "committed_at": existing_receipt["committed_at"],
-                    }
-                return 409, {
-                    "ok": False,
-                    "wake_id": payload.wake_id,
-                    "reason_codes": ["conflicting_delivery_receipt_id"],
-                }
-
-            # Step 2: Memory pending + durable authorization stub dual check.
-            auth = slot.proactive_ledger.get_authorization(payload.wake_id)
-            if auth is not None and auth["status"] == "aborted":
-                return 409, {
-                    "ok": False,
-                    "wake_id": payload.wake_id,
-                    "reason_codes": ["wake_already_aborted"],
-                }
-
-            pending = slot.pending_proactive.get(payload.wake_id)
-            recovered_from_stub = False
-            if pending is not None:
-                committed_at = explicit_delivered_at or pending.wake.woken_at
-                slot.clock.set(committed_at)
-                try:
-                    result = slot.adapter.commit_proactive_turn(payload.wake_id)
-                finally:
-                    slot.clock.set(None)
-                if result.status not in (
-                    HostTurnStatus.COMMITTED,
-                    HostTurnStatus.ALREADY_PROCESSED,
-                ):
-                    return 409, {
-                        "ok": False,
-                        "wake_id": result.wake_id,
-                        "reason_codes": list(result.reason_codes),
-                    }
-                intent_id = pending.wake.intent_id
-                action_type = pending.wake.action_type
-                prose = pending.clean_prose
-                interaction_id = result.interaction_id
-                status_str = result.status.value
-                insp_mat_id = pending.inspiration_material_id or (
-                    auth.get("inspiration_material_id") if auth is not None else None
-                )
-            elif (
-                auth is not None
-                and auth["agent_id"] == slot.agent_id
-                and auth["status"] == "authorized"
-            ):
-                recovered_from_stub = True
-                committed_at = explicit_delivered_at or datetime.fromisoformat(
-                    auth["woken_at"]
-                ).astimezone(UTC)
-                intent_id = auth["intent_id"]
-                action_type = auth["action_type"]
-                prose = auth["clean_prose"]
-                interaction_id = auth["interaction_id"]
-                status_str = HostTurnStatus.COMMITTED.value
-                insp_mat_id = auth.get("inspiration_material_id")
-            else:
-                return 409, {
-                    "ok": False,
-                    "wake_id": payload.wake_id,
-                    "reason_codes": ["unknown_wake_id"],
-                }
-
-            try:
-                slot.proactive_ledger.record_delivery(
-                    wake_id=payload.wake_id,
-                    agent_id=slot.agent_id,
-                    intent_id=intent_id,
-                    action_type=action_type,
-                    prose=prose,
-                    delivery_receipt_id=receipt_id,
-                    channel=channel,
-                    committed_at=committed_at,
-                    inspiration_material_id=insp_mat_id,
-                )
-            except ValueError as exc:
-                return 409, {"ok": False, "wake_id": payload.wake_id, "detail": str(exc)}
-
-            if recovered_from_stub:
-                _settle_recovered_intent(
-                    slot,
-                    intent_id,
-                    IntentStatus.COMPLETED,
-                    reason_codes=("proactive_delivery_committed",),
-                    occurred_at=committed_at,
-                    idempotency_prefix="proactive-commit",
-                )
-                if slot.truespan_inspiration_worker is not None:
-                    slot.truespan_inspiration_worker.consume_for_wake(payload.wake_id)
-
-            # Fail-open OW real-time stream push (never writes MR-Mem).
-            if pending is not None and pending.transition_result is not None:
-                try:
-                    slot.ow_sink.submit(
-                        interaction_id=pending.wake.interaction_id,
-                        result=pending.transition_result,
-                    )
-                except Exception as exc:  # noqa: BLE001 — fail-open OW observer
-                    _logger.warning(
-                        "OW proactive live trace push failed (fail-open) agent=%s wake=%s: %s",
-                        slot.agent_id,
-                        payload.wake_id,
-                        exc,
-                    )
-            slot.pending_proactive.pop(payload.wake_id, None)
-            return 200, {
-                "ok": True,
-                "agent_id": slot.agent_id,
-                "wake_id": payload.wake_id,
-                "interaction_id": interaction_id,
-                "status": status_str,
-                "delivery_receipt_id": receipt_id,
-                "channel": channel,
-                "committed_at": committed_at.isoformat(),
-            }
-
-        code, body = slot.run(_do_proactive_commit)
-        if code != 200:
-            raise HTTPException(status_code=code, detail=body)
-        return body
-
-    @app.post("/v1/proactive/abort")
-    def proactive_abort(
-        payload: ProactiveAbortPayload,
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, Any]:
-        _check_auth(authorization, required_capability="proactive", agent_id=payload.agent_id)
-        slot = _resolve_slot(payload.agent_id)
-
-        def _do_proactive_abort() -> tuple[int, dict[str, Any]]:
-            pending = slot.pending_proactive.pop(payload.wake_id, None)
-            aborted_at = datetime.now(UTC)
-            try:
-                ledger_status = slot.proactive_ledger.mark_aborted(
-                    wake_id=payload.wake_id,
-                    agent_id=slot.agent_id,
-                    reason=payload.reason,
-                    updated_at=aborted_at,
-                )
-            except ValueError as exc:
-                return 409, {
-                    "ok": False,
-                    "wake_id": payload.wake_id,
-                    "reason_codes": [str(exc)],
-                }
-            if pending is not None:
-                slot.clock.set(pending.wake.woken_at)
-            try:
-                result = slot.adapter.abort_proactive_turn(
-                    payload.wake_id, reason=payload.reason
-                )
-            finally:
-                slot.clock.set(None)
-            if pending is None and ledger_status in ("aborted", "already_aborted"):
-                if slot.truespan_inspiration_worker is not None:
-                    slot.truespan_inspiration_worker.release_for_wake(payload.wake_id)
-                auth_row = slot.proactive_ledger.get_authorization(payload.wake_id)
-                if auth_row is not None:
-                    _settle_recovered_intent(
-                        slot,
-                        auth_row["intent_id"],
-                        IntentStatus.SUPERSEDED,
-                        reason_codes=("proactive_delivery_aborted", payload.reason or "host_abort"),
-                        occurred_at=aborted_at,
-                        idempotency_prefix="proactive-abort",
-                    )
-                return 200, {
-                    "ok": True,
-                    "agent_id": slot.agent_id,
-                    "wake_id": payload.wake_id,
-                    "status": (
-                        HostTurnStatus.ABORTED.value
-                        if ledger_status == "aborted"
-                        else HostTurnStatus.ALREADY_PROCESSED.value
-                    ),
-                    "reason_codes": [],
-                }
-            return 200, {
-                "ok": result.status
-                in (HostTurnStatus.ABORTED, HostTurnStatus.ALREADY_PROCESSED),
-                "agent_id": slot.agent_id,
-                "wake_id": result.wake_id,
-                "status": result.status.value,
-                "reason_codes": list(result.reason_codes),
-            }
-
-        code, body = slot.run(_do_proactive_abort)
-        if code != 200:
-            raise HTTPException(status_code=code, detail=body)
-        return body
+    register_proactive_routes(
+        app,
+        pool=pool,
+        resolve_payload_slot=_resolve_payload_slot,
+        pending_turn_cls=_PendingProactiveTurn,
+        affect_shift_cues_fn=_slot_affect_shift_cues,
+        behavior_signals_fn=_slot_behavior_signals,
+        recall_mood_memories_fn=_recall_mood_memories,
+    )
 
     register_agent_memory_routes(
         app,
         pool=pool,
-        _check_auth=_check_auth,
-        _resolve_slot=_resolve_slot,
+        agent_slot_dep=_agent_slot_dep,
         flush_memory_sync_outbox=_flush_memory_sync_outbox,
     )
 
     @app.get("/v1/agents/{agent_id}/status")
-    def get_agent_status(
-        agent_id: str,
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, Any]:
-        _check_auth(authorization, required_capability="chat", agent_id=agent_id)
-        slot = _resolve_slot(agent_id)
+    def get_agent_status(slot: _AgentSlot = chat_slot) -> dict[str, Any]:
         return slot.run(
             lambda: {
                 "ok": True,
@@ -2814,187 +2487,28 @@ def create_app(
 
     @app.post("/v1/agents/{agent_id}/reflection")
     def record_private_reflection(
-        agent_id: str,
         payload: ReflectionPayload,
-        authorization: str | None = Header(default=None),
+        slot: _AgentSlot = proactive_slot,
     ) -> dict[str, Any]:
-        _check_auth(authorization, required_capability="proactive", agent_id=agent_id)
-        slot = _resolve_slot(agent_id)
-        effective_at = (
-            _require_aware_utc(payload.occurred_at, "occurred_at")
-            if payload.occurred_at is not None
-            else datetime.now(UTC)
-        )
-        clean_text = payload.text.strip()
-        if not clean_text:
-            raise HTTPException(status_code=400, detail="reflection text must be non-empty")
-
-        def _do_reflect() -> dict[str, Any]:
-            if slot.mr_mem_client is None:
-                return {"ok": True, "agent_id": slot.agent_id, "status": "memory_disabled"}
-            req_id = f"reflect-{slot.agent_id}-{uuid.uuid4().hex[:12]}"
-            ts_ms = int(effective_at.timestamp() * 1000)
-            slot.memory_sync_outbox.enqueue(
-                request_id=req_id,
-                agent_id=slot.agent_id,
-                interaction_id=req_id,
-                session_id=f"reflection:{slot.agent_id}",
-                user_message=f"[离线心情独白 · {payload.mood_tag}]",
-                assistant_prose=clean_text,
-                occurred_at=effective_at,
-                timestamp_ms=ts_ms,
-                last_error="reflection_queued",
-            )
-            _flush_memory_sync_outbox(slot, limit=1)
-            return {
-                "ok": True,
-                "agent_id": slot.agent_id,
-                "status": "queued",
-                "request_id": req_id,
-            }
-
-        return slot.run(_do_reflect)
+        return _handle_reflection(slot, payload)
 
     @app.post("/v1/agents/{agent_id}/intimate-pulse")
     def record_intimate_pulse(
-        agent_id: str,
         payload: IntimatePulsePayload,
-        authorization: str | None = Header(default=None),
+        slot: _AgentSlot = chat_slot,
     ) -> dict[str, Any]:
-        """Record a sanitized emotional-density pulse from the isolated intimate route.
-
-        Drives canonical fast-affect dynamics and records a sanitized interaction in
-        FactBackend (visible in OW metrics/moments), while strictly bypassing
-        history_context, proactive_ledger, and MR-Mem persistence (O13 isolation).
-        """
-        _check_auth(authorization, required_capability="chat", agent_id=agent_id)
-        slot = _resolve_slot(agent_id)
-        effective_at = (
-            _require_aware_utc(payload.occurred_at, "occurred_at")
-            if payload.occurred_at is not None
-            else datetime.now(UTC)
-        )
-        tone_label = _INTIMATE_TONE_LABELS.get(payload.tone, "温存余韵")
-        effective_intensity: Literal["low", "medium", "high"] = (
-            "low" if payload.tone == "abrupt_stop" else payload.intensity
-        )
-        marker = (
-            f"[私密陪伴 · 情感浓度:{effective_intensity} · "
-            f"{tone_label} · {payload.turns}轮]"
-        )
-        fallback_prose = f"刚才结束了一段私密陪伴（{tone_label}），心里还留着余温。"
-        clean_note = _INTIMATE_TAG_RE.sub("", payload.afterglow_note or "")
-        clean_note = " ".join(clean_note.split()).strip()[:180]
-        prose = clean_note or fallback_prose
-        ir_json = json.dumps(
-            {
-                "schema_version": "semantic_ir_v1",
-                "units": [
-                    {
-                        "quote": marker,
-                        "kind": "interpersonal",
-                        "status": "settled",
-                        "durable": False,
-                        "summary": marker,
-                        "relational_signal": {
-                            "polarity": "warm",
-                            "intensity": effective_intensity,
-                            "facet": "closeness",
-                        },
-                    }
-                ],
-            },
-            ensure_ascii=False,
-        )
-
-        def _do_pulse() -> dict[str, Any]:
-            slot.expire_stale_handle_locked()
-            if slot.active_handle is not None:
-                return {
-                    "ok": False,
-                    "agent_id": slot.agent_id,
-                    "reason": "agent_turn_in_progress",
-                    "applied": False,
-                    "affect_deltas": {},
-                    "memory_sync_status": "isolated_skipped",
-                }
-            slot.clock.set(effective_at)
-            handle: MrTurnHandle | None = None
-            committed = False
-            try:
-                handle = slot.adapter.begin_turn(
-                    message=marker,
-                    channel="intimate_specialist",
-                    session_id=f"intimate:{slot.agent_id}",
-                    message_id=f"intimate-{uuid.uuid4().hex[:12]}",
-                    occurred_at=effective_at,
-                )
-                if handle is None:
-                    return {
-                        "ok": False,
-                        "agent_id": slot.agent_id,
-                        "reason": "begin_pulse_failed",
-                        "applied": False,
-                        "affect_deltas": {},
-                        "memory_sync_status": "isolated_skipped",
-                    }
-                ir_result = slot.adapter.apply_body_semantic_ir(
-                    handle,
-                    f"{prose}\n<mr_ir>{ir_json}</mr_ir>",
-                    occurred_at=effective_at,
-                )
-                guard_ok = slot.adapter.guard_turn_prose(handle, ir_result.prose)
-                if not guard_ok and ir_result.prose != fallback_prose:
-                    slot.adapter.guard_turn_prose(handle, fallback_prose)
-                committed = slot.adapter.commit_turn(handle)
-                if not committed:
-                    slot.adapter.abort_turn(handle, reason="intimate_pulse_commit_failed")
-                return {
-                    "ok": committed,
-                    "agent_id": slot.agent_id,
-                    "interaction_id": handle.interaction_id,
-                    "intensity": effective_intensity,
-                    "tone": payload.tone,
-                    "applied": ir_result.applied,
-                    "affect_deltas": dict(ir_result.affect_deltas),
-                    "memory_sync_status": "isolated_skipped",
-                }
-            finally:
-                if handle is not None and not committed:
-                    try:
-                        slot.adapter.abort_turn(handle, reason="intimate_pulse_error")
-                    except Exception:  # noqa: BLE001
-                        pass
-                slot.clock.set(None)
-
-        return slot.run(_do_pulse)
+        """Record a sanitized emotional-density pulse from the isolated intimate route."""
+        return _handle_intimate_pulse(slot, payload)
 
     @app.get("/v1/agents/{agent_id}/interaction-quantification")
     def get_interaction_quantification(
-        agent_id: str,
         window_days: int = Query(default=7, ge=1, le=90),
-        authorization: str | None = Header(default=None),
+        slot: _AgentSlot = chat_slot,
     ) -> dict[str, Any]:
-        _check_auth(authorization, required_capability="chat", agent_id=agent_id)
-        slot = _resolve_slot(agent_id)
-        tz_name = os.environ.get("MR_USER_TZ", "Asia/Shanghai")
-
-        def _compute() -> dict[str, Any]:
-            baseline = load_interaction_baseline(slot.storage_dir)
-            return build_interaction_quantification_payload(
-                slot.fact_backend,
-                scope_id=slot.agent_id,
-                now=datetime.now(UTC),
-                window_days=window_days,
-                historical_baseline=baseline,
-                timezone_name=tz_name,
-            )
-
-        return slot.run(_compute)
+        return _compute_slot_quantification(slot, window_days=window_days)
 
     @app.get("/ow")
-    def ow_index(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        _check_auth(authorization)
+    def ow_index(_: None = chat_auth) -> dict[str, Any]:
         active = set(pool.agent_ids())
         return {
             "read_only": True,
@@ -3013,38 +2527,19 @@ def create_app(
 
     @app.get("/ow/{agent_id}")
     async def ow_agent_root(
-        agent_id: str,
         request: Request,
-        authorization: str | None = Header(default=None),
+        slot: _AgentSlot = chat_slot,
     ) -> Response:
-        _check_auth(authorization, required_capability="chat", agent_id=agent_id)
-        slot = _resolve_slot(agent_id)
         return await _forward_to_ow_app(slot.ow_app, request, "", slot.agent_id)
 
     @app.get("/ow/{agent_id}/{subpath:path}")
     async def ow_agent_subpath(
-        agent_id: str,
         subpath: str,
         request: Request,
-        authorization: str | None = Header(default=None),
+        slot: _AgentSlot = chat_slot,
     ) -> Response:
-        _check_auth(authorization, required_capability="chat", agent_id=agent_id)
-        slot = _resolve_slot(agent_id)
         if subpath == "api/interaction-quantification":
-            tz_name = os.environ.get("MR_USER_TZ", "Asia/Shanghai")
-
-            def _compute_ow_quant() -> dict[str, Any]:
-                baseline = load_interaction_baseline(slot.storage_dir)
-                return build_interaction_quantification_payload(
-                    slot.fact_backend,
-                    scope_id=slot.agent_id,
-                    now=datetime.now(UTC),
-                    window_days=7,
-                    historical_baseline=baseline,
-                    timezone_name=tz_name,
-                )
-
-            return JSONResponse(slot.run(_compute_ow_quant))
+            return JSONResponse(_compute_slot_quantification(slot, window_days=7))
         return await _forward_to_ow_app(slot.ow_app, request, subpath, slot.agent_id)
 
     return app
