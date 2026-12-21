@@ -82,10 +82,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev]"
-      - name: Install paired current MR-Mem core (v0.4.6 @ 24ad766)
+      - name: Install paired current MR-Mem core (v0.4.6 @ bfa4a35)
         run: >-
           python -m pip install
-          "mr-mem[aml,lce] @ git+https://github.com/Jasonatafricanow/MR-Mem.git@24ad766b112fa4ccbee03f3f31cd89e14a9d0ba2"
+          "mr-mem[aml,lce] @ git+https://github.com/Jasonatafricanow/MR-Mem.git@bfa4a35db6bfb700b768e7c29f999f0292d27f29"
       - name: Verify core contract, native delivery, and TrueSpan v4.3 E2E without external models
         run: >-
           python -m pytest tests/host/test_mr_mem_core.py
