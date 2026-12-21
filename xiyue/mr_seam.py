@@ -174,7 +174,7 @@ def _load_production_composition() -> dict[str, object]:
         FixedSalienceThresholdConfig,
         SalienceThresholdPolicy,
     )
-    repo_root = str(Path(_MR_SRC).parent)
+    repo_root = str(Path(_MR_SRC).resolve().parent)
     if repo_root not in sys.path:
         sys.path.append(repo_root)
     from certification.validation.contracts import (
