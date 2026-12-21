@@ -26,10 +26,8 @@ Hard rules (per OW-UI-1-R1 spec):
 
 from __future__ import annotations
 
-from typing import Iterable, Optional
 
 from mind_runtime.contracts.emotional_transition import EmotionalTransitionResult
-from mind_runtime.contracts.scope import Scope
 from mind_runtime.facts.persistence import FactBackend
 from mind_runtime.state.persistence import (
     CommitMarkerStore,
@@ -43,7 +41,6 @@ from observation_window.web import LiveTraceCache
 from observation_window.web.sources import (
     CacheTurnProvider,
     OWDashboardDataSources,
-    TurnProvider,
 )
 
 

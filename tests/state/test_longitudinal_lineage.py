@@ -24,9 +24,7 @@ NOT:
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Protocol
 
 import pytest
 
@@ -34,7 +32,6 @@ from mind_runtime.contracts import (
     AffectiveDimensionProfile,
     AppraisalPath,
     AppraisalRouteDecision,
-    RuntimeState,
     Scope,
     ScopeDomain,
     SemanticAppraisal,
@@ -43,13 +40,12 @@ from mind_runtime.contracts import (
     Situation,
     SyncFields,
 )
-from mind_runtime.dynamics.engine import DynamicsEngine, Impulse
+from mind_runtime.dynamics.engine import DynamicsEngine
 from mind_runtime.dynamics.persona import PersonaProfile
 from mind_runtime.dynamics.ports import EngineEmotionalTransitionPort
 from mind_runtime.emotional_transition.effects import EventEffectRule, EffectMapper
 from mind_runtime.emotional_transition.semantic import SemanticRouter
 from mind_runtime.homeostasis.contracts import (
-    HomeostasisDecision,
     HomeostasisDisposition,
 )
 from mind_runtime.homeostasis.policy import (

@@ -13,7 +13,6 @@ T10 host-adapter level: commit failure releases the admission (no deadlock)
 from __future__ import annotations
 
 import threading
-from dataclasses import replace
 from typing import Any
 
 import pytest

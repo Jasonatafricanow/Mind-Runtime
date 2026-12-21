@@ -15,14 +15,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import logging
-import os
 from pathlib import Path
-import re
 import sqlite3
 from typing import Any
 import uuid
 
-from mind_runtime.contracts.telemetry import TelemetrySinkProtocol, TelemetryStage
+from mind_runtime.contracts.telemetry import TelemetrySinkProtocol
 
 _logger = logging.getLogger("observation_window.transient_trace_journal")
 

@@ -15,8 +15,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from unittest.mock import patch
-from datetime import datetime, timezone, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -24,9 +22,6 @@ from fastapi.testclient import TestClient
 from observation_window.live_runtime_trace import (
     LiveRuntimeTraceCollector,
     LiveRuntimeTraceReport,
-    PersistedSlowState,
-    RuntimeHeader,
-    TraceStage,
     format_report_as_text,
 )
 from observation_window.web.runtime import build_ow_app_from_db_dir
@@ -420,7 +415,7 @@ def test_ingress_strip_host_system_note_preserves_user_text():
     if xiyue_dir not in sys.path:
         sys.path.insert(0, xiyue_dir)
     try:
-        import mr_seam
+        pass
     except Exception as exc:
         pytest.skip(f"mr_seam not importable: {exc}")
 

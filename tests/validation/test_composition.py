@@ -28,7 +28,6 @@ from mind_runtime.pipeline.orchestrator import TurnOrchestrator
 from mind_runtime.state.persistence import SqliteStateBackend
 from mind_runtime.homeostasis.contracts import (
     CandidateStateDelta,
-    HomeostasisDecision,
     HomeostasisDisposition,
 )
 from mind_runtime.homeostasis.policy import (

@@ -17,12 +17,11 @@ Covers dispatch §17:
 from __future__ import annotations
 
 import sqlite3
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from mind_runtime.facts import FactIngestService, SqliteFactBackend
+from mind_runtime.facts import SqliteFactBackend
 from mind_runtime.shadow.legacy_import import build_evidence, import_legacy_events
 from mind_runtime.shadow.legacy_reader import LegacyD11Reader
 from mind_runtime.shadow.legacy_dto import LegacyEventRecord, LegacySourceRef

@@ -7,7 +7,6 @@ import subprocess
 from pathlib import Path
 from urllib.parse import parse_qs
 
-import pytest
 
 
 _REPO_ROOT = Path(__file__).parents[2]

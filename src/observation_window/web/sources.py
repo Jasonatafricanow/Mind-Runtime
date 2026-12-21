@@ -15,10 +15,9 @@ the Web API crashes, MR still runs.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, Protocol, Optional
+from typing import Protocol, Optional
 
 from observation_window.causal_contracts import (
-    CausalChainLink,
     ObservedTurnSnapshot,
     ResolvedCausalChain,
 )

@@ -31,7 +31,6 @@ What is tested:
 
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
@@ -41,12 +40,10 @@ from mind_runtime.contracts import (
     AppraisalPath,
     AppraisalRouteDecision,
     HistoricalContextBundle,
-    RuntimeState,
     Scope,
     ScopeDomain,
     SemanticEventCandidate,
     SemanticRoutingResult,
-    Situation,
     StateDefinition,
     StateDomain,
     StateValueType,

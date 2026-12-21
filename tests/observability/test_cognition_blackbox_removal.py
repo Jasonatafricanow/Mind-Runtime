@@ -47,12 +47,7 @@ from mind_runtime.contracts import (
     Situation,
     SyncFields,
 )
-from mind_runtime.contracts.appraisal import (
-    AppraisalPath,
-    AppraisalRouteDecision,
-    SemanticRoutingResult,
-)
-from mind_runtime.contracts.telemetry import TelemetrySinkProtocol, TelemetryStage
+from mind_runtime.contracts.telemetry import TelemetryStage
 from mind_runtime.dynamics.engine import DynamicsEngine
 from mind_runtime.dynamics.persona import PersonaProfile
 from mind_runtime.dynamics.ports import EngineEmotionalTransitionPort

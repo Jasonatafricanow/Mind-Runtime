@@ -64,7 +64,6 @@ from mind_runtime.state.definitions import StateDefinitionRegistry
 from mind_runtime.state.ids import canonical_state_id
 from mind_runtime.state.longitudinal import register_longitudinal_definition
 from mind_runtime.state.persistence import (
-    CommitMarkerStore,
     SqliteCommitMarkerStore,
     SqliteStateBackend,
 )

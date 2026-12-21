@@ -7,15 +7,11 @@ No write methods on the backends are called. No runtime command
 construction. No state mutation.
 """
 
-from datetime import datetime
-from typing import Annotated, Literal
+from typing import Literal
 
-from mind_runtime.contracts.state import RuntimeState, StateDefinition
-from mind_runtime.contracts.transition import StateTransition
-from mind_runtime.contracts.evidence import Evidence
+from mind_runtime.contracts.state import StateDefinition
 from mind_runtime.contracts.scope import Scope
 from mind_runtime.state.lifecycle import (
-    StateLifecycle,
     CURRENT_LIKE_LIFECYCLES,
     TERMINAL_LIFECYCLES,
     _coerce,
@@ -30,9 +26,6 @@ from observation_window.contracts import (
     ObservedEvidenceRef,
     ObservedObservationRow,
     ObservedInteractionRow,
-    ProvenanceNode,
-    ProvenanceEdge,
-    ProvenanceGraph,
     EvidenceSourceKind,
     ObservedLifecycleStatus,
     # Identifiers

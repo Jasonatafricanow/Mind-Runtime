@@ -34,11 +34,10 @@ from mind_runtime.contracts.common import (
     require_aware_utc,
     require_non_empty,
 )
-from mind_runtime.contracts.scope import Scope, ScopeDomain
+from mind_runtime.contracts.scope import Scope
 
 if TYPE_CHECKING:
-    from mind_runtime.facts.ports import FactAdmissionPort, FactAdmissionResult
-    from mind_runtime.contracts.observation import Observation
+    pass
 
 
 class PendingStatus(StrEnum):
