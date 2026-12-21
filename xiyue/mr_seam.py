@@ -37,8 +37,7 @@ _active_gateway_epoch: tuple[str, int, str] | None = None
 
 
 def _env_enabled(name: str) -> bool:
-    raw = os.environ.get(name)
-    return raw is not None and raw.strip().lower() in {"1", "true", "yes", "on"}
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def body_semantic_ir_enabled() -> bool:
@@ -176,18 +175,16 @@ def _load_production_composition() -> dict[str, object]:
         SalienceThresholdPolicy,
     )
     repo_root = str(Path(_MR_SRC).parent)
-    sys.path[:] = list(dict.fromkeys((repo_root, *sys.path)))
+    if repo_root not in sys.path:
+        sys.path.append(repo_root)
     from certification.validation.contracts import (
         decode_runtime_manifest,
         load_runtime_config_manifest,
     )
 
-    config_path = os.environ.get("MR_RUNTIME_CONFIG")
-    if not config_path:
-        # Repo-located certified manifest (the closed production runtime config).
-        config_path = str(
-            Path(_MR_SRC).parent / "certification" / "d11s" / "inputs" / "runtime-config.json"
-        )
+    config_path = os.environ.get("MR_RUNTIME_CONFIG") or str(
+        Path(_MR_SRC).parent / "certification" / "d11s" / "inputs" / "runtime-config.json"
+    )
     decoded = decode_runtime_manifest(load_runtime_config_manifest(Path(config_path)))
 
     # ADR-0034 Body-owned online semantics: when MR_BODY_SEMANTIC_IR_ENABLED=true,

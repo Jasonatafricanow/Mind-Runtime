@@ -60,6 +60,7 @@ known-first-party = ["certification"]
 
 [tool.mypy]
 python_version = "3.12"
+mypy_path = ["src"]
 files = ["src", "tests", "certification"]
 strict = true
 warn_unused_configs = true

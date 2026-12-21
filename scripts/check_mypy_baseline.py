@@ -3,8 +3,9 @@
 The baseline is debt accounting, not a claim that the repository is type-clean.
 Existing (path, error-code) counts may shrink; new pairs or increases fail CI.
 
-The baseline was generated from the two shipped source packages. Run mypy from
-`src/` so each file has one stable module identity (for example
+The baseline covers the shipped source packages plus the repo-root
+`certification` harness. Run mypy from the repository root with `MYPYPATH=src`
+so each file has one stable module identity (for example
 `observation_window.foo`, never both that and `src.observation_window.foo`).
 """
 

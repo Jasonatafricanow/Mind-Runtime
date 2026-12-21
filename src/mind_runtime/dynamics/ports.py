@@ -9,6 +9,7 @@ Seam B (R3-frozen): contribution-aware, inside the single combined
 Dynamics call. The Gate is invoked once per contribution per turn.
 """
 
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, cast
@@ -44,6 +45,7 @@ from mind_runtime.homeostasis.contracts import (
     HomeostasisGate,
 )
 from mind_runtime.contracts.telemetry import (
+    TelemetryAttachable,
     TelemetrySinkProtocol,
     TelemetryStage,
     emit_telemetry,
@@ -143,7 +145,8 @@ class EngineEmotionalTransitionPort:
     def attach_telemetry_sink(self, sink: TelemetrySinkProtocol) -> None:
         if self._telemetry_sink is None:
             self._telemetry_sink = sink
-        self._semantic_router.attach_telemetry_sink(sink)
+        if isinstance(self._semantic_router, TelemetryAttachable):
+            self._semantic_router.attach_telemetry_sink(sink)
 
     def transition(self, transition_input: EmotionalTransitionInput) -> EmotionalTransitionResult:
         return self.transition_with_gate(transition_input).transition_result
@@ -210,39 +213,40 @@ class EngineEmotionalTransitionPort:
             raise
 
         if self._telemetry_sink is not None:
-            if routing.candidates:
-                for candidate in routing.candidates:
+            with suppress(Exception):
+                if routing.candidates:
+                    for candidate in routing.candidates:
+                        emit_telemetry(
+                            self._telemetry_sink,
+                            interaction_id=transition_input.interaction_id,
+                            stage=TelemetryStage.SEMANTIC_CANDIDATE,
+                            status="PROPOSED",
+                            occurred_at=transition_input.clock,
+                            payload={
+                                "candidate_id": candidate.candidate_id,
+                                "event_kind": getattr(
+                                    candidate, "event_kind", getattr(candidate, "kind", None)
+                                ),
+                                "confidence": candidate.confidence,
+                                "summary": getattr(
+                                    candidate, "summary", getattr(candidate, "kind", None)
+                                ),
+                                "evidence_refs": list(candidate.evidence_refs),
+                            },
+                            source_refs=candidate.evidence_refs,
+                        )
+                elif routing.abstention_reasons:
                     emit_telemetry(
                         self._telemetry_sink,
                         interaction_id=transition_input.interaction_id,
-                        stage=TelemetryStage.SEMANTIC_CANDIDATE,
-                        status="PROPOSED",
+                        stage=TelemetryStage.SEMANTIC_ABSTAIN,
+                        status="ABSTAINED",
                         occurred_at=transition_input.clock,
                         payload={
-                            "candidate_id": candidate.candidate_id,
-                            "event_kind": getattr(
-                                candidate, "event_kind", getattr(candidate, "kind", None)
-                            ),
-                            "confidence": candidate.confidence,
-                            "summary": getattr(
-                                candidate, "summary", getattr(candidate, "kind", None)
-                            ),
-                            "evidence_refs": list(candidate.evidence_refs),
+                            "abstention_reasons": list(routing.abstention_reasons),
+                            "route": getattr(routing.route, "value", str(routing.route)),
                         },
-                        source_refs=candidate.evidence_refs,
                     )
-            elif routing.abstention_reasons:
-                emit_telemetry(
-                    self._telemetry_sink,
-                    interaction_id=transition_input.interaction_id,
-                    stage=TelemetryStage.SEMANTIC_ABSTAIN,
-                    status="ABSTAINED",
-                    occurred_at=transition_input.clock,
-                    payload={
-                        "abstention_reasons": list(routing.abstention_reasons),
-                        "route": getattr(routing.route, "value", str(routing.route)),
-                    },
-                )
 
         # ADR-0019-R4 APPRAISAL-2: Producer sits after SemanticRouter.route()
         # and before EffectMapper.map(). Populate appraisals_by_candidate_id.
@@ -305,28 +309,6 @@ class EngineEmotionalTransitionPort:
                         projection_refs.append(projection.projection_id)
                         materialized_projections.append(projection)
                         mapped_parts.append(mapping_from_projection(projection))
-                    emit_telemetry(
-                        self._telemetry_sink,
-                        interaction_id=transition_input.interaction_id,
-                        stage=TelemetryStage.APPRAISAL,
-                        status="ACCEPTED",
-                        occurred_at=transition_input.clock,
-                        payload={
-                            "candidate_id": candidate.candidate_id,
-                            "appraisal_id": getattr(assembled_appraisal, "appraisal_id", None),
-                            "meanings": list(getattr(assembled_appraisal, "meanings", ())),
-                            "valence": getattr(assembled_appraisal, "valence", None),
-                            "salience": getattr(assembled_appraisal, "salience", None),
-                            "confidence": getattr(assembled_appraisal, "confidence", None),
-                            "appraisal_confidence": getattr(
-                                assembled_appraisal, "confidence", None
-                            ),
-                            "relationship_relevance": getattr(
-                                assembled_appraisal, "relationship_relevance", None
-                            ),
-                        },
-                        source_refs=tuple(getattr(assembled_appraisal, "evidence_refs", ())),
-                    )
                 except Exception as app_exc:
                     emit_telemetry(
                         self._telemetry_sink,
@@ -341,6 +323,32 @@ class EngineEmotionalTransitionPort:
                         source_refs=candidate.evidence_refs,
                     )
                     raise
+                if self._telemetry_sink is not None:
+                    with suppress(Exception):
+                        emit_telemetry(
+                            self._telemetry_sink,
+                            interaction_id=transition_input.interaction_id,
+                            stage=TelemetryStage.APPRAISAL,
+                            status="ACCEPTED",
+                            occurred_at=transition_input.clock,
+                            payload={
+                                "candidate_id": candidate.candidate_id,
+                                "appraisal_id": getattr(
+                                    assembled_appraisal, "appraisal_id", None
+                                ),
+                                "meanings": list(getattr(assembled_appraisal, "meanings", ())),
+                                "valence": getattr(assembled_appraisal, "valence", None),
+                                "salience": getattr(assembled_appraisal, "salience", None),
+                                "confidence": getattr(assembled_appraisal, "confidence", None),
+                                "appraisal_confidence": getattr(
+                                    assembled_appraisal, "confidence", None
+                                ),
+                                "relationship_relevance": getattr(
+                                    assembled_appraisal, "relationship_relevance", None
+                                ),
+                            },
+                            source_refs=tuple(getattr(assembled_appraisal, "evidence_refs", ())),
+                        )
             routing = SemanticRoutingResult(
                 route=routing.route,
                 candidates=routing.candidates,
@@ -382,30 +390,31 @@ class EngineEmotionalTransitionPort:
                 routing=routing,
                 history=transition_input.history_context,
             )
-        if mapped.impulses:
-            emit_telemetry(
-                self._telemetry_sink,
-                interaction_id=transition_input.interaction_id,
-                stage=TelemetryStage.IMPULSE,
-                status="EXECUTED",
-                occurred_at=transition_input.clock,
-                payload={
-                    "impulses": [
-                        {
-                            "dimension": imp.dimension,
-                            "amount": imp.amount,
-                            "source_ref": imp.source_ref,
-                            "rule_id": getattr(imp, "rule_id", None),
-                        }
-                        for imp in mapped.impulses
-                    ],
-                    "rule_ids": [
-                        getattr(imp, "rule_id", None)
-                        for imp in mapped.impulses
-                        if getattr(imp, "rule_id", None) is not None
-                    ],
-                },
-            )
+        if self._telemetry_sink is not None and mapped.impulses:
+            with suppress(Exception):
+                emit_telemetry(
+                    self._telemetry_sink,
+                    interaction_id=transition_input.interaction_id,
+                    stage=TelemetryStage.IMPULSE,
+                    status="EXECUTED",
+                    occurred_at=transition_input.clock,
+                    payload={
+                        "impulses": [
+                            {
+                                "dimension": imp.dimension,
+                                "amount": imp.amount,
+                                "source_ref": imp.source_ref,
+                                "rule_id": getattr(imp, "rule_id", None),
+                            }
+                            for imp in mapped.impulses
+                        ],
+                        "rule_ids": [
+                            getattr(imp, "rule_id", None)
+                            for imp in mapped.impulses
+                            if getattr(imp, "rule_id", None) is not None
+                        ],
+                    },
+                )
         result = self._engine.step(
             current={
                 state.dimension: float(cast(float, state.value))
@@ -588,196 +597,197 @@ class EngineEmotionalTransitionPort:
 
         # Emit human-explainable affect computation breakdown
         if self._telemetry_sink is not None:
-            breakdowns: list[dict[str, Any]] = []
-            proposed_dict = dict(result.proposed)
-            for profile in persona.dimensions:
-                dim = profile.dimension
-                before_state = current_by_dimension.get(dim)
-                before_val = (
-                    float(cast(float, before_state.value))
-                    if before_state is not None
-                    else profile.initial_value
-                )
-                after_val = proposed_dict.get(dim, before_val)
-                final_delta = after_val - before_val
-
-                # 1. Recovery (from DynamicsEngine.step execution contributions)
-                rec_contribs = [
-                    c
-                    for c in result.contributions
-                    if c.dimension == dim and c.source == "recovery"
-                ]
-                rec_amount = sum(c.amount for c in rec_contribs) if rec_contribs else 0.0
-                rec_status = (
-                    "present" if abs(rec_amount) > 1e-9 else "actual_zero"
-                )
-
-                # 2. Impulse & rule (from DynamicsEngine.step execution contributions)
-                cand = (
-                    routing.candidates[0]
-                    if (
-                        routing.candidates
-                        and not routing.abstention_reasons
-                        and not mapped.abstention_reasons
+            with suppress(Exception):
+                breakdowns: list[dict[str, Any]] = []
+                proposed_dict = dict(result.proposed)
+                for profile in persona.dimensions:
+                    dim = profile.dimension
+                    before_state = current_by_dimension.get(dim)
+                    before_val = (
+                        float(cast(float, before_state.value))
+                        if before_state is not None
+                        else profile.initial_value
                     )
-                    else None
-                )
-                sem_status = "present" if cand else "not_applicable"
-                imp_contribs = [
-                    c
-                    for c in result.contributions
-                    if c.dimension == dim and c.source.startswith("impulse:")
-                ]
-                if imp_contribs:
-                    scaled_impulse = sum(c.amount for c in imp_contribs)
-                    imp_status = "present"
-                    rule = (
-                        self._effects._rules.get(cand.kind)
-                        if (cand and hasattr(self._effects, "_rules"))
+                    after_val = proposed_dict.get(dim, before_val)
+                    final_delta = after_val - before_val
+
+                    # 1. Recovery (from DynamicsEngine.step execution contributions)
+                    rec_contribs = [
+                        c
+                        for c in result.contributions
+                        if c.dimension == dim and c.source == "recovery"
+                    ]
+                    rec_amount = sum(c.amount for c in rec_contribs) if rec_contribs else 0.0
+                    rec_status = (
+                        "present" if abs(rec_amount) > 1e-9 else "actual_zero"
+                    )
+
+                    # 2. Impulse & rule (from DynamicsEngine.step execution contributions)
+                    cand = (
+                        routing.candidates[0]
+                        if (
+                            routing.candidates
+                            and not routing.abstention_reasons
+                            and not mapped.abstention_reasons
+                        )
                         else None
                     )
-                    base_amount = rule.base_amount if (rule is not None and rule.dimension == dim) else None
-                    rule_id = getattr(rule, "rule_id", None) if rule is not None else None
-                    rule_status = "present" if (rule_id or base_amount is not None) else "not_applicable"
-                    formula = (
-                        f"{base_amount} × {cand.confidence:.2f} × {profile.sensitivity:.2f} = {scaled_impulse:+.4f}"
-                        if (base_amount is not None and cand)
-                        else f"{scaled_impulse:+.4f}"
-                    )
-                else:
-                    scaled_impulse = 0.0
-                    imp_status = "not_applicable"
-                    rule_status = "not_applicable"
-                    formula = None
-                    rule_id = None
-                    base_amount = None
-
-                # 3. Coupling
-                coup_contribs = [
-                    c
-                    for c in result.contributions
-                    if c.dimension == dim and c.source.startswith("coupling:")
-                ]
-                if coup_contribs:
-                    coup_amount = sum(c.amount for c in coup_contribs)
-                    coup_sources = [
-                        f"{c.source} ({c.amount:+.4f})"
-                        for c in coup_contribs
+                    sem_status = "present" if cand else "not_applicable"
+                    imp_contribs = [
+                        c
+                        for c in result.contributions
+                        if c.dimension == dim and c.source.startswith("impulse:")
                     ]
-                    coup_status = (
-                        "present" if abs(coup_amount) > 1e-9 else "actual_zero"
-                    )
-                else:
-                    coup_amount = 0.0
-                    coup_sources = []
-                    coup_status = "not_applicable"
+                    if imp_contribs:
+                        scaled_impulse = sum(c.amount for c in imp_contribs)
+                        imp_status = "present"
+                        rule = (
+                            self._effects._rules.get(cand.kind)
+                            if (cand and hasattr(self._effects, "_rules"))
+                            else None
+                        )
+                        base_amount = rule.base_amount if (rule is not None and rule.dimension == dim) else None
+                        rule_id = getattr(rule, "rule_id", None) if rule is not None else None
+                        rule_status = "present" if (rule_id or base_amount is not None) else "not_applicable"
+                        formula = (
+                            f"{base_amount} × {cand.confidence:.2f} × {profile.sensitivity:.2f} = {scaled_impulse:+.4f}"
+                            if (base_amount is not None and cand)
+                            else f"{scaled_impulse:+.4f}"
+                        )
+                    else:
+                        scaled_impulse = 0.0
+                        imp_status = "not_applicable"
+                        rule_status = "not_applicable"
+                        formula = None
+                        rule_id = None
+                        base_amount = None
 
-                # 4. Homeostasis
-                dim_decisions = [
-                    d
-                    for d in slow_decisions
-                    if getattr(d, "target_dimension", None) == dim
-                ]
-                if dim_decisions:
-                    d = dim_decisions[0]
-                    homeo_status = "present"
-                    homeo_disp = getattr(
-                        d.disposition, "value", str(d.disposition)
-                    )
-                    homeo_reason = getattr(d, "reason", None)
-                else:
-                    homeo_status = "not_applicable"
-                    homeo_disp = "PASSTHROUGH"
-                    homeo_reason = (
-                        "immediate affect dimensions bypass slow homeostasis gate"
+                    # 3. Coupling
+                    coup_contribs = [
+                        c
+                        for c in result.contributions
+                        if c.dimension == dim and c.source.startswith("coupling:")
+                    ]
+                    if coup_contribs:
+                        coup_amount = sum(c.amount for c in coup_contribs)
+                        coup_sources = [
+                            f"{c.source} ({c.amount:+.4f})"
+                            for c in coup_contribs
+                        ]
+                        coup_status = (
+                            "present" if abs(coup_amount) > 1e-9 else "actual_zero"
+                        )
+                    else:
+                        coup_amount = 0.0
+                        coup_sources = []
+                        coup_status = "not_applicable"
+
+                    # 4. Homeostasis
+                    dim_decisions = [
+                        d
+                        for d in slow_decisions
+                        if getattr(d, "target_dimension", None) == dim
+                    ]
+                    if dim_decisions:
+                        d = dim_decisions[0]
+                        homeo_status = "present"
+                        homeo_disp = getattr(
+                            d.disposition, "value", str(d.disposition)
+                        )
+                        homeo_reason = getattr(d, "reason", None)
+                    else:
+                        homeo_status = "not_applicable"
+                        homeo_disp = "PASSTHROUGH"
+                        homeo_reason = (
+                            "immediate affect dimensions bypass slow homeostasis gate"
+                        )
+
+                    breakdowns.append(
+                        {
+                            "dimension": dim,
+                            "before": {
+                                "status": "present",
+                                "value": round(before_val, 4),
+                            },
+                            "recovery": {
+                                "status": rec_status,
+                                "amount": round(rec_amount, 4),
+                                "elapsed_seconds": round(
+                                    transition_input.elapsed.total_seconds()
+                                    if isinstance(transition_input.elapsed, timedelta)
+                                    else float(transition_input.elapsed or 0.0),
+                                    2,
+                                ),
+                                "policy": self._engine._policies.get(
+                                    dim, self._engine._default_policy
+                                ).__class__.__name__,
+                            },
+                            "semantic_candidate": {
+                                "status": sem_status,
+                                "candidate_id": getattr(cand, "candidate_id", None),
+                                "kind": getattr(cand, "kind", None),
+                                "confidence": (
+                                    round(cand.confidence, 4)
+                                    if getattr(cand, "confidence", None) is not None
+                                    else None
+                                ),
+                            },
+                            "matched_rule": {
+                                "status": rule_status,
+                                "rule_id": rule_id,
+                                "base_amount": base_amount,
+                            },
+                            "persona_sensitivity": {
+                                "status": "present",
+                                "value": round(profile.sensitivity, 4),
+                            },
+                            "impulse": {
+                                "status": imp_status,
+                                "amount": (
+                                    round(scaled_impulse, 4)
+                                    if imp_status == "present"
+                                    else 0.0
+                                ),
+                                "formula": formula,
+                            },
+                            "coupling": {
+                                "status": coup_status,
+                                "amount": (
+                                    round(coup_amount, 4)
+                                    if coup_status != "not_applicable"
+                                    else 0.0
+                                ),
+                                "sources": coup_sources,
+                            },
+                            "homeostasis": {
+                                "status": homeo_status,
+                                "disposition": homeo_disp,
+                                "reason": homeo_reason,
+                            },
+                            "final_delta": round(final_delta, 4),
+                            "after": {
+                                "status": "present",
+                                "value": round(after_val, 4),
+                            },
+                        }
                     )
 
-                breakdowns.append(
-                    {
-                        "dimension": dim,
-                        "before": {
-                            "status": "present",
-                            "value": round(before_val, 4),
-                        },
-                        "recovery": {
-                            "status": rec_status,
-                            "amount": round(rec_amount, 4),
-                            "elapsed_seconds": round(
-                                transition_input.elapsed.total_seconds()
-                                if isinstance(transition_input.elapsed, timedelta)
-                                else float(transition_input.elapsed or 0.0),
-                                2,
-                            ),
-                            "policy": self._engine._policies.get(
-                                dim, self._engine._default_policy
-                            ).__class__.__name__,
-                        },
-                        "semantic_candidate": {
-                            "status": sem_status,
-                            "candidate_id": getattr(cand, "candidate_id", None),
-                            "kind": getattr(cand, "kind", None),
-                            "confidence": (
-                                round(cand.confidence, 4)
-                                if getattr(cand, "confidence", None) is not None
-                                else None
-                            ),
-                        },
-                        "matched_rule": {
-                            "status": rule_status,
-                            "rule_id": rule_id,
-                            "base_amount": base_amount,
-                        },
-                        "persona_sensitivity": {
-                            "status": "present",
-                            "value": round(profile.sensitivity, 4),
-                        },
-                        "impulse": {
-                            "status": imp_status,
-                            "amount": (
-                                round(scaled_impulse, 4)
-                                if imp_status == "present"
-                                else 0.0
-                            ),
-                            "formula": formula,
-                        },
-                        "coupling": {
-                            "status": coup_status,
-                            "amount": (
-                                round(coup_amount, 4)
-                                if coup_status != "not_applicable"
-                                else 0.0
-                            ),
-                            "sources": coup_sources,
-                        },
-                        "homeostasis": {
-                            "status": homeo_status,
-                            "disposition": homeo_disp,
-                            "reason": homeo_reason,
-                        },
-                        "final_delta": round(final_delta, 4),
-                        "after": {
-                            "status": "present",
-                            "value": round(after_val, 4),
-                        },
-                    }
+                emit_telemetry(
+                    self._telemetry_sink,
+                    interaction_id=transition_input.interaction_id,
+                    stage=TelemetryStage.AFFECT_CONTRIBUTION,
+                    status="CALCULATED",
+                    occurred_at=transition_input.clock,
+                    payload={
+                        "dimensions": breakdowns,
+                        "elapsed_seconds": (
+                            transition_input.elapsed.total_seconds()
+                            if isinstance(transition_input.elapsed, timedelta)
+                            else float(transition_input.elapsed or 0.0)
+                        ),
+                    },
+                    source_refs=evidence_refs,
                 )
-
-            emit_telemetry(
-                self._telemetry_sink,
-                interaction_id=transition_input.interaction_id,
-                stage=TelemetryStage.AFFECT_CONTRIBUTION,
-                status="CALCULATED",
-                occurred_at=transition_input.clock,
-                payload={
-                    "dimensions": breakdowns,
-                    "elapsed_seconds": (
-                        transition_input.elapsed.total_seconds()
-                        if isinstance(transition_input.elapsed, timedelta)
-                        else float(transition_input.elapsed or 0.0)
-                    ),
-                },
-                source_refs=evidence_refs,
-            )
 
         return EmotionalTransitionOutcome(
             transition_result=EmotionalTransitionResult(
@@ -890,42 +900,43 @@ class EngineEmotionalTransitionPort:
 
         decisions_tuple = tuple(decisions)
         if self._telemetry_sink is not None and decisions_tuple:
-            for d in decisions_tuple:
-                disp = getattr(d.decision, "value", str(d.decision))
-                emit_telemetry(
-                    self._telemetry_sink,
-                    interaction_id=transition_input.interaction_id,
-                    stage=TelemetryStage.HOMEOSTASIS,
-                    status="EXECUTED",
-                    occurred_at=transition_input.clock,
-                    payload={
-                        "decision_id": d.decision_id,
-                        "target_dimension": d.candidate.target_dimension,
-                        "proposed_value": d.candidate.proposed_value,
-                        "prior_value": d.prior_value,
-                        "disposition": disp,
-                        "salience": d.candidate.salience,
-                        "confidence": d.candidate.confidence,
-                        "reason": d.reason,
-                    },
-                    source_refs=tuple(d.candidate.evidence_refs),
-                )
-                if disp == "slow_accept":
+            with suppress(Exception):
+                for d in decisions_tuple:
+                    disp = getattr(d.decision, "value", str(d.decision))
                     emit_telemetry(
                         self._telemetry_sink,
                         interaction_id=transition_input.interaction_id,
-                        stage=TelemetryStage.SLOW_DECISION,
-                        status="ACCEPTED",
+                        stage=TelemetryStage.HOMEOSTASIS,
+                        status="EXECUTED",
                         occurred_at=transition_input.clock,
                         payload={
                             "decision_id": d.decision_id,
                             "target_dimension": d.candidate.target_dimension,
                             "proposed_value": d.candidate.proposed_value,
+                            "prior_value": d.prior_value,
+                            "disposition": disp,
                             "salience": d.candidate.salience,
                             "confidence": d.candidate.confidence,
+                            "reason": d.reason,
                         },
                         source_refs=tuple(d.candidate.evidence_refs),
                     )
+                    if disp == "slow_accept":
+                        emit_telemetry(
+                            self._telemetry_sink,
+                            interaction_id=transition_input.interaction_id,
+                            stage=TelemetryStage.SLOW_DECISION,
+                            status="ACCEPTED",
+                            occurred_at=transition_input.clock,
+                            payload={
+                                "decision_id": d.decision_id,
+                                "target_dimension": d.candidate.target_dimension,
+                                "proposed_value": d.candidate.proposed_value,
+                                "salience": d.candidate.salience,
+                                "confidence": d.candidate.confidence,
+                            },
+                            source_refs=tuple(d.candidate.evidence_refs),
+                        )
 
         return decisions_tuple
 
