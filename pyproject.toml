@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mind-runtime"
-version = "0.3.3"
+version = "0.3.4"
 description = "External mind runtime for companion agents"
 requires-python = ">=3.12"
 dependencies = [
