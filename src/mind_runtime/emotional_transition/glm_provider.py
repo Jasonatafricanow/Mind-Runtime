@@ -21,7 +21,7 @@ import json
 import os
 import time
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 from mind_runtime.contracts import (
@@ -31,7 +31,7 @@ from mind_runtime.contracts import (
     Situation,
 )
 from mind_runtime.contracts.telemetry import TelemetrySinkProtocol, emit_llm_usage
-from mind_runtime.emotional_transition.provider import validate_egress_url
+from mind_runtime.emotional_transition.provider import _NoRedirect, validate_egress_url
 from mind_runtime.emotional_transition.semantic import (
     ProviderExecutionResult,
     SemanticCandidateProvider,
@@ -111,25 +111,46 @@ def _validated_event_payload(payload: object) -> tuple[str, float, tuple[tuple[s
     return kind, float(confidence), tuple(sorted(attributes.items()))
 
 
-class GLMSemanticProvider(SemanticCandidateProvider):
-    """Classify raw observations via the GLM API."""
+def _parse_json_reply(raw_text: str, *, provider_label: str) -> tuple[Any, str]:
+    """Strip optional markdown code fences and parse the JSON reply payload."""
+    content = raw_text.strip()
+    raw_content = content
+    if content.startswith("```"):
+        content = content.split("```", 2)[1]
+        content = content.lstrip("json").strip()
+    try:
+        return json.loads(content), raw_content
+    except json.JSONDecodeError:
+        start = content.find("{")
+        end = content.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            try:
+                return json.loads(content[start : end + 1]), raw_content
+            except json.JSONDecodeError:
+                pass
+        raise RuntimeError(f"{provider_label} returned non-JSON: {raw_content[:200]}") from None
+
+
+class _OpenAICompatSemanticProvider(SemanticCandidateProvider):
+    """Shared proposal, telemetry, and schema-validation pipeline for OpenAI-compatible vendors."""
+
+    _provider_name: str = ""
+    _requires_api_key: bool = False
 
     def __init__(
         self,
         *,
-        model: str = GLM_MODEL,
-        endpoint_url: str = GLM_URL,
-        api_key: str | None = None,
+        model: str,
         timeout_s: float = 60.0,
         max_tokens: int = 320,
         telemetry_sink: TelemetrySinkProtocol | None = None,
+        api_key: str = "",
     ) -> None:
         self._model = model
-        self._endpoint_url = endpoint_url
-        self._api_key = api_key or os.environ.get("GLM_API_KEY", "")
         self._timeout_s = timeout_s
         self._max_tokens = max_tokens
         self._telemetry_sink = telemetry_sink
+        self._api_key = api_key
 
     def propose(
         self,
@@ -148,6 +169,14 @@ class GLMSemanticProvider(SemanticCandidateProvider):
         )
         return res.candidates
 
+    def _classify_with_usage(
+        self, messages: list[dict[str, str]]
+    ) -> tuple[Any, dict[str, Any] | None, str | None]:
+        return self._classify(messages), None, None
+
+    def _classify(self, messages: list[dict[str, str]]) -> dict[str, Any]:
+        raise NotImplementedError
+
     def propose_with_telemetry(
         self,
         *,
@@ -159,16 +188,16 @@ class GLMSemanticProvider(SemanticCandidateProvider):
         if not observations:
             return ProviderExecutionResult(
                 candidates=(),
-                provider_name="glm",
+                provider_name=self._provider_name,
                 model=self._model,
                 latency_ms=0.0,
                 success=True,
                 explicit_abstain=False,
             )
-        if not self._api_key:
+        if self._requires_api_key and not self._api_key:
             return ProviderExecutionResult(
                 candidates=(),
-                provider_name="glm",
+                provider_name=self._provider_name,
                 model=self._model,
                 latency_ms=0.0,
                 success=False,
@@ -200,7 +229,7 @@ class GLMSemanticProvider(SemanticCandidateProvider):
         error_msg: str | None = None
         usage_info: dict[str, Any] | None = None
         raw_content: str | None = None
-        payload: dict[str, Any] = {}
+        payload: Any = {}
 
         try:
             payload, usage_info, raw_content = self._classify_with_usage(messages)
@@ -226,7 +255,7 @@ class GLMSemanticProvider(SemanticCandidateProvider):
             sink,
             interaction_id=interaction_id,
             stage="SEMANTIC_APPRAISAL",
-            provider="glm",
+            provider=self._provider_name,
             model=self._model,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
@@ -242,7 +271,7 @@ class GLMSemanticProvider(SemanticCandidateProvider):
         if not success:
             return ProviderExecutionResult(
                 candidates=(),
-                provider_name="glm",
+                provider_name=self._provider_name,
                 model=self._model,
                 latency_ms=latency_ms,
                 success=False,
@@ -254,7 +283,7 @@ class GLMSemanticProvider(SemanticCandidateProvider):
         except ValueError:
             return ProviderExecutionResult(
                 candidates=(),
-                provider_name="glm",
+                provider_name=self._provider_name,
                 model=self._model,
                 latency_ms=latency_ms,
                 success=True,
@@ -265,7 +294,7 @@ class GLMSemanticProvider(SemanticCandidateProvider):
         if kind in {"abstain", "none"}:
             return ProviderExecutionResult(
                 candidates=(),
-                provider_name="glm",
+                provider_name=self._provider_name,
                 model=self._model,
                 latency_ms=latency_ms,
                 success=True,
@@ -274,7 +303,7 @@ class GLMSemanticProvider(SemanticCandidateProvider):
             )
 
         cand = SemanticEventCandidate(
-            candidate_id=f"glm-{obs.id}",
+            candidate_id=f"{self._provider_name}-{obs.id}",
             scope=scope,
             origin_runtime_id=obs.origin_runtime_id,
             kind=kind,
@@ -284,7 +313,7 @@ class GLMSemanticProvider(SemanticCandidateProvider):
         )
         return ProviderExecutionResult(
             candidates=(cand,),
-            provider_name="glm",
+            provider_name=self._provider_name,
             model=self._model,
             latency_ms=latency_ms,
             success=True,
@@ -292,9 +321,35 @@ class GLMSemanticProvider(SemanticCandidateProvider):
             raw_output=raw_content,
         )
 
+
+class GLMSemanticProvider(_OpenAICompatSemanticProvider):
+    """Classify raw observations via the GLM API."""
+
+    _provider_name = "glm"
+    _requires_api_key = True
+
+    def __init__(
+        self,
+        *,
+        model: str = GLM_MODEL,
+        endpoint_url: str = GLM_URL,
+        api_key: str | None = None,
+        timeout_s: float = 60.0,
+        max_tokens: int = 320,
+        telemetry_sink: TelemetrySinkProtocol | None = None,
+    ) -> None:
+        super().__init__(
+            model=model,
+            timeout_s=timeout_s,
+            max_tokens=max_tokens,
+            telemetry_sink=telemetry_sink,
+            api_key=api_key or os.environ.get("GLM_API_KEY", ""),
+        )
+        self._endpoint_url = endpoint_url
+
     def _classify_with_usage(
         self, messages: list[dict[str, str]]
-    ) -> tuple[dict[str, Any], dict[str, Any] | None, str]:
+    ) -> tuple[Any, dict[str, Any] | None, str]:
         body = {
             "model": self._model,
             "messages": messages,
@@ -317,35 +372,14 @@ class GLMSemanticProvider(SemanticCandidateProvider):
             },
         )
 
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
-                return None
-
-        no_redirect_opener = urllib.request.build_opener(NoRedirect())
+        no_redirect_opener = urllib.request.build_opener(_NoRedirect())
         with no_redirect_opener.open(req, timeout=self._timeout_s) as resp:
             j = json.loads(resp.read().decode())
         usage = j.get("usage")
         msg = j.get("choices", [{}])[0].get("message", {})
-        content = msg.get("content", "") or ""
-        content = content.strip()
-        raw_content = content
-        if content.startswith("```"):
-            content = content.split("```", 2)[1]
-            content = content.lstrip("json").strip()
-        try:
-            parsed = json.loads(content)
-            return parsed, usage, raw_content
-        except json.JSONDecodeError:
-            start = content.find("{")
-            end = content.rfind("}")
-            if start != -1 and end != -1 and end > start:
-                try:
-                    parsed = json.loads(content[start : end + 1])
-                    return parsed, usage, raw_content
-                except json.JSONDecodeError:
-                    pass
-            raise RuntimeError(f"GLM returned non-JSON: {raw_content[:200]}") from None
+        parsed, raw_content = _parse_json_reply(msg.get("content", "") or "", provider_label="GLM")
+        return parsed, usage, raw_content
 
     def _classify(self, messages: list[dict[str, str]]) -> dict[str, Any]:
         parsed, _, _ = self._classify_with_usage(messages)
-        return parsed
+        return cast(dict[str, Any], parsed)

@@ -3,8 +3,6 @@
     "src/mind_runtime/dynamics/ports.py|attr-defined": 5,
     "src/mind_runtime/dynamics/ports.py|no-untyped-def": 1,
     "src/mind_runtime/dynamics/ports.py|union-attr": 2,
-    "src/mind_runtime/emotional_transition/glm_provider.py|no-untyped-def": 1,
-    "src/mind_runtime/emotional_transition/zen_provider.py|no-any-return": 2,
     "src/mind_runtime/homeostasis/contracts.py|arg-type": 2,
     "src/mind_runtime/host/xiyue_adapter.py|no-untyped-def": 3,
     "src/mind_runtime/integrations/lce.py|no-any-return": 1,

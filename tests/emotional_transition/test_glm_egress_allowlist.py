@@ -60,3 +60,29 @@ def test_glm_provider_derives_allowlist_from_endpoint() -> None:
     provider = GLMSemanticProvider(endpoint_url=GLM_URL)
     allowed = provider._endpoint_url  # operator-configured endpoint is the trust boundary
     assert "open.bigmodel.cn" in allowed
+
+
+def test_zen_default_url_passes_offline_without_dns_probe(monkeypatch) -> None:
+    from mind_runtime.emotional_transition.zen_provider import ZEN_URL, _validate_zen_egress
+
+    def _boom(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise OSError("offline DNS unavailable")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _boom)
+    _validate_zen_egress(ZEN_URL)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://localhost:8080/v1/chat/completions",
+        "http://opencode.ai/zen/v1/chat/completions",
+        "https://127.0.0.1/v1/chat/completions",
+    ],
+)
+def test_zen_custom_unsafe_url_rejected_via_validate_egress_url(monkeypatch, bad_url: str) -> None:
+    from mind_runtime.emotional_transition.zen_provider import _validate_zen_egress
+
+    _fake_resolver(monkeypatch, "127.0.0.1")
+    with pytest.raises(ProviderUnavailableError):
+        _validate_zen_egress(bad_url)
