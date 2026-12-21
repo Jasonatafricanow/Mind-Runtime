@@ -28,16 +28,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING
 
 from mind_runtime.contracts.common import (
     require_aware_utc,
     require_non_empty,
 )
 from mind_runtime.contracts.scope import Scope
-
-if TYPE_CHECKING:
-    pass
 
 
 class PendingStatus(StrEnum):

@@ -1,4 +1,5 @@
 """W2-F legacy/default-binding compatibility tests."""
+# ruff: noqa: F811
 
 from __future__ import annotations
 
@@ -8,6 +9,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
+from tests.host.test_ow_binding_scoped_api_w2d_v1 import (
+    multi_binding_setup,  # noqa: F401 - pytest fixture
+)
 
 from mind_runtime.binding_registry import build_binding_registry
 from mind_runtime.runtime_binding import RuntimeBinding, RuntimeEnvironment
