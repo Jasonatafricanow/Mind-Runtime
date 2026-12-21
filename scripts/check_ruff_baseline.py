@@ -20,7 +20,17 @@ FORBIDDEN_CODES = {"F821"}
 
 def _run_ruff() -> list[dict[str, object]]:
     proc = subprocess.run(
-        [sys.executable, "-m", "ruff", "check", "src", "tests", "--output-format=json"],
+        [
+            sys.executable,
+            "-m",
+            "ruff",
+            "check",
+            "src",
+            "tests",
+            "--extend-select",
+            "BLE001",
+            "--output-format=json",
+        ],
         cwd=ROOT,
         capture_output=True,
         text=True,
