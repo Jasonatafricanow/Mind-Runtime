@@ -30,7 +30,7 @@ from mind_runtime.contracts import (
     SemanticEventCandidate,
     Situation,
 )
-from mind_runtime.contracts.telemetry import TelemetrySinkProtocol
+from mind_runtime.contracts.telemetry import TelemetrySinkProtocol, emit_llm_usage
 from mind_runtime.emotional_transition.provider import validate_egress_url
 from mind_runtime.emotional_transition.semantic import (
     ProviderExecutionResult,
@@ -222,25 +222,22 @@ class GLMSemanticProvider(SemanticCandidateProvider):
             else "UNAVAILABLE"
         )
 
-        if sink is not None:
-            try:
-                sink.record_llm_usage(
-                    interaction_id=interaction_id,
-                    stage="SEMANTIC_APPRAISAL",
-                    provider="glm",
-                    model=self._model,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    total_tokens=total_tokens,
-                    usage_source=usage_source,
-                    latency_ms=round(latency_ms, 2),
-                    success=success,
-                    retry_count=0,
-                    error_message=error_msg,
-                    occurred_at=datetime.now(UTC),
-                )
-            except Exception:
-                pass
+        emit_llm_usage(
+            sink,
+            interaction_id=interaction_id,
+            stage="SEMANTIC_APPRAISAL",
+            provider="glm",
+            model=self._model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            usage_source=usage_source,
+            latency_ms=round(latency_ms, 2),
+            success=success,
+            retry_count=0,
+            error_message=error_msg,
+            occurred_at=datetime.now(UTC),
+        )
 
         if not success:
             return ProviderExecutionResult(

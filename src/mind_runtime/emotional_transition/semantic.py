@@ -15,7 +15,11 @@ from mind_runtime.contracts import (
     SemanticRoutingResult,
     Situation,
 )
-from mind_runtime.contracts.telemetry import TelemetrySinkProtocol, TelemetryStage
+from mind_runtime.contracts.telemetry import (
+    TelemetrySinkProtocol,
+    TelemetryStage,
+    emit_telemetry,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +76,10 @@ class SemanticRouter:
         self._conflict_margin = conflict_margin
         self._telemetry_sink = telemetry_sink
 
+    def attach_telemetry_sink(self, sink: TelemetrySinkProtocol) -> None:
+        if self._telemetry_sink is None:
+            self._telemetry_sink = sink
+
     def route(
         self,
         *,
@@ -95,25 +103,31 @@ class SemanticRouter:
             else datetime.now(timezone.utc)
         )
 
+        def _emit_exec(
+            status: str,
+            state: str,
+            *,
+            source_refs: tuple[str, ...] = (),
+            **fields: object,
+        ) -> None:
+            emit_telemetry(
+                sink,
+                interaction_id=interaction_id,
+                stage=TelemetryStage.SEMANTIC_EXECUTION,
+                status=status,
+                occurred_at=occ_at,
+                payload={"state": state, "execution_state": state, **fields},
+                source_refs=source_refs,
+            )
+
         if supplied_candidates:
             candidates = self._ordered(supplied_candidates)
-            if sink is not None:
-                try:
-                    sink.record(
-                        interaction_id=interaction_id,
-                        stage=TelemetryStage.SEMANTIC_EXECUTION,
-                        status="SKIPPED",
-                        occurred_at=occ_at,
-                        payload={
-                            "state": "provider_not_called",
-                            "execution_state": "provider_not_called",
-                            "reason": "supplied_semantic_candidates",
-                            "candidate_count": len(candidates),
-                        },
-                        source_refs=(),
-                    )
-                except Exception:
-                    pass
+            _emit_exec(
+                "SKIPPED",
+                "provider_not_called",
+                reason="supplied_semantic_candidates",
+                candidate_count=len(candidates),
+            )
             return self._result(
                 context=context,
                 path=AppraisalPath.TYPED_MAPPING,
@@ -130,23 +144,12 @@ class SemanticRouter:
         )
         if typed:
             candidates = self._ordered(typed)
-            if sink is not None:
-                try:
-                    sink.record(
-                        interaction_id=interaction_id,
-                        stage=TelemetryStage.SEMANTIC_EXECUTION,
-                        status="SKIPPED",
-                        occurred_at=occ_at,
-                        payload={
-                            "state": "provider_not_called",
-                            "execution_state": "provider_not_called",
-                            "reason": "trusted_typed_event",
-                            "candidate_count": len(candidates),
-                        },
-                        source_refs=(),
-                    )
-                except Exception:
-                    pass
+            _emit_exec(
+                "SKIPPED",
+                "provider_not_called",
+                reason="trusted_typed_event",
+                candidate_count=len(candidates),
+            )
             return self._result(
                 context=context,
                 path=AppraisalPath.TYPED_MAPPING,
@@ -157,23 +160,12 @@ class SemanticRouter:
             )
 
         if not observations:
-            if sink is not None:
-                try:
-                    sink.record(
-                        interaction_id=interaction_id,
-                        stage=TelemetryStage.SEMANTIC_EXECUTION,
-                        status="SKIPPED",
-                        occurred_at=occ_at,
-                        payload={
-                            "state": "provider_not_called",
-                            "execution_state": "provider_not_called",
-                            "reason": "no_observations",
-                            "candidate_count": 0,
-                        },
-                        source_refs=(),
-                    )
-                except Exception:
-                    pass
+            _emit_exec(
+                "SKIPPED",
+                "provider_not_called",
+                reason="no_observations",
+                candidate_count=0,
+            )
             return self._result(
                 context=context,
                 path=AppraisalPath.DETERMINISTIC,
@@ -184,23 +176,12 @@ class SemanticRouter:
             )
 
         if self._provider is None:
-            if sink is not None:
-                try:
-                    sink.record(
-                        interaction_id=interaction_id,
-                        stage=TelemetryStage.SEMANTIC_EXECUTION,
-                        status="SKIPPED",
-                        occurred_at=occ_at,
-                        payload={
-                            "state": "provider_not_called",
-                            "execution_state": "provider_not_called",
-                            "reason": "semantic_provider_unavailable",
-                            "candidate_count": 0,
-                        },
-                        source_refs=(),
-                    )
-                except Exception:
-                    pass
+            _emit_exec(
+                "SKIPPED",
+                "provider_not_called",
+                reason="semantic_provider_unavailable",
+                candidate_count=0,
+            )
             return self._result(
                 context=context,
                 path=AppraisalPath.LLM,
@@ -211,10 +192,9 @@ class SemanticRouter:
                 forced_abstentions=("semantic_provider_unavailable",),
             )
 
-        exec_res: ProviderExecutionResult | None = None
-        if hasattr(self._provider, "propose_with_telemetry"):
-            t0 = time.perf_counter()
-            try:
+        t0 = time.perf_counter()
+        try:
+            if hasattr(self._provider, "propose_with_telemetry"):
                 exec_res = self._provider.propose_with_telemetry(
                     observations=observations,
                     context=context,
@@ -222,185 +202,88 @@ class SemanticRouter:
                     telemetry_sink=sink,
                 )
                 raw_candidates = exec_res.candidates
-            except Exception as exc:
-                lat = (time.perf_counter() - t0) * 1000
-                p_name = getattr(self._provider, "__class__", type(self._provider)).__name__
-                p_model = getattr(self._provider, "_model", getattr(self._provider, "model", "unknown"))
-                if sink is not None:
-                    try:
-                        sink.record(
-                            interaction_id=interaction_id,
-                            stage=TelemetryStage.SEMANTIC_EXECUTION,
-                            status="ERROR",
-                            occurred_at=occ_at,
-                            payload={
-                                "state": "provider_unavailable",
-                                "execution_state": "provider_unavailable",
-                                "provider": p_name,
-                                "model": p_model,
-                                "latency_ms": round(lat, 2),
-                                "error": str(exc),
-                                "reason": str(exc),
-                            },
-                            source_refs=(),
-                        )
-                    except Exception:
-                        pass
-                raise
-        else:
-            t0 = time.perf_counter()
-            try:
-                raw_cand = self._provider.propose(
-                    observations=observations,
-                    context=context,
-                    scope=context.scope,
+            else:
+                raw_candidates = tuple(
+                    self._provider.propose(
+                        observations=observations,
+                        context=context,
+                        scope=context.scope,
+                    )
                 )
-                lat = (time.perf_counter() - t0) * 1000
-                raw_candidates = tuple(raw_cand)
                 exec_res = ProviderExecutionResult(
                     candidates=raw_candidates,
-                    provider_name=getattr(self._provider, "__class__", type(self._provider)).__name__,
+                    provider_name=type(self._provider).__name__,
                     model=getattr(self._provider, "_model", "unknown"),
-                    latency_ms=lat,
+                    latency_ms=(time.perf_counter() - t0) * 1000,
                     success=True,
                     explicit_abstain=len(raw_candidates) == 0,
                 )
-            except Exception as exc:
-                lat = (time.perf_counter() - t0) * 1000
-                p_name = getattr(self._provider, "__class__", type(self._provider)).__name__
-                p_model = getattr(self._provider, "_model", "unknown")
-                if sink is not None:
-                    try:
-                        sink.record(
-                            interaction_id=interaction_id,
-                            stage=TelemetryStage.SEMANTIC_EXECUTION,
-                            status="ERROR",
-                            occurred_at=occ_at,
-                            payload={
-                                "state": "provider_unavailable",
-                                "execution_state": "provider_unavailable",
-                                "provider": p_name,
-                                "model": p_model,
-                                "latency_ms": round(lat, 2),
-                                "error": str(exc),
-                                "reason": str(exc),
-                            },
-                            source_refs=(),
-                        )
-                    except Exception:
-                        pass
-                raise
+        except Exception as exc:
+            _emit_exec(
+                "ERROR",
+                "provider_unavailable",
+                provider=type(self._provider).__name__,
+                model=getattr(
+                    self._provider, "_model", getattr(self._provider, "model", "unknown")
+                ),
+                latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                error=str(exc),
+                reason=str(exc),
+            )
+            raise
 
         candidates = self._ordered(raw_candidates)
+        common_fields = {
+            "provider": exec_res.provider_name,
+            "model": exec_res.model,
+            "latency_ms": round(exec_res.latency_ms, 2),
+        }
 
         # Record 1 of the remaining 4 mutually exclusive states
         if not exec_res.success:
-            # State 2: provider_unavailable
-            if sink is not None:
-                try:
-                    sink.record(
-                        interaction_id=interaction_id,
-                        stage=TelemetryStage.SEMANTIC_EXECUTION,
-                        status="ERROR",
-                        occurred_at=occ_at,
-                        payload={
-                            "state": "provider_unavailable",
-                            "execution_state": "provider_unavailable",
-                            "provider": exec_res.provider_name,
-                            "model": exec_res.model,
-                            "latency_ms": round(exec_res.latency_ms, 2),
-                            "error": exec_res.error or "provider_error",
-                            "reason": exec_res.error or "provider_error",
-                        },
-                        source_refs=(),
-                    )
-                except Exception:
-                    pass
+            err = exec_res.error or "provider_error"
+            _emit_exec("ERROR", "provider_unavailable", **common_fields, error=err, reason=err)
         elif not candidates:
-            # State 3: provider_returned_no_candidates
-            if sink is not None:
-                try:
-                    sink.record(
-                        interaction_id=interaction_id,
-                        stage=TelemetryStage.SEMANTIC_EXECUTION,
-                        status="ABSTAINED",
-                        occurred_at=occ_at,
-                        payload={
-                            "state": "provider_returned_no_candidates",
-                            "execution_state": "provider_returned_no_candidates",
-                            "provider": exec_res.provider_name,
-                            "model": exec_res.model,
-                            "latency_ms": round(exec_res.latency_ms, 2),
-                            "explicit_abstain": exec_res.explicit_abstain,
-                            "error": exec_res.error,
-                        },
-                        source_refs=(),
-                    )
-                except Exception:
-                    pass
+            _emit_exec(
+                "ABSTAINED",
+                "provider_returned_no_candidates",
+                **common_fields,
+                explicit_abstain=exec_res.explicit_abstain,
+                error=exec_res.error,
+            )
         else:
             abstentions = self._candidate_abstentions(candidates)
             if abstentions:
-                # State 4: candidates_rejected_by_semantic_router
-                if sink is not None:
-                    try:
-                        sink.record(
-                            interaction_id=interaction_id,
-                            stage=TelemetryStage.SEMANTIC_EXECUTION,
-                            status="REJECTED",
-                            occurred_at=occ_at,
-                            payload={
-                                "state": "candidates_rejected_by_semantic_router",
-                                "execution_state": "candidates_rejected_by_semantic_router",
-                                "provider": exec_res.provider_name,
-                                "model": exec_res.model,
-                                "latency_ms": round(exec_res.latency_ms, 2),
-                                "reason": abstentions[0],
-                                "abstention_reasons": list(abstentions),
-                                "minimum_confidence": self._minimum_confidence,
-                                "rejected_candidates": [
-                                    {
-                                        "candidate_id": c.candidate_id,
-                                        "kind": c.kind,
-                                        "confidence": c.confidence,
-                                    }
-                                    for c in candidates
-                                ],
-                            },
-                            source_refs=(),
-                        )
-                    except Exception:
-                        pass
+                _emit_exec(
+                    "REJECTED",
+                    "candidates_rejected_by_semantic_router",
+                    **common_fields,
+                    reason=abstentions[0],
+                    abstention_reasons=list(abstentions),
+                    minimum_confidence=self._minimum_confidence,
+                    rejected_candidates=[
+                        {
+                            "candidate_id": c.candidate_id,
+                            "kind": c.kind,
+                            "confidence": c.confidence,
+                        }
+                        for c in candidates
+                    ],
+                )
             else:
-                # State 5: candidate_accepted_by_semantic_router
-                if sink is not None:
-                    try:
-                        sink.record(
-                            interaction_id=interaction_id,
-                            stage=TelemetryStage.SEMANTIC_EXECUTION,
-                            status="ACCEPTED",
-                            occurred_at=occ_at,
-                            payload={
-                                "state": "candidate_accepted_by_semantic_router",
-                                "execution_state": "candidate_accepted_by_semantic_router",
-                                "provider": exec_res.provider_name,
-                                "model": exec_res.model,
-                                "latency_ms": round(exec_res.latency_ms, 2),
-                                "candidate": {
-                                    "candidate_id": candidates[0].candidate_id,
-                                    "kind": candidates[0].kind,
-                                    "confidence": candidates[0].confidence,
-                                },
-                                "accepted_candidate": {
-                                    "candidate_id": candidates[0].candidate_id,
-                                    "kind": candidates[0].kind,
-                                    "confidence": candidates[0].confidence,
-                                },
-                            },
-                            source_refs=candidates[0].evidence_refs,
-                        )
-                    except Exception:
-                        pass
+                accepted = {
+                    "candidate_id": candidates[0].candidate_id,
+                    "kind": candidates[0].kind,
+                    "confidence": candidates[0].confidence,
+                }
+                _emit_exec(
+                    "ACCEPTED",
+                    "candidate_accepted_by_semantic_router",
+                    source_refs=candidates[0].evidence_refs,
+                    **common_fields,
+                    candidate=accepted,
+                    accepted_candidate=dict(accepted),
+                )
 
         return self._result(
             context=context,

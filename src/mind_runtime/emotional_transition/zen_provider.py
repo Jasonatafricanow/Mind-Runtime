@@ -29,7 +29,7 @@ from mind_runtime.contracts import (
     SemanticEventCandidate,
     Situation,
 )
-from mind_runtime.contracts.telemetry import TelemetrySinkProtocol
+from mind_runtime.contracts.telemetry import TelemetrySinkProtocol, emit_llm_usage
 
 # Both vendor adapters implement the same open, bounded proposal contract.
 from mind_runtime.emotional_transition.glm_provider import (
@@ -144,25 +144,22 @@ class ZenHy3Provider(SemanticCandidateProvider):
         latency_ms = (time.perf_counter() - t0) * 1000
 
         # Zen does not expose token usage -> UNAVAILABLE
-        if sink is not None:
-            try:
-                sink.record_llm_usage(
-                    interaction_id=interaction_id,
-                    stage="SEMANTIC_APPRAISAL",
-                    provider="zen",
-                    model=self._model,
-                    prompt_tokens=None,
-                    completion_tokens=None,
-                    total_tokens=None,
-                    usage_source="UNAVAILABLE",
-                    latency_ms=round(latency_ms, 2),
-                    success=success,
-                    retry_count=0,
-                    error_message=error_msg,
-                    occurred_at=datetime.now(UTC),
-                )
-            except Exception:
-                pass
+        emit_llm_usage(
+            sink,
+            interaction_id=interaction_id,
+            stage="SEMANTIC_APPRAISAL",
+            provider="zen",
+            model=self._model,
+            prompt_tokens=None,
+            completion_tokens=None,
+            total_tokens=None,
+            usage_source="UNAVAILABLE",
+            latency_ms=round(latency_ms, 2),
+            success=success,
+            retry_count=0,
+            error_message=error_msg,
+            occurred_at=datetime.now(UTC),
+        )
 
         if not success:
             return ProviderExecutionResult(

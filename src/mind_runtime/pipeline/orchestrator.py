@@ -58,7 +58,12 @@ from mind_runtime.contracts.late_projection import (
     digest,
 )
 from mind_runtime.contracts.surface import SurfaceProjectionResult
-from mind_runtime.contracts.telemetry import TelemetrySinkProtocol, TelemetryStage
+from mind_runtime.contracts.telemetry import (
+    TelemetryAttachable,
+    TelemetrySinkProtocol,
+    TelemetryStage,
+    emit_telemetry,
+)
 from mind_runtime.delivery import DeliveryRequest
 from mind_runtime.dynamics.persona import PersonaProfile
 from mind_runtime.emotional_transition.effects import EventEffectRule
@@ -380,18 +385,10 @@ class TurnOrchestrator:
                 telemetry_sink=self._telemetry_sink,
             )
         self.emotional_transition = emotional_transition or StubEmotionalTransition(clock=clock)
-        if self._telemetry_sink is not None:
-            if getattr(self.emotional_transition, "_telemetry_sink", None) is None:
-                try:
-                    self.emotional_transition._telemetry_sink = self._telemetry_sink
-                except Exception:
-                    pass
-            sr = getattr(self.emotional_transition, "_semantic_router", None)
-            if sr is not None and getattr(sr, "_telemetry_sink", None) is None:
-                try:
-                    sr._telemetry_sink = self._telemetry_sink
-                except Exception:
-                    pass
+        if self._telemetry_sink is not None and isinstance(
+            self.emotional_transition, TelemetryAttachable
+        ):
+            self.emotional_transition.attach_telemetry_sink(self._telemetry_sink)
         self.intent_engine = intent_engine or StubIntentEngine()
         self.intent_lifecycle = intent_lifecycle or IntentLifecycleService(InMemoryIntentBackend())
         self.historical_context = historical_context or NullHistoricalContext()
@@ -2119,60 +2116,53 @@ class TurnOrchestrator:
 
             # Telemetry (best-effort, fail-open)
             if self._telemetry_sink is not None:
-                try:
-                    for intent in turn.projection.transition_intents:
-                        before_val = (
-                            float(intent.before.value)
-                            if isinstance(intent.before.value, (int, float))
-                            else 0.0
-                        )
-                        after_val = (
-                            float(intent.proposed_after.value)
-                            if isinstance(intent.proposed_after.value, (int, float))
-                            else 0.0
-                        )
-                        delta = round(after_val - before_val, 4)
-                        self._telemetry_sink.record(
-                            interaction_id=turn.interaction.interaction_id,
-                            stage=TelemetryStage.STATE_TRANSITION,
-                            status="COMMITTED",
-                            occurred_at=self._clock.now(),
-                            payload={
-                                "dimension": intent.proposed_after.dimension,
-                                "before": before_val,
-                                "after": after_val,
-                                "delta": delta,
-                                "version": intent.proposed_after.version,
-                                "from_state_id": intent.before.state_id,
-                                "to_state_id": intent.proposed_after.state_id,
-                                "evidence_refs": list(intent.proposed_after.evidence_refs),
-                            },
-                            source_refs=intent.proposed_after.evidence_refs,
-                        )
-                except Exception:
-                    pass
+                for intent in turn.projection.transition_intents:
+                    before_val = (
+                        float(intent.before.value)
+                        if isinstance(intent.before.value, (int, float))
+                        else 0.0
+                    )
+                    after_val = (
+                        float(intent.proposed_after.value)
+                        if isinstance(intent.proposed_after.value, (int, float))
+                        else 0.0
+                    )
+                    delta = round(after_val - before_val, 4)
+                    emit_telemetry(
+                        self._telemetry_sink,
+                        interaction_id=turn.interaction.interaction_id,
+                        stage=TelemetryStage.STATE_TRANSITION,
+                        status="COMMITTED",
+                        occurred_at=self._clock.now(),
+                        payload={
+                            "dimension": intent.proposed_after.dimension,
+                            "before": before_val,
+                            "after": after_val,
+                            "delta": delta,
+                            "version": intent.proposed_after.version,
+                            "from_state_id": intent.before.state_id,
+                            "to_state_id": intent.proposed_after.state_id,
+                            "evidence_refs": list(intent.proposed_after.evidence_refs),
+                        },
+                        source_refs=intent.proposed_after.evidence_refs,
+                    )
 
-                if routable:
-                    try:
-                        for decision in routable:
-                            self._telemetry_sink.record(
-                                interaction_id=turn.interaction.interaction_id,
-                                stage=TelemetryStage.SLOW_WRITE,
-                                status="COMMITTED",
-                                occurred_at=self._clock.now(),
-                                payload={
-                                    "target_dimension": decision.candidate.target_dimension,
-                                    "target_scope": str(slow_scope),
-                                    "window_size": getattr(
-                                        self._slow_writer, "_window_size", None
-                                    ),
-                                    "flush_status": "flushed",
-                                    "decision_id": decision.decision_id,
-                                },
-                                source_refs=tuple(decision.candidate.evidence_refs),
-                            )
-                    except Exception:
-                        pass
+                for decision in routable:
+                    emit_telemetry(
+                        self._telemetry_sink,
+                        interaction_id=turn.interaction.interaction_id,
+                        stage=TelemetryStage.SLOW_WRITE,
+                        status="COMMITTED",
+                        occurred_at=self._clock.now(),
+                        payload={
+                            "target_dimension": decision.candidate.target_dimension,
+                            "target_scope": str(slow_scope),
+                            "window_size": getattr(self._slow_writer, "_window_size", None),
+                            "flush_status": "flushed",
+                            "decision_id": decision.decision_id,
+                        },
+                        source_refs=tuple(decision.candidate.evidence_refs),
+                    )
 
             if self._slow_writer is not None and turn.slow_decisions and not interaction_replay:
                 self._trace.record(
@@ -2184,18 +2174,14 @@ class TurnOrchestrator:
                 )
         self._drop_checkpoint(turn.interaction.interaction_id)
         self.state = TurnState.COMMITTED
-        if self._telemetry_sink is not None:
-            try:
-                self._telemetry_sink.record(
-                    interaction_id=turn.interaction.interaction_id,
-                    stage=TelemetryStage.TURN_COMMIT,
-                    status="COMMITTED",
-                    occurred_at=self._clock.now(),
-                    payload={"status": "committed"},
-                    source_refs=(),
-                )
-            except Exception:
-                pass
+        emit_telemetry(
+            self._telemetry_sink,
+            interaction_id=turn.interaction.interaction_id,
+            stage=TelemetryStage.TURN_COMMIT,
+            status="COMMITTED",
+            occurred_at=self._clock.now(),
+            payload={"status": "committed"},
+        )
         if self._thread_updates is not None and turn.transition_result is not None:
             try:
                 updated_threads = self._thread_updates.apply(
@@ -2253,18 +2239,14 @@ class TurnOrchestrator:
             if hasattr(self._slow_writer, "discard_pending"):
                 self._slow_writer.discard_pending(slow_scope)
         self.state = TurnState.ABORTED
-        if self._telemetry_sink is not None:
-            try:
-                self._telemetry_sink.record(
-                    interaction_id=turn.interaction.interaction_id,
-                    stage=TelemetryStage.TURN_ABORT,
-                    status="ABORTED",
-                    occurred_at=self._clock.now(),
-                    payload={"outcome": "aborted"},
-                    source_refs=(),
-                )
-            except Exception:
-                pass
+        emit_telemetry(
+            self._telemetry_sink,
+            interaction_id=turn.interaction.interaction_id,
+            stage=TelemetryStage.TURN_ABORT,
+            status="ABORTED",
+            occurred_at=self._clock.now(),
+            payload={"outcome": "aborted"},
+        )
         self._trace.record(
             turn.interaction.interaction_id,
             "abort",
