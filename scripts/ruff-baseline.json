@@ -159,8 +159,7 @@
     "tests/test_live_runtime_trace.py|E402": 4,
     "tests/test_live_runtime_trace.py|E501": 1,
     "tests/test_live_runtime_trace.py|E702": 2,
-    "tests/test_live_runtime_trace.py|I001": 3,
-    "tests/validation/test_composition.py|I001": 1
+    "tests/test_live_runtime_trace.py|I001": 3
   },
   "generated_from": "historical Ruff debt observed on CI run 35683006975 / job 106603836069",
   "policy": "Counts may decrease but must never increase. F821 is always forbidden and is intentionally absent from this baseline.",

@@ -10,7 +10,7 @@ from typing import Any, cast
 
 import pytest
 
-import mind_runtime.validation.contracts as subject
+import certification.validation.contracts as subject
 from mind_runtime.contracts import (
     AuthorityLevel,
     DeliveryStatus,

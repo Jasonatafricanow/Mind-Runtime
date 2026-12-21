@@ -1392,7 +1392,7 @@ DECODER_REGISTRY: dict[str, Callable[[Mapping[str, object]], object]] = {
 
 def decode_component(component: RuntimeComponentConfig) -> object:
     """Verify payload bytes before handing an existing typed value to later composition."""
-    from mind_runtime.validation.digest import canonical_json_bytes, sha256_bytes
+    from certification.validation.digest import canonical_json_bytes, sha256_bytes
 
     if component.component_id not in DECODER_REGISTRY:
         raise ValueError(f"unknown component ID: {component.component_id}")
@@ -1496,7 +1496,7 @@ def load_runtime_config_manifest(path: Path) -> RuntimeConfigManifest:
 
 def verify_fixture_artifacts(manifest: RuntimeConfigManifest, repository_root: Path) -> None:
     """Require every manifest-bound fixture to match its exact written bytes."""
-    from mind_runtime.validation.digest import sha256_bytes
+    from certification.validation.digest import sha256_bytes
 
     for artifact in manifest.fixture_artifacts:
         path = repository_root / artifact.logical_path

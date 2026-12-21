@@ -4,8 +4,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from mind_runtime.pipeline.fake_agent import FakeAgent
-from mind_runtime.validation import (
+from certification.validation import (
     CertificationPlan,
     DurablePaths,
     audit_repeated_history,
@@ -20,6 +19,7 @@ from mind_runtime.validation import (
     sha256_bytes,
     verify_fixture_artifacts,
 )
+from mind_runtime.pipeline.fake_agent import FakeAgent
 from tests.golden.scenario import GoldenScenario, ScenarioResult
 
 ROOT = Path(__file__).parents[2]

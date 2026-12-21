@@ -806,7 +806,7 @@ def test_w2_12_post_commit_publication_failure_recovers_from_durable_state(tmp_p
 
 
 def test_w2_required_joint_recipe_metadata_decodes_for_production():
-    from mind_runtime.validation.contracts import _event_effect
+    from certification.validation.contracts import _event_effect
 
     rule = _event_effect(
         {

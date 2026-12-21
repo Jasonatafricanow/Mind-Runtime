@@ -9,7 +9,17 @@ from typing import Any, cast
 
 import pytest
 
-import mind_runtime.validation.composition as subject
+import certification.validation.composition as subject
+from certification.validation import (
+    canonical_json_bytes,
+    decode_runtime_manifest,
+    load_horizon_template,
+    load_restart_fixture,
+    load_runtime_config_manifest,
+    sha256_bytes,
+)
+from certification.validation.contracts import HomeostasisConfig
+from certification.validation.schedule import SimulationClock
 from mind_runtime.contracts import (
     Authority,
     HistoricalContextQuery,
@@ -21,11 +31,6 @@ from mind_runtime.contracts import (
 from mind_runtime.emotional_transition.history import HistoryProviderUnavailable
 from mind_runtime.facts.persistence import SqliteFactBackend
 from mind_runtime.facts.service import FactIngestService
-from mind_runtime.intents.persistence import SqliteIntentBackend
-from mind_runtime.pipeline.checkpoints import SqliteCheckpointStore
-from mind_runtime.pipeline.fake_agent import FakeAgent
-from mind_runtime.pipeline.orchestrator import TurnOrchestrator
-from mind_runtime.state.persistence import SqliteStateBackend
 from mind_runtime.homeostasis.contracts import (
     CandidateStateDelta,
     HomeostasisDisposition,
@@ -34,16 +39,11 @@ from mind_runtime.homeostasis.policy import (
     FixedSalienceThresholdConfig,
     SalienceThresholdPolicy,
 )
-from mind_runtime.validation import (
-    canonical_json_bytes,
-    decode_runtime_manifest,
-    load_horizon_template,
-    load_restart_fixture,
-    load_runtime_config_manifest,
-    sha256_bytes,
-)
-from mind_runtime.validation.contracts import HomeostasisConfig
-from mind_runtime.validation.schedule import SimulationClock
+from mind_runtime.intents.persistence import SqliteIntentBackend
+from mind_runtime.pipeline.checkpoints import SqliteCheckpointStore
+from mind_runtime.pipeline.fake_agent import FakeAgent
+from mind_runtime.pipeline.orchestrator import TurnOrchestrator
+from mind_runtime.state.persistence import SqliteStateBackend
 
 ROOT = Path(__file__).parents[2]
 INPUTS = ROOT / "certification/d11s/inputs"
@@ -743,7 +743,7 @@ def test_h2_missing_homeostasis_config_fails_validation(tmp_path: Path) -> None:
 )
 def test_h3_missing_any_homeostasis_field_fails_validation(missing_field: str) -> None:
     """H3: missing any one of the three fields -> validation failure."""
-    from mind_runtime.validation.contracts import _homeostasis
+    from certification.validation.contracts import _homeostasis
 
     payload = {
         "salience_floor_fast_apply": 0.70,
@@ -776,7 +776,7 @@ def test_h4_out_of_range_homeostasis_values_rejected(
     field_name: str, bad_value: object
 ) -> None:
     """H4: out-of-range or non-numeric values rejected."""
-    from mind_runtime.validation.contracts import _homeostasis
+    from certification.validation.contracts import _homeostasis
 
     payload: dict[str, object] = {
         "salience_floor_fast_apply": 0.70,

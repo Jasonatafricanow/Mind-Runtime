@@ -19,6 +19,7 @@ from mind_runtime.contracts import (
     Scope,
     ScopeDomain,
 )
+from mind_runtime.contracts.digest import canonical_json_bytes, sha256_bytes
 from mind_runtime.dynamics.engine import DynamicsEngine
 from mind_runtime.dynamics.persona import PersonaProfile
 from mind_runtime.dynamics.ports import EngineEmotionalTransitionPort
@@ -28,7 +29,6 @@ from mind_runtime.emotional_transition.semantic import SemanticRouter
 from mind_runtime.facts.service import FactIngestService
 from mind_runtime.pipeline.orchestrator import TurnOrchestrator
 from mind_runtime.pipeline.trace import TraceRecorder
-from mind_runtime.validation.digest import canonical_json_bytes, sha256_bytes
 from tests.golden.fixtures.common import make_evidence
 from tests.support.fake_clock import FakeClock
 

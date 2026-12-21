@@ -20,7 +20,6 @@
     "src/mind_runtime/shadow/store.py|union-attr": 1,
     "src/mind_runtime/slow_plasticity/writer.py|type-arg": 5,
     "src/mind_runtime/state/persistence.py|type-arg": 3,
-    "src/mind_runtime/validation/composition.py|assignment": 1,
     "src/observation_window/binding.py|no-any-return": 1,
     "src/observation_window/causal_trace.py|no-untyped-def": 5,
     "src/observation_window/causal_trace.py|type-arg": 1,

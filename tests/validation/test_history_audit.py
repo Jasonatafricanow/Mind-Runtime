@@ -7,17 +7,17 @@ from typing import Any, cast
 
 import pytest
 
+from certification.validation import load_history_fixture
+from certification.validation.history_audit import (
+    HistoryAuditResult,
+    audit_repeated_history,
+    derive_expected_history_effect,
+)
 from mind_runtime.contracts import (
     HistoricalContextItem,
     PatternMatchSummary,
     Scope,
     ScopeDomain,
-)
-from mind_runtime.validation import load_history_fixture
-from mind_runtime.validation.history_audit import (
-    HistoryAuditResult,
-    audit_repeated_history,
-    derive_expected_history_effect,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -250,7 +250,7 @@ def test_bundle_identity_change_fails_closed(tmp_path: Path) -> None:
 
 
 def test_result_rejects_malformed_contracts() -> None:
-    from mind_runtime.validation.history_audit import DecisionInfluence
+    from certification.validation.history_audit import DecisionInfluence
 
     def influence(index: int) -> DecisionInfluence:
         return DecisionInfluence(
@@ -312,7 +312,7 @@ def test_durable_roots_are_independent_and_tables_unchanged(tmp_path: Path) -> N
 
 def test_non_uniform_row_count_growth_fails_closed() -> None:
     """A later surfacing that writes extra durable rows is rejected."""
-    from mind_runtime.validation.history_audit import _require_uniform_deltas
+    from certification.validation.history_audit import _require_uniform_deltas
 
     uniform = (
         (
@@ -342,7 +342,7 @@ def test_non_uniform_row_count_growth_fails_closed() -> None:
 
 
 def test_decision_influence_rejects_malformed_records() -> None:
-    from mind_runtime.validation.history_audit import DecisionInfluence
+    from certification.validation.history_audit import DecisionInfluence
 
     with pytest.raises(ValueError, match="decision_index"):
         DecisionInfluence(decision_index=True, contribution_refs=("s",), effect_amount=1.0)
@@ -359,7 +359,7 @@ def test_decision_influence_rejects_malformed_records() -> None:
 
 
 def test_result_rejects_remaining_malformed_contracts() -> None:
-    from mind_runtime.validation.history_audit import DecisionInfluence
+    from certification.validation.history_audit import DecisionInfluence
 
     def make(**changes: object) -> HistoryAuditResult:
         influence = DecisionInfluence(
@@ -435,7 +435,7 @@ def test_expected_effect_low_confidence_returns_zero(tmp_path: Path) -> None:
     """A summary below the manifest confidence gate contributes zero."""
     import json
 
-    from mind_runtime.validation import derive_expected_history_effect
+    from certification.validation import derive_expected_history_effect
 
     raw = json.loads(HISTORY_FIXTURE.read_text(encoding="utf-8"))
     raw["bundle"]["pattern_summaries"][0]["confidence"] = 0.1
@@ -499,14 +499,14 @@ def test_bundle_structural_checks_fail_closed(tmp_path: Path) -> None:
 
 
 def test_missing_plan_cancelled_rule_fails_closed() -> None:
-    from mind_runtime.validation.history_audit import _find_plan_cancelled_rule
+    from certification.validation.history_audit import _find_plan_cancelled_rule
 
     with pytest.raises(ValueError, match="plan_cancelled"):
         _find_plan_cancelled_rule({"rules": ({"event_kind": "other"},)})
 
 
 def test_missing_anxiety_dimension_fails_closed() -> None:
-    from mind_runtime.validation.history_audit import _anxiety_sensitivity
+    from certification.validation.history_audit import _anxiety_sensitivity
 
     class FakeDimension:
         dimension = "agent.affect.other"
@@ -523,16 +523,16 @@ def test_missing_anxiety_dimension_fails_closed() -> None:
 
 
 def test_capture_history_amount_fails_closed_without_trace() -> None:
-    from mind_runtime.validation.history_audit import _capture_history_amount
+    from certification.validation.history_audit import _capture_history_amount
 
     with pytest.raises(ValueError, match="no transition result"):
         _capture_history_amount(None, "history-g27-summary-1")
 
 
 def test_immutable_bundle_check_fails_closed(tmp_path: Path) -> None:
-    from mind_runtime.validation import sha256_bytes
-    from mind_runtime.validation.digest import canonical_json_bytes
-    from mind_runtime.validation.history_audit import _require_immutable_bundle
+    from certification.validation import sha256_bytes
+    from certification.validation.digest import canonical_json_bytes
+    from certification.validation.history_audit import _require_immutable_bundle
 
     fixture = load_history_fixture(HISTORY_FIXTURE)
     bundle = fixture.bundle
@@ -580,7 +580,7 @@ def test_valid_supplied_bundle_is_accepted(tmp_path: Path) -> None:
 
 
 def test_inventory_change_detected() -> None:
-    from mind_runtime.validation.history_audit import _require_unchanged_inventory
+    from certification.validation.history_audit import _require_unchanged_inventory
 
     _require_unchanged_inventory({"facts": ("evidence",)}, {"facts": ("evidence",)})
     with pytest.raises(ValueError, match="inventories"):

@@ -4,8 +4,8 @@ from typing import Any, cast
 
 import pytest
 
-from mind_runtime.validation import CertificationPlan, SimulationEvent
-from mind_runtime.validation.schedule import SimulationClock, ordered_events
+from certification.validation import CertificationPlan, SimulationEvent
+from certification.validation.schedule import SimulationClock, ordered_events
 
 NOW = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
 HEAD = "1" * 40

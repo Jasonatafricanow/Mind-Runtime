@@ -8,8 +8,8 @@ from typing import Any, cast
 
 import pytest
 
-import mind_runtime.validation.contracts as subject
-from mind_runtime.validation.contracts import (
+import certification.validation.contracts as subject
+from certification.validation.contracts import (
     REQUIRED_COMPONENT_IDS,
     ArtifactManifest,
     CertificationPlan,
@@ -21,7 +21,7 @@ from mind_runtime.validation.contracts import (
     load_runtime_config_manifest,
     verify_fixture_artifacts,
 )
-from mind_runtime.validation.digest import canonical_json_bytes, sha256_bytes
+from certification.validation.digest import canonical_json_bytes, sha256_bytes
 
 NOW = datetime(2026, 8, 23, tzinfo=UTC)
 SHA = "a" * 64

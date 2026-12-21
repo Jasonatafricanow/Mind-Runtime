@@ -1,4 +1,4 @@
-"""Closed canonical value algebra for D11S evidence hashes."""
+"""Closed canonical value algebra for deterministic runtime and evidence hashes."""
 
 from __future__ import annotations
 
@@ -9,8 +9,6 @@ from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from math import isfinite
-
-from mind_runtime.validation.contracts import ArtifactManifest
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -26,11 +24,6 @@ def canonical_json_bytes(value: object) -> bytes:
     return json.dumps(
         normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
-
-
-def artifact_manifest(logical_path: str, data: bytes) -> ArtifactManifest:
-    """Bind an artifact to its actual bytes, rather than an in-memory value."""
-    return ArtifactManifest(logical_path, len(data), sha256_bytes(data))
 
 
 def _normalize(value: object) -> object:

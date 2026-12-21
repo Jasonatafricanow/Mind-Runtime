@@ -9,21 +9,12 @@ from math import isclose, isfinite
 from pathlib import Path
 from time import perf_counter
 
-from mind_runtime.contracts import (
-    AssessmentTrace,
-    AuthorityLevel,
-    EmotionalTransitionResult,
-    RuntimeState,
-    StateDefinition,
-    StateValueType,
-)
-from mind_runtime.pipeline.fake_agent import FakeAgent
-from mind_runtime.validation.composition import (
+from certification.validation.composition import (
     CertificationRuntimeConfig,
     DurablePaths,
     build_composition,
 )
-from mind_runtime.validation.contracts import (
+from certification.validation.contracts import (
     CertificationPlan,
     DailyDecisionDigest,
     InvariantResult,
@@ -34,8 +25,17 @@ from mind_runtime.validation.contracts import (
     load_model_swap_fixture,
     verify_fixture_artifacts,
 )
-from mind_runtime.validation.digest import canonical_json_bytes, sha256_bytes
-from mind_runtime.validation.horizon import HorizonDayCapture, HorizonRun
+from certification.validation.digest import canonical_json_bytes, sha256_bytes
+from certification.validation.horizon import HorizonDayCapture, HorizonRun
+from mind_runtime.contracts import (
+    AssessmentTrace,
+    AuthorityLevel,
+    EmotionalTransitionResult,
+    RuntimeState,
+    StateDefinition,
+    StateValueType,
+)
+from mind_runtime.pipeline.fake_agent import FakeAgent
 
 _ASSISTANT_EVIDENCE_TYPES = frozenset({"assistant", "assistant_expression", "model_output"})
 
@@ -622,7 +622,7 @@ def certify_horizon(
     repository_root: Path | None = None,
 ) -> LongHorizonCertification:
     """Execute replay and history-control runs from distinct empty durable roots."""
-    repository = Path(__file__).resolve().parents[3]
+    repository = Path(__file__).resolve().parents[2]
     if repository_root is not None:
         repository = repository_root.resolve()
     current_head = _current_source_head(repository)
@@ -809,7 +809,7 @@ def _run_in_empty_root(
             )
         )
 
-    from mind_runtime.validation.horizon import HorizonRunner
+    from certification.validation.horizon import HorizonRunner
 
     runner = HorizonRunner(factory)
     if history_control_event_id is not None:
