@@ -1466,6 +1466,7 @@ def test_intimate_pulse_updates_affect_and_ow_without_leaking_to_memory(
     """POST /v1/agents/{id}/intimate-pulse drives affect + FactBackend without MR-Mem leak."""
     from mind_runtime.expression.renderer import DeterministicContextRenderer
 
+    base_ts = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=1)
     pool = MultiAgentRuntimePool(storage_root=tmp_path / "agents", default_user_id="jason")
     try:
         client = TestClient(create_app(pool))
@@ -1477,7 +1478,7 @@ def test_intimate_pulse_updates_affect_and_ow_without_leaking_to_memory(
                 "turns": 8,
                 "duration_min": 18,
                 "afterglow_note": "刚才那段独处很粘人，心里还暖着。",
-                "occurred_at": "2026-12-14T15:00:00+00:00",
+                "occurred_at": base_ts.isoformat(),
             },
         )
         assert pulse.status_code == 200
@@ -1500,7 +1501,7 @@ def test_intimate_pulse_updates_affect_and_ow_without_leaking_to_memory(
             json={
                 "agent_id": "xiyue",
                 "message": "喝口水歇会儿",
-                "occurred_at": "2026-12-14T15:05:00+00:00",
+                "occurred_at": (base_ts + timedelta(minutes=5)).isoformat(),
             },
         ).json()
         ctx = b_next["turn_context_block"]
@@ -1520,7 +1521,7 @@ def test_intimate_pulse_updates_affect_and_ow_without_leaking_to_memory(
                 "intensity": "high",
                 "tone": "abrupt_stop",
                 "turns": 2,
-                "occurred_at": "2026-12-14T15:10:00+00:00",
+                "occurred_at": (base_ts + timedelta(minutes=10)).isoformat(),
             },
         )
         assert abrupt.status_code == 200
