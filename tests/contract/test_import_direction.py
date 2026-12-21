@@ -164,8 +164,6 @@ def test_validation_is_the_final_import_layer() -> None:
     """No production domain may depend on certification validation."""
     package_root = _contracts_dir().parent
     for module_path in sorted(package_root.rglob("*.py")):
-        if "validation" in module_path.parts:
-            continue
         tree = ast.parse(module_path.read_text(encoding="utf-8"))
         assert not _imports_validation(tree), (
             f"{module_path.relative_to(package_root)} imports validation"

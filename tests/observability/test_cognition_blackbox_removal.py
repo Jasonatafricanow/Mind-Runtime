@@ -855,3 +855,48 @@ def test_trends_initial_missing_outputs_unavailable_not_zero(tmp_path: Path):
         assert dim_meta["formatted_delta"] == "UNAVAILABLE"
         assert dim_meta["origin"] == "UNAVAILABLE"
 
+
+def test_attach_telemetry_sink_tolerates_custom_semantic_router() -> None:
+    """EngineEmotionalTransitionPort.attach_telemetry_sink must not fail on custom routers."""
+    from mind_runtime.contracts import AffectiveDimensionProfile
+    from mind_runtime.dynamics.engine import DynamicsEngine
+    from mind_runtime.dynamics.persona import PersonaProfile
+    from mind_runtime.dynamics.ports import EngineEmotionalTransitionPort
+
+    class _MinimalRouter:
+        pass
+
+    class _DummySink:
+        def record(self, *args, **kwargs):  # noqa: ANN002, ANN003
+            pass
+
+        def record_llm_usage(self, *args, **kwargs):  # noqa: ANN002, ANN003
+            pass
+
+    persona = PersonaProfile(
+        persona_id="p-test",
+        dimensions=(
+            AffectiveDimensionProfile(
+                dimension="agent.affect.anxiety",
+                baseline=0.2,
+                initial_value=0.2,
+                sensitivity=0.5,
+                recovery_rate=0.1,
+                ceiling=1.0,
+                floor=0.0,
+                growth_profile=(),
+                coupling_profile=(),
+            ),
+        ),
+    )
+    port = EngineEmotionalTransitionPort(
+        engine=DynamicsEngine(persona=persona),
+        runtime_id="rt-test",
+        effect_rules=(),
+        semantic_router=_MinimalRouter(),  # type: ignore[arg-type]
+    )
+    sink = _DummySink()
+    port.attach_telemetry_sink(sink)
+    assert port._telemetry_sink is sink
+
+
