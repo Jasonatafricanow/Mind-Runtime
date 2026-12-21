@@ -788,24 +788,30 @@ def register_agent_memory_routes(
     app: FastAPI,
     *,
     pool: MultiAgentRuntimePool,
-    agent_slot_dep: Callable[[str], Callable[..., _AgentSlot]],
+    agent_auth_dep: Callable[[str], Callable[..., str]],
+    resolve_slot: Callable[[str], _AgentSlot],
     flush_memory_sync_outbox: Callable[..., dict[str, Any]],
 ) -> None:
     """Mount all `/v1/agents/{agent_id}/memory/*` endpoints onto `app`."""
-    chat_slot = Depends(agent_slot_dep("chat"))
-    proactive_slot = Depends(agent_slot_dep("proactive"))
-    admin_slot = Depends(agent_slot_dep("memory.admin"))
+    chat_agent = Depends(agent_auth_dep("chat"))
+    proactive_agent = Depends(agent_auth_dep("proactive"))
+    admin_agent = Depends(agent_auth_dep("memory.admin"))
 
     @app.post("/v1/agents/{agent_id}/memory/purge")
     def purge_agent_memory(
         payload: MemoryPurgePayload | None = None,
-        slot: _AgentSlot = admin_slot,
+        agent_id: str = admin_agent,
     ) -> dict[str, Any]:
+        slot = resolve_slot(agent_id)
         session_id = payload.session_id if payload is not None else None
         record_ids = payload.record_ids if payload is not None else None
 
         def _do_purge() -> tuple[int, dict[str, Any]]:
-            target = slot.mr_mem_binding or slot.mr_mem_client
+            target = (
+                slot.mr_mem_binding
+                if slot.mr_mem_binding is not None
+                else slot.mr_mem_client
+            )
             if target is None:
                 return 503, {"detail": "mr_mem_disabled"}
             res = target.purge(session_id=session_id, record_ids=record_ids)
@@ -823,7 +829,7 @@ def register_agent_memory_routes(
     @app.post("/v1/agents/{agent_id}/memory/write")
     def write_agent_memory(
         payload: MemoryWritePayload,
-        slot: _AgentSlot = chat_slot,
+        agent_id: str = chat_agent,
     ) -> dict[str, Any]:
         """Canonical explicit memory write exit (replaces direct host `mr_mem_write`/`<memory>`)."""
         effective_at = (
@@ -837,6 +843,7 @@ def register_agent_memory_routes(
                 status_code=400,
                 detail="explicit memory write requires nonempty summary/text or items",
             )
+        slot = resolve_slot(agent_id)
         return _run_memory_op(
             slot,
             lambda: _execute_memory_write(pool, slot, payload, entries, effective_at),
@@ -846,9 +853,10 @@ def register_agent_memory_routes(
     @app.post("/v1/agents/{agent_id}/memory/compact-flush")
     def compact_flush_agent_memory(
         payload: MemoryCompactFlushPayload,
-        slot: _AgentSlot = chat_slot,
+        agent_id: str = chat_agent,
     ) -> dict[str, Any]:
         """Canonical incremental pre-compaction flush with durable MR-maintained watermarks."""
+        slot = resolve_slot(agent_id)
         return run_slot_endpoint(
             slot,
             lambda: _execute_compact_flush(pool, slot, payload),
@@ -859,9 +867,10 @@ def register_agent_memory_routes(
     @app.get("/v1/agents/{agent_id}/memory/watermarks")
     def get_agent_memory_watermarks(
         session_id: str | None = Query(default=None),
-        slot: _AgentSlot = chat_slot,
+        agent_id: str = chat_agent,
     ) -> dict[str, Any]:
         """Inspect persisted per-session MR-Mem flush watermarks for an agent."""
+        slot = resolve_slot(agent_id)
 
         def _do_get() -> dict[str, Any]:
             if session_id is not None and session_id.strip():
@@ -883,9 +892,10 @@ def register_agent_memory_routes(
     @app.post("/v1/agents/{agent_id}/memory/search")
     def search_agent_memory(
         payload: MemorySearchPayload,
-        slot: _AgentSlot = chat_slot,
+        agent_id: str = chat_agent,
     ) -> dict[str, Any]:
         """Canonical semantic, bitemporal, and time-window memory search exit via MR."""
+        slot = resolve_slot(agent_id)
         return _run_memory_op(
             slot,
             lambda: _execute_memory_search(pool, slot, payload),
@@ -895,10 +905,11 @@ def register_agent_memory_routes(
     @app.post("/v1/agents/{agent_id}/memory/session-search")
     def session_search_agent_memory(
         payload: MemorySessionSearchPayload,
-        slot: _AgentSlot = chat_slot,
+        agent_id: str = chat_agent,
     ) -> dict[str, Any]:
         """Canonical verbatim raw-span session search exit forwarding to MR-Mem."""
         kwargs = payload.model_dump()
+        slot = resolve_slot(agent_id)
 
         def _do_session_search() -> tuple[int, dict[str, Any]]:
             if slot.truespan_inline_engine is not None:
@@ -914,10 +925,11 @@ def register_agent_memory_routes(
     @app.post("/v1/agents/{agent_id}/memory/sleep")
     def sleep_agent_memory(
         payload: MemorySleepPayload | None = None,
-        slot: _AgentSlot = proactive_slot,
+        agent_id: str = proactive_agent,
     ) -> dict[str, Any]:
         """Canonical TrueSpan sleep consolidation & inspiration discovery exit via MR."""
         kwargs = (payload or MemorySleepPayload()).model_dump()
+        slot = resolve_slot(agent_id)
 
         def _do_sleep() -> tuple[int, dict[str, Any]]:
             if slot.truespan_inline_engine is not None:
@@ -932,8 +944,9 @@ def register_agent_memory_routes(
 
     @app.post("/v1/agents/{agent_id}/memory/sync")
     def sync_agent_memory(
-        slot: _AgentSlot = admin_slot,
+        agent_id: str = admin_agent,
     ) -> dict[str, Any]:
+        slot = resolve_slot(agent_id)
         result = slot.run(
             lambda: flush_memory_sync_outbox(slot, limit=100, ignore_schedule=True)
         )

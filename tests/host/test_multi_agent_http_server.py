@@ -1534,3 +1534,76 @@ def test_intimate_pulse_updates_affect_and_ow_without_leaking_to_memory(
         assert len(css.text) > 500
     finally:
         pool.close()
+
+
+def test_rejected_422_and_400_requests_never_materialize_agent_slot(tmp_path: Path) -> None:
+    storage_root = tmp_path / "agents"
+    pool = MultiAgentRuntimePool(storage_root=storage_root, max_agents=2)
+    app = create_app(pool, bearer_token="tok-secret")
+    headers = {"Authorization": "Bearer tok-secret"}
+    client = TestClient(app)
+    try:
+        # 422 on malformed body / invalid query param must not allocate agent slot
+        r422_body = client.post(
+            "/v1/agents/unseen_422_body/memory/write",
+            headers=headers,
+            json={"occurred_at": "not-a-date"},
+        )
+        assert r422_body.status_code == 422
+
+        r422_query = client.get(
+            "/v1/agents/unseen_422_query/interaction-quantification?window_days=999",
+            headers=headers,
+        )
+        assert r422_query.status_code == 422
+
+        # 400 pre-slot validations must not allocate agent slot either
+        r400_write = client.post(
+            "/v1/agents/unseen_400_write/memory/write",
+            headers=headers,
+            json={"summary": "   "},
+        )
+        assert r400_write.status_code == 400
+
+        r400_begin = client.post(
+            "/v1/turns/begin",
+            headers=headers,
+            json={
+                "agent_id": "unseen_400_begin",
+                "message": "hi",
+                "occurred_at": "2026-12-20T10:00:00",
+            },
+        )
+        assert r400_begin.status_code == 400
+
+        r400_guard = client.post(
+            "/v1/proactive/guard",
+            headers=headers,
+            json={
+                "agent_id": "unseen_400_guard",
+                "wake_id": "w1",
+                "raw_body_response": "   ",
+            },
+        )
+        assert r400_guard.status_code == 400
+
+        r400_reflect = client.post(
+            "/v1/agents/unseen_400_reflect/reflection",
+            headers=headers,
+            json={"text": "   "},
+        )
+        assert r400_reflect.status_code == 400
+
+        assert list(pool.agent_ids()) == []
+        for aid in (
+            "unseen_422_body",
+            "unseen_422_query",
+            "unseen_400_write",
+            "unseen_400_begin",
+            "unseen_400_guard",
+            "unseen_400_reflect",
+        ):
+            assert not (storage_root / aid).exists()
+    finally:
+        pool.close()
+

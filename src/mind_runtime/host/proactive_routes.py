@@ -117,15 +117,16 @@ def _proactive_error(
 
 def _handle_proactive_begin(
     pool: MultiAgentRuntimePool,
-    slot: _AgentSlot,
     payload: ProactiveBeginPayload,
     *,
+    resolve_slot: Callable[[str], _AgentSlot],
     pending_turn_cls: type[_PendingProactiveTurn],
     affect_shift_cues_fn: Callable[[_AgentSlot, datetime], tuple[str, ...]],
     behavior_signals_fn: Callable[[_AgentSlot, datetime], dict[str, Any]],
     recall_mood_memories_fn: Callable[..., list[str]],
 ) -> dict[str, Any]:
     woken_at_utc = _require_aware_utc(payload.wake.woken_at, "wake.woken_at")
+    slot = resolve_slot(payload.agent_id)
     if payload.wake.scope is not None:
         raw_domain = payload.wake.scope.get("domain")
         raw_user_id = payload.wake.scope.get("user_id")
@@ -209,10 +210,15 @@ def _handle_proactive_begin(
     return run_slot_endpoint(slot, _do_begin)
 
 
-def _handle_proactive_guard(slot: _AgentSlot, payload: ProactiveGuardPayload) -> dict[str, Any]:
+def _handle_proactive_guard(
+    payload: ProactiveGuardPayload,
+    *,
+    resolve_slot: Callable[[str], _AgentSlot],
+) -> dict[str, Any]:
     clean_prose = extract_body_ir(payload.raw_body_response).prose.strip()
     if not clean_prose:
         raise HTTPException(status_code=400, detail="proactive prose must be non-empty")
+    slot = resolve_slot(payload.agent_id)
 
     def _do_guard() -> tuple[int, dict[str, Any]]:
         pending = slot.pending_proactive.get(payload.wake_id)
@@ -257,7 +263,11 @@ def _handle_proactive_guard(slot: _AgentSlot, payload: ProactiveGuardPayload) ->
     return run_slot_endpoint(slot, _do_guard)
 
 
-def _handle_proactive_commit(slot: _AgentSlot, payload: ProactiveCommitPayload) -> dict[str, Any]:
+def _handle_proactive_commit(
+    payload: ProactiveCommitPayload,
+    *,
+    resolve_slot: Callable[[str], _AgentSlot],
+) -> dict[str, Any]:
     receipt_id = payload.delivery_receipt_id.strip()
     if not receipt_id:
         raise HTTPException(status_code=400, detail="delivery_receipt_id must be non-empty")
@@ -269,6 +279,7 @@ def _handle_proactive_commit(slot: _AgentSlot, payload: ProactiveCommitPayload) 
         if payload.delivered_at is not None
         else None
     )
+    slot = resolve_slot(payload.agent_id)
 
     def _do_commit() -> tuple[int, dict[str, Any]]:
         existing_receipt = slot.proactive_ledger.get_receipt(payload.wake_id)
@@ -467,7 +478,8 @@ def register_proactive_routes(
     app: FastAPI,
     *,
     pool: MultiAgentRuntimePool,
-    resolve_payload_slot: Callable[..., _AgentSlot],
+    authorize_request: Callable[..., None],
+    resolve_slot: Callable[[str], _AgentSlot],
     pending_turn_cls: type[_PendingProactiveTurn],
     affect_shift_cues_fn: Callable[[_AgentSlot, datetime], tuple[str, ...]],
     behavior_signals_fn: Callable[[_AgentSlot, datetime], dict[str, Any]],
@@ -480,11 +492,13 @@ def register_proactive_routes(
         payload: ProactiveBeginPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        slot = resolve_payload_slot(authorization, payload.agent_id, capability="proactive")
+        authorize_request(
+            authorization, required_capability="proactive", agent_id=payload.agent_id
+        )
         return _handle_proactive_begin(
             pool,
-            slot,
             payload,
+            resolve_slot=resolve_slot,
             pending_turn_cls=pending_turn_cls,
             affect_shift_cues_fn=affect_shift_cues_fn,
             behavior_signals_fn=behavior_signals_fn,
@@ -496,21 +510,27 @@ def register_proactive_routes(
         payload: ProactiveGuardPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        slot = resolve_payload_slot(authorization, payload.agent_id, capability="proactive")
-        return _handle_proactive_guard(slot, payload)
+        authorize_request(
+            authorization, required_capability="proactive", agent_id=payload.agent_id
+        )
+        return _handle_proactive_guard(payload, resolve_slot=resolve_slot)
 
     @app.post("/v1/proactive/commit")
     def proactive_commit(
         payload: ProactiveCommitPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        slot = resolve_payload_slot(authorization, payload.agent_id, capability="proactive")
-        return _handle_proactive_commit(slot, payload)
+        authorize_request(
+            authorization, required_capability="proactive", agent_id=payload.agent_id
+        )
+        return _handle_proactive_commit(payload, resolve_slot=resolve_slot)
 
     @app.post("/v1/proactive/abort")
     def proactive_abort(
         payload: ProactiveAbortPayload,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        slot = resolve_payload_slot(authorization, payload.agent_id, capability="proactive")
-        return _handle_proactive_abort(slot, payload)
+        authorize_request(
+            authorization, required_capability="proactive", agent_id=payload.agent_id
+        )
+        return _handle_proactive_abort(resolve_slot(payload.agent_id), payload)
