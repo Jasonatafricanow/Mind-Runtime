@@ -415,7 +415,7 @@ def test_ingress_strip_host_system_note_preserves_user_text():
     if xiyue_dir not in sys.path:
         sys.path.insert(0, xiyue_dir)
     try:
-        pass
+        import mr_seam  # noqa: F401 - probe importability
     except Exception as exc:
         pytest.skip(f"mr_seam not importable: {exc}")
 
