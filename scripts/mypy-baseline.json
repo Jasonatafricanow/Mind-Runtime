@@ -9,7 +9,7 @@
     "src/mind_runtime/host/xiyue_adapter.py|no-untyped-def": 3,
     "src/mind_runtime/integrations/lce.py|no-any-return": 1,
     "src/mind_runtime/pipeline/orchestrator.py|arg-type": 2,
-    "src/mind_runtime/pipeline/orchestrator.py|attr-defined": 2,
+    "src/mind_runtime/pipeline/orchestrator.py|attr-defined": 1,
     "src/mind_runtime/pipeline/orchestrator.py|union-attr": 3,
     "src/mind_runtime/shadow/__init__.py|attr-defined": 1,
     "src/mind_runtime/shadow/__init__.py|no-untyped-def": 1,

@@ -15,8 +15,9 @@ NEVER:
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 
 class TelemetryStage:
@@ -77,3 +78,72 @@ class TelemetrySinkProtocol(Protocol):
     ) -> None:
         """Record an LLM call token usage and execution event (fail-open)."""
         ...
+
+
+@runtime_checkable
+class TelemetryAttachable(Protocol):
+    """Explicit opt-in hook for propagating an observer sink without monkey-patching."""
+
+    def attach_telemetry_sink(self, sink: TelemetrySinkProtocol) -> None: ...
+
+
+def emit_telemetry(
+    sink: TelemetrySinkProtocol | None,
+    *,
+    interaction_id: str,
+    stage: str,
+    status: str,
+    occurred_at: datetime,
+    payload: dict[str, Any],
+    source_refs: tuple[str, ...] = (),
+) -> None:
+    """Fail-open observer telemetry emission isolating sink I/O errors in one place."""
+    if sink is None:
+        return
+    with contextlib.suppress(Exception):
+        sink.record(
+            interaction_id=interaction_id,
+            stage=stage,
+            status=status,
+            occurred_at=occurred_at,
+            payload=payload,
+            source_refs=source_refs,
+        )
+
+
+def emit_llm_usage(
+    sink: TelemetrySinkProtocol | None,
+    *,
+    interaction_id: str,
+    stage: str,
+    provider: str,
+    model: str,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+    total_tokens: int | None,
+    usage_source: str,
+    latency_ms: float | None = None,
+    success: bool = True,
+    retry_count: int = 0,
+    error_message: str | None = None,
+    occurred_at: datetime | None = None,
+) -> None:
+    """Fail-open observer LLM usage emission isolating sink I/O errors in one place."""
+    if sink is None:
+        return
+    with contextlib.suppress(Exception):
+        sink.record_llm_usage(
+            interaction_id=interaction_id,
+            stage=stage,
+            provider=provider,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            usage_source=usage_source,
+            latency_ms=latency_ms,
+            success=success,
+            retry_count=retry_count,
+            error_message=error_message,
+            occurred_at=occurred_at,
+        )
