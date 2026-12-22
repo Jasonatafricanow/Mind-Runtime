@@ -25,18 +25,21 @@ python scripts/run_long_horizon_failure_suite.py
 | LH-05 | Pending interpretation is mistaken for canonical state | `tests/pipeline/test_c9_w1b_pending_overlay.py::test_w1b2_pending_not_canonical` |
 | LH-06 | Rejected or aborted pending state leaks into future authority | `tests/pipeline/test_c9_w1b_pending_overlay.py::test_w1b4_reject_clears_without_promotion`, `test_w1b7_abort_clears_pending_no_promotion` |
 | LH-07 | Replayed evidence creates duplicate provenance | `tests/facts/test_provenance.py::test_provenance_recording_is_idempotent_per_event` |
+| LH-08 | One underlying event arrives twice through distinct transport/summary identities | `tests/facts/test_equivalent_evidence_identity.py::test_equivalent_records_are_distinct_under_current_identity` |
 
 The suite deliberately points at the real regression tests instead of copying
 their logic into a second test layer.
+
+LH-08 currently records which identity and provenance fields keep two
+equivalent records distinct. Current Evidence and provenance contracts do not
+define an equivalent-event identity, so the case documents that gap and does
+not change runtime semantics.
 
 ## Open failure cases worth contributing
 
 These are useful public test problems even when the eventual runtime policy is
 not yet decided:
 
-- **Equivalent-evidence amplification:** the same underlying event arrives
-  through paraphrase, summary, or duplicate transport IDs and is accidentally
-  counted as independent authority.
 - **Contradiction and supersession:** newer evidence conflicts with an older
   interpretation, but both continue to influence current state as if they were
   simultaneously authoritative.

@@ -31,6 +31,8 @@ CASES: tuple[str, ...] = (
     "tests/pipeline/test_c9_w1b_pending_overlay.py::test_w1b7_abort_clears_pending_no_promotion",
     # Replaying one evidence event does not duplicate provenance.
     "tests/facts/test_provenance.py::test_provenance_recording_is_idempotent_per_event",
+    # Distinct transport/summary records of one event: current identity gap.
+    "tests/facts/test_equivalent_evidence_identity.py::test_equivalent_records_are_distinct_under_current_identity",
 )
 
 
