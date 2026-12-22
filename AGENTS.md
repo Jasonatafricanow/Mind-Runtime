@@ -85,8 +85,8 @@ source lines or branch numbers.
   test double solely for coverage.
 - A refactor should not preserve duplicate tests merely to keep the collected-test count
   high. Preserve distinct guarantees, not historical test volume.
-- `research/archive/**` is frozen historical evidence, not an active runtime contract or
-  default verification surface. Do not use archived harnesses, red-phase proofs, or old gate
+- `historical/**` is frozen offline tooling and evidence, not an active runtime contract or
+  default verification surface. Do not use historical harnesses, red-phase proofs, or old gate
   vocabulary as implementation authority unless an accepted current ADR explicitly revives it.
 
 ## Scope discipline
@@ -101,6 +101,6 @@ non-goals, known gaps, and whether the change is ready to merge.
 ## Information density & anti-entropy ratchet
 
 - **Untrusted boundaries**: HTTP payloads (`host/http_server.py`, `host/memory_routes.py`), external LLM/MR-Mem HTTP responses (`integrations/`, `emotional_transition/`), and read-only SQLite/log observers (`observation_window/`). Parse and narrow once at the boundary; do not add bare `except Exception` swallows or `getattr`/`isinstance` armor inside core domain packages.
-- **Static ratchets**: `scripts/check_ruff_baseline.py` enforces a strict no-regression ceiling including `BLE001` (blind-except) across `src/` and `tests/`; `scripts/check_mypy_baseline.py` enforces strict typing with zero new errors. Existing debt may only shrink.
+- **Static ratchets**: `scripts/check_ruff_baseline.py` enforces a strict monotonic ceiling including `BLE001` (blind-except) and `C901` (`max-complexity = 15`) across `src/`, `tests/`, `certification/`, and `xiyue/`; `scripts/check_mypy_baseline.py` enforces strict typing across `mind_runtime`, `observation_window`, `certification`, and `xiyue` with zero new errors. Existing debt may only shrink.
 - **No internal private mocks**: Prefer boundary stubs/fakes over patching private `_methods` on core orchestrators or backends.
 - **Net-LOC discipline**: Bugfixes and refactors must review `Net LOC` (prefer shrinking or neutral diff); new features must minimize abstraction layers and keep core domain zero-swallow.

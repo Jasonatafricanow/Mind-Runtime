@@ -42,6 +42,7 @@ def _run_mypy(args: list[str], *, cwd: Path) -> tuple[Counter[str], str, int]:
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     output = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
@@ -50,9 +51,7 @@ def _run_mypy(args: list[str], *, cwd: Path) -> tuple[Counter[str], str, int]:
         match = ERROR_RE.match(line)
         if not match:
             continue
-        path = Path(match.group(1))
-        if not path.is_absolute():
-            path = cwd / path
+        path = cwd / Path(match.group(1))
         try:
             rel = path.resolve().relative_to(ROOT.resolve())
         except ValueError:
@@ -66,30 +65,40 @@ def main() -> int:
     allowed = Counter({str(k): int(v) for k, v in baseline_raw["entries"].items()})
 
     current, output, returncode = _run_mypy(
-        ["-p", "mind_runtime", "-p", "observation_window", "-p", "certification"],
+        [
+            "--platform",
+            "linux",
+            "-p",
+            "mind_runtime",
+            "-p",
+            "observation_window",
+            "-p",
+            "certification",
+            "-p",
+            "xiyue",
+            "--exclude",
+            r"^xiyue[/\\]tests[/\\]",
+        ],
         cwd=ROOT,
     )
-    if returncode not in {0, 1}:
+    baseline_total = sum(allowed.values())
+    current_total = sum(current.values())
+    if returncode not in {0, 1} or (returncode == 1 and current_total == 0):
         sys.stderr.write(output)
         return returncode
 
-    regressions: list[tuple[str, int, int]] = []
-    for key, count in sorted(current.items()):
-        limit = allowed.get(key, 0)
-        if count > limit:
-            regressions.append((key, count, limit))
-
-    baseline_total = sum(allowed.values())
-    current_total = sum(current.values())
+    regressions = [
+        (key, count, allowed.get(key, 0))
+        for key, count in sorted(current.items())
+        if count > allowed.get(key, 0)
+    ]
     print(f"Mypy debt: current={current_total}, baseline={baseline_total}")
 
     if regressions:
         print("Mypy baseline regressions:", file=sys.stderr)
         for key, count, limit in regressions:
             print(f"  {key}: current={count}, allowed={limit}", file=sys.stderr)
-        if output:
-            print("\nRaw mypy output:", file=sys.stderr)
-            print(output, file=sys.stderr)
+        print(f"\nRaw mypy output:\n{output}", file=sys.stderr)
         return 1
 
     reduced = baseline_total - current_total
