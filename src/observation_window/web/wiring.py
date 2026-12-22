@@ -119,33 +119,3 @@ def wire_live_trace_after_turn(
         return False
     sink.submit(interaction_id=interaction_id, result=result)
     return True
-
-
-def wire_live_trace_for_orchestrator(
-    # String-annotation to avoid static orchestrator import
-    # (the OW module-isolation contract).
-    orchestrator: "TurnOrchestrator",  # type: ignore[name-defined]  # noqa: F821
-    sink: OrchestratorLiveTraceSink,
-    interaction_id_getter=None,
-) -> "LiveTraceHook":  # type: ignore[name-defined]
-    """Return a hook that, on each call, submits the current
-    ``orchestrator.transition_result`` to the sink.
-    """
-    counter = {"n": 0}
-
-    def hook() -> bool:
-        counter["n"] += 1
-        ix = interaction_id_getter() if interaction_id_getter is not None else f"ix-{counter['n']}"
-        return wire_live_trace_after_turn(orchestrator, sink, interaction_id=ix)
-
-    return hook  # type: ignore[return-value]
-
-
-class LiveTraceHook:
-    """A callable observer for a single orchestrator's transition_result."""
-
-    def __init__(self, hook) -> None:  # type: ignore[no-untyped-def]
-        self._hook = hook
-
-    def __call__(self) -> bool:
-        return self._hook()

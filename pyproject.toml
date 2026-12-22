@@ -19,7 +19,6 @@ mind-runtime-server = "mind_runtime.host.http_server:main"
 mind-runtime-ow = "observation_window.web.runtime:main"
 
 [project.optional-dependencies]
-memory-vector = ["qdrant-client==1.19.0", "fastembed==0.8.0"]
 test = ["pytest>=8.3,<10", "httpx2>=2,<3"]
 dev = [
   "coverage>=7.6,<8",
@@ -28,8 +27,6 @@ dev = [
   "types-python-dateutil>=2.9,<3",
   "pytest>=8.3,<10",
   "httpx2>=2,<3",
-  "qdrant-client==1.19.0",
-  "fastembed==0.8.0",
   "ruff>=0.12,<1",
 ]
 

@@ -12,9 +12,6 @@
     "src/mind_runtime/shadow/__init__.py|attr-defined": 1,
     "src/mind_runtime/shadow/__init__.py|no-untyped-def": 1,
     "src/mind_runtime/shadow/__init__.py|unused-ignore": 1,
-    "src/mind_runtime/shadow/legacy_import.py|no-untyped-def": 2,
-    "src/mind_runtime/shadow/legacy_reader.py|arg-type": 4,
-    "src/mind_runtime/shadow/legacy_reader.py|type-arg": 2,
     "src/mind_runtime/shadow/store.py|arg-type": 1,
     "src/mind_runtime/shadow/store.py|no-untyped-def": 1,
     "src/mind_runtime/shadow/store.py|union-attr": 1,
@@ -45,10 +42,7 @@
     "src/observation_window/web/runtime.py|unused-ignore": 2,
     "src/observation_window/web/server.py|no-untyped-def": 1,
     "src/observation_window/web/server.py|unused-ignore": 4,
-    "src/observation_window/web/wiring.py|name-defined": 1,
-    "src/observation_window/web/wiring.py|no-any-return": 1,
-    "src/observation_window/web/wiring.py|no-untyped-def": 1,
-    "src/observation_window/web/wiring.py|unused-ignore": 1
+    "src/observation_window/web/wiring.py|name-defined": 1
   },
   "generated_from": "package mypy debt observed on CI run 35683832144 / job 106606337078",
   "policy": "Counts may decrease but must never increase. New path/error-code pairs fail CI.",

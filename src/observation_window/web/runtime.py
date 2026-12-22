@@ -11,9 +11,8 @@ via ``SqliteStateBackend`` / ``SqliteFactBackend`` /
 
 For the live-trace panel (current-turn / recent-turn / causal-chain
 tabs), the host wires a :class:`OrchestratorLiveTraceSink` and calls
-:meth:`OrchestratorLiveTraceSink.submit` after each turn commit.
-See :func:`wire_live_trace_for_orchestrator` for the one-call hook
-pattern.
+:meth:`OrchestratorLiveTraceSink.submit` (or
+:func:`wire_live_trace_after_turn`) after each turn commit.
 
 Zero changes to MR cognitive logic. Zero changes to MR persistence.
 The Web API is strictly read-only.

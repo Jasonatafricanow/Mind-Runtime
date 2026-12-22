@@ -186,7 +186,7 @@ def validate_ow_bind_security(host: str, bearer_token: str | None) -> str | None
     return token
 
 
-def _make_bearer_auth_dependency(bearer_token: str):
+def _make_bearer_auth_dependency(bearer_token: str) -> Any:
     expected_bytes = bearer_token.encode("utf-8")
 
     def _require_bearer(authorization: str | None = Header(default=None)) -> None:
