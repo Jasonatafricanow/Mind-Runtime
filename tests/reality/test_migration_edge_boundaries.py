@@ -53,7 +53,9 @@ def test_optional_provider_parses_only_bounded_arrays(
     monkeypatch.setattr(
         socket,
         "getaddrinfo",
-        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+        ],
     )
     monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _FakeOpener())
     provider = OpenAICompatRealityExtractor(
@@ -89,7 +91,9 @@ def test_optional_provider_failure_returns_no_proposals(
     monkeypatch.setattr(
         socket,
         "getaddrinfo",
-        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+        ],
     )
     monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _FakeOpener())
     provider = OpenAICompatRealityExtractor(base_url="https://example.invalid/v1", model="m")

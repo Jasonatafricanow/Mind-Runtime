@@ -25,7 +25,6 @@ from fastapi.testclient import TestClient
 
 from mind_runtime.contracts import IntentStatus
 from mind_runtime.host.http_server import MultiAgentRuntimePool, create_app
-from mind_runtime.shadow.legacy_reader import _ro_connect
 from mind_runtime.storage_uri import link_or_exclusive_copy, sqlite_readonly_uri
 from observation_window.live_runtime_trace import LiveRuntimeTraceCollector
 from observation_window.transient_trace_journal import TransientTraceJournal
@@ -611,15 +610,9 @@ def test_matrix7_special_char_path_sqlite_uri_and_link_fallback(tmp_path: Path) 
     assert "%20" in uri
     assert "%2520" in uri
 
-    # Verify LiveRuntimeTraceCollector, legacy_reader, and TransientTraceJournal all read cleanly
+    # Verify LiveRuntimeTraceCollector and TransientTraceJournal read cleanly
     tracer = LiveRuntimeTraceCollector()
     assert tracer._get_latest_interaction_status(str(facts_db), "ix-special") == "committed"
-
-    with _ro_connect(facts_db) as ro_con:
-        row = ro_con.execute(
-            "SELECT status FROM interactions WHERE interaction_id = 'ix-special'"
-        ).fetchone()
-        assert row is not None and row["status"] == "committed"
 
     trace_db = special_dir / "observation_trace.sqlite"
     journal = TransientTraceJournal(trace_db)

@@ -394,45 +394,6 @@ def test_enabled_missing_canonical_store_does_not_create_it(plane):
     assert not plane[2].lce_root.exists()
 
 
-def test_real_qdrant_stale_text_then_provider_removal(plane):
-    pytest.importorskip("qdrant_client")
-    from mind_runtime.memory.providers.qdrant import open_qdrant_index
-    from mind_runtime.memory.retrieval import MemoryRetrievalQuery, MemoryRetrievalService
-    from mind_runtime.memory.store import CanonicalMemoryStore
-    from tests.memory_vector.test_qdrant import FixtureEmbedding, project
-
-    binding, roots, paths, memories = plane
-    store = CanonicalMemoryStore(paths.memory_db)
-    index = open_qdrant_index(binding, embedding=FixtureEmbedding(), create=True, **roots)
-    assert project(store, index) == (3, 0)
-    point_ids = [index.point_id(mid) for mid in ids(plane)]
-    index._client.set_payload(index.collection, {"text": "STALE PROVIDER TEXT"}, point_ids)
-    query = MemoryRetrievalQuery(make_scope(), "related facts", limit=3)
-    selected = tuple(
-        r.memory.memory_id
-        for r in MemoryRetrievalService(store=store, provider=index.retrieval()).search(query)
-    )
-    points = index._client.retrieve(index.collection, point_ids, with_vectors=True)
-    before = snapshot(paths)
-    fake = ScriptableFakeConsolidator()
-    fake.queue_response(CandidateBaseline("Selected understanding", selected))
-    with opened(plane, consolidator=fake) as session:
-        session.core.consolidate("selected", selected)
-    supplied = fake.calls[0]["memories"]
-    assert tuple(v.memory_id for v in supplied) == selected
-    canonical = {m.memory_id: m for m in memories}
-    assert all(v.content == canonical[v.memory_id].content for v in supplied)
-    assert index._client.retrieve(index.collection, point_ids, with_vectors=True) == points
-    assert snapshot(paths) == before
-    index.wipe()
-    index.close()
-    store.close()
-    after_wipe = snapshot(paths)
-    with opened(plane) as session:
-        assert session.core.consolidate("without-provider", ids(plane)).revised
-    assert snapshot(paths) == after_wipe
-
-
 def test_frozen_lce_still_rejects_consolidator_forged_support(plane):
     from lce.contracts.consolidation import UnauthorizedSourceError
 

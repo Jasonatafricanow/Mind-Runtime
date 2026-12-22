@@ -114,7 +114,9 @@ def test_typesafe_http_boundary_maps_io_and_invalid_json(monkeypatch) -> None:
     monkeypatch.setattr(
         socket,
         "getaddrinfo",
-        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+        ],
     )
 
     class _FailOpener:

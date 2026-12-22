@@ -95,3 +95,30 @@ def test_wipe_and_rebuild_preserve_canonical_across_provider_replacement(tmp_pat
     assert queue.pending(10)[0].target == "future-provider-v2"
     assert worker(queue, Writer()).run_once(limit=10) == (1, 0)
     assert db.load_all() == (memory(),)
+
+
+def test_worker_selects_target_before_limit_and_rebuild_preserves_other_targets(tmp_path):
+    from mind_runtime.memory.projection import ProjectionWorker
+
+    db = store(tmp_path / "memory.sqlite")
+    db._commit((memory(),))
+    queue = db.projection_queue()
+    queue.rebuild(target="a")
+    queue.rebuild(target="b")
+    original = db.load_all()
+
+    class TargetWriter:
+        def upsert(self, item, *, intent):
+            assert intent.target == "a"
+            return "provider-point"
+
+    target_worker = ProjectionWorker(queue, TargetWriter(), target="a")
+    assert target_worker.run_once(limit=1) == (1, 0)
+    assert queue.pending(1, target="a") == ()
+    untouched = queue.pending(100, target="b")
+    assert queue.rebuild(target="a") == 0
+    assert queue.rebuild(target="a", reset=True) == 1
+    assert queue.pending(1, target="a")[0].provider_ref is None
+    assert queue.pending(100, target="b") == untouched
+    assert db.load_all() == original
+    db.close()
