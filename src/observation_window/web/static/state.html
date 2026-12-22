@@ -383,7 +383,7 @@
       <span id="live-badge" style="margin-left:0;">在线</span>
       <span class="dim" id="status-text" style="display:none;">在线</span>
       <span class="mono dim" id="clock" style="font-size:11.5px; color:var(--faint);"></span>
-      <button id="btn-refresh" class="btn-refresh" onclick="manualRefresh()">⟳<span class="hide-narrow"> 刷新</span></button>
+      <button id="btn-refresh" class="btn-refresh">⟳<span class="hide-narrow"> 刷新</span></button>
     </div>
   </div>
 
@@ -441,8 +441,8 @@
       <div style="display:flex; align-items:center; gap:14px; flex-wrap:wrap;">
         <div class="chart-facts" id="chart-facts"></div>
         <div class="mode-switch" role="group" aria-label="图表模式">
-          <button id="btn-mode-focus" class="mode-btn active" onclick="setChartMode('focus')">单维度</button>
-          <button id="btn-mode-compare" class="mode-btn" onclick="setChartMode('compare')">对比</button>
+          <button id="btn-mode-focus" class="mode-btn active">单维度</button>
+          <button id="btn-mode-compare" class="mode-btn">对比</button>
         </div>
       </div>
     </div>
@@ -495,7 +495,12 @@ let chartMode = "focus"; // "focus" | "compare"
 
 function esc(s) {
   if (s == null) return "";
-  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function shortTurnId(ix) {
@@ -619,17 +624,16 @@ function renderAffectCards(dimensions) {
     const sparklineSvg = renderSparklineSvg(d.sparkline, cfg.color);
 
     html += `
-      <div class="affect-card ${isSelected ? 'selected' : ''}" style="--card-accent:${cfg.color};" role="button" tabindex="0"
-        aria-pressed="${isSelected}" aria-label="${cfg.label} current ${d.formatted_value}"
-        onclick="selectDimension('${dimKey}')"
-        onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectDimension('${dimKey}');}">
+      <div class="affect-card ${isSelected ? 'selected' : ''}" style="--card-accent:${esc(cfg.color)};" role="button" tabindex="0"
+        aria-pressed="${isSelected}" aria-label="${esc(cfg.label)} current ${esc(d.formatted_value)}"
+        data-dim="${esc(dimKey)}">
         <div class="affect-card-head">
-          <span class="affect-card-title"><span class="affect-card-dot" style="background:${cfg.color};"></span>${cfg.label}</span>
-          <span class="origin-badge ${originCls}" title="${d.origin}">${OWDisplay.displayOrigin(d.origin)}</span>
+          <span class="affect-card-title"><span class="affect-card-dot" style="background:${esc(cfg.color)};"></span>${esc(cfg.label)}</span>
+          <span class="origin-badge ${originCls}" title="${esc(d.origin)}">${esc(OWDisplay.displayOrigin(d.origin))}</span>
         </div>
         <div class="affect-card-nums">
-          <div class="affect-card-val" title="精确值：${d.formatted_value}">${shortVal}</div>
-          <span class="affect-card-delta ${deltaCls}" title="精确变化：${formatDeltaPrecise(d.last_delta)}">${deltaText}</span>
+          <div class="affect-card-val" title="精确值：${esc(d.formatted_value)}">${esc(shortVal)}</div>
+          <span class="affect-card-delta ${deltaCls}" title="精确变化：${esc(formatDeltaPrecise(d.last_delta))}">${esc(deltaText)}</span>
         </div>
         ${sparklineSvg}
       </div>
@@ -682,10 +686,11 @@ function renderLegend() {
   el.innerHTML = Object.entries(DIM_CONFIG).map(([dimKey, cfg]) => {
     const active = (dimKey === selectedDim);
     const hidden = (chartMode === 'compare' && !compareVisible.has(dimKey));
+    const tip = chartMode === 'compare' ? 'Toggle visibility' : 'Focus ' + cfg.label;
     return `<button class="legend-item ${active ? 'active' : ''} ${hidden ? 'hidden-series' : ''}"
-      style="--legend-color:${cfg.color};" aria-pressed="${active}"
-      title="${chartMode === 'compare' ? 'Toggle visibility' : 'Focus ' + cfg.label}"
-      onclick="legendClick('${dimKey}')"><span class="legend-dot"></span>${cfg.label}</button>`;
+      style="--legend-color:${esc(cfg.color)};" aria-pressed="${active}"
+      title="${esc(tip)}"
+      data-dim="${esc(dimKey)}"><span class="legend-dot"></span>${esc(cfg.label)}</button>`;
   }).join('');
 }
 
@@ -797,16 +802,20 @@ function renderChart(points) {
     // Point markers as fixed-size HTML nodes; hover tooltip + click select (§4/§5)
     linePts.forEach(p => {
       const isSelected = (p.idx === selectedTurnIndex);
+      const nodeLabel = (DIM_CONFIG[dimKey] || { label: OWDisplay.shortDimension(dimKey) }).label;
+      const nodeDelta = (p.pt.deltas && p.pt.deltas[p.dimKey] != null) ? p.pt.deltas[p.dimKey] : 0;
+      const nodeOrigin = (p.pt.origins && p.pt.origins[p.dimKey]) || 'UNCHANGED';
       overlayHtml += `
         <div class="chart-node ${isSelected ? 'selected' : ''}" role="button" tabindex="0"
-          style="left:${pct(p.x, VB_W).toFixed(2)}%; top:${pct(p.y, VB_H).toFixed(2)}%; --node-color:${color};"
-          aria-label="${(DIM_CONFIG[dimKey] || { label: OWDisplay.shortDimension(dimKey) }).label} ${p.val.toFixed(4)} ${turnOffsetLabel(p.idx)}"
-          onmouseover="showTooltip(event, '${p.dimKey}', ${p.val}, '${p.pt.interaction_id}', '${p.pt.committed_at}', ${p.pt.deltas[p.dimKey] || 0}, '${p.pt.origins[p.dimKey] || 'UNCHANGED'}', ${p.idx})"
-          onmouseout="hideTooltip()"
-          onfocus="showTooltip(null, '${p.dimKey}', ${p.val}, '${p.pt.interaction_id}', '${p.pt.committed_at}', ${p.pt.deltas[p.dimKey] || 0}, '${p.pt.origins[p.dimKey] || 'UNCHANGED'}', ${p.idx})"
-          onblur="hideTooltip()"
-          onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectTurnPoint(${p.idx});}"
-          onclick="selectTurnPoint(${p.idx})"></div>`;
+          style="left:${pct(p.x, VB_W).toFixed(2)}%; top:${pct(p.y, VB_H).toFixed(2)}%; --node-color:${esc(color)};"
+          aria-label="${esc(nodeLabel)} ${p.val.toFixed(4)} ${esc(turnOffsetLabel(p.idx))}"
+          data-dim="${esc(p.dimKey)}"
+          data-val="${esc(String(p.val))}"
+          data-ix="${esc(p.pt.interaction_id || '')}"
+          data-committed-at="${esc(p.pt.committed_at || '')}"
+          data-delta="${esc(String(nodeDelta))}"
+          data-origin="${esc(nodeOrigin)}"
+          data-idx="${p.idx}"></div>`;
     });
 
     // Current-value pill clearly offset from T0 node
@@ -835,14 +844,18 @@ function renderChart(points) {
 function showTooltip(evt, dimKey, val, ixId, commAt, delta, origin, idx) {
   const tt = document.getElementById("chart-tooltip");
   const cfg = DIM_CONFIG[dimKey] || { label: dimKey, color: 'var(--accent)' };
-  const dStr = formatDelta(delta);
-  const tLabel = (typeof idx === 'number') ? turnOffsetLabel(idx) : "";
+  const valNum = Number(val);
+  const deltaNum = Number(delta || 0);
+  const dStr = formatDelta(deltaNum);
+  const tLabel = (typeof idx === 'number' && !isNaN(idx)) ? turnOffsetLabel(idx) : "";
+  const timeText = OWDisplay.fmtTime(commAt);
+  const ixShort = String(ixId || '').slice(-20);
   tt.innerHTML = `
-    <div style="font-weight:600; color:${cfg.color}">${cfg.label}</div>
-    <div style="font-family:var(--mono); font-size:13px; font-weight:600; margin:1px 0;">${val.toFixed(4)}</div>
-    <div style="font-size:11px;">变化 <span style="color:${Math.abs(delta) > 1e-9 ? (delta > 0 ? 'var(--green)' : 'var(--red)') : 'var(--dim)'}; font-weight:600;">${dStr}</span></div>
-    <div style="font-size:11px; color:var(--dim); margin-top:2px;">${OWDisplay.fmtTime(commAt)}${tLabel ? ' · ' + tLabel : ''}</div>
-    <div class="mono" style="font-size:10px; color:var(--faint); margin-top:1px;">${ixId.slice(-20)}</div>
+    <div style="font-weight:600; color:${esc(cfg.color)}">${esc(cfg.label)}</div>
+    <div style="font-family:var(--mono); font-size:13px; font-weight:600; margin:1px 0;">${Number.isFinite(valNum) ? valNum.toFixed(4) : '—'}</div>
+    <div style="font-size:11px;">变化 <span style="color:${Math.abs(deltaNum) > 1e-9 ? (deltaNum > 0 ? 'var(--green)' : 'var(--red)') : 'var(--dim)'}; font-weight:600;">${esc(dStr)}</span></div>
+    <div style="font-size:11px; color:var(--dim); margin-top:2px;">${esc(timeText)}${tLabel ? ' · ' + esc(tLabel) : ''}</div>
+    <div class="mono" style="font-size:10px; color:var(--faint); margin-top:1px;">${esc(ixShort)}</div>
   `;
   tt.style.display = "block";
   const box = document.getElementById("chart-box").getBoundingClientRect();
@@ -904,11 +917,11 @@ function updateMomentPreview(pt) {
       const fmt = (v) => (v === null || v === undefined) ? '—' : v.toFixed(2);
       const origin = (pt.origins && pt.origins[dim]) || 'UNAVAILABLE';
       const diffColor = diff > 0 ? 'var(--green)' : 'var(--accent)';
-      return `<span class="delta-chip" title="${cfg.label}：${before !== null ? before.toFixed(4) : '—'} → ${after !== null ? after.toFixed(4) : '—'} (${formatDeltaPrecise(diff)}) · ${OWDisplay.displayOrigin(origin)}">
-        <span class="delta-chip-dot" style="background:${cfg.color};"></span>
-        <span class="delta-chip-name">${cfg.label}</span>
-        <span class="delta-chip-num">${fmt(before)} → ${fmt(after)}</span>
-        <span class="delta-chip-diff" style="color:${diffColor};">${formatDelta(diff)}</span>
+      return `<span class="delta-chip" title="${esc(cfg.label)}：${before !== null ? before.toFixed(4) : '—'} → ${after !== null ? after.toFixed(4) : '—'} (${esc(formatDeltaPrecise(diff))}) · ${esc(OWDisplay.displayOrigin(origin))}">
+        <span class="delta-chip-dot" style="background:${esc(cfg.color)};"></span>
+        <span class="delta-chip-name">${esc(cfg.label)}</span>
+        <span class="delta-chip-num">${esc(fmt(before))} → ${esc(fmt(after))}</span>
+        <span class="delta-chip-diff" style="color:${diffColor};">${esc(formatDelta(diff))}</span>
       </span>`;
     }).join('');
   }
@@ -941,8 +954,8 @@ function renderSlowShell() {
       <span class="origin-badge origin-slow-plasticity" title="Canonical Slow State">权威慢状态</span>
     </div>
     <div style="display:flex; align-items:baseline; gap:6px 12px; margin:12px 0 2px; flex-wrap:wrap;">
-      <span style="font-size:15px; font-weight:600; color:var(--text);">${label}</span>
-      <span class="mono dim" style="font-size:11px; word-break:break-all;">${dim}</span>
+      <span style="font-size:15px; font-weight:600; color:var(--text);">${esc(label)}</span>
+      <span class="mono dim" style="font-size:11px; word-break:break-all;">${esc(dim)}</span>
     </div>
     <div style="display:flex; align-items:baseline; gap:14px; margin:4px 0 6px;">
       <div class="accumulated-val" id="slow-val">尚未建立</div>
@@ -987,7 +1000,7 @@ function renderAccumulatedSelf(acc) {
       const last = vals[vals.length - 1], prev = vals[vals.length - 2];
       const d = last - prev;
       const at = OWDisplay.fmtTime(acc.updated_at);
-      lastChangeEl.innerHTML = `最近权威变化：<b style="color:${d >= 0 ? 'var(--green)' : 'var(--red)'};">${d >= 0 ? '+' : ''}${d.toFixed(4)}</b> · ${at}`;
+      lastChangeEl.innerHTML = `最近权威变化：<b style="color:${d >= 0 ? 'var(--green)' : 'var(--red)'};">${d >= 0 ? '+' : ''}${d.toFixed(4)}</b> · ${esc(at)}`;
       trendBox.style.display = "block";
     } else {
       trendBox.style.display = "none";
@@ -996,9 +1009,9 @@ function renderAccumulatedSelf(acc) {
       histBox.style.display = "block";
       histItems.innerHTML = history.map(h => `
         <div style="padding:3px 0; border-bottom:1px solid var(--border-soft); display:flex; justify-content:space-between;">
-          <span style="color:var(--dim);">v${h.version} [${esc(OWDisplay.displayStatus(h.status))}]</span>
+          <span style="color:var(--dim);">v${esc(h.version)} [${esc(OWDisplay.displayStatus(h.status))}]</span>
           <span style="font-weight:600; color:var(--purple);">${h.value.toFixed(4)}</span>
-          <span style="color:var(--faint);">${OWDisplay.fmtTime(h.updated_at) !== '—' ? OWDisplay.fmtTime(h.updated_at).slice(6) : '—'}</span>
+          <span style="color:var(--faint);">${esc(OWDisplay.fmtTime(h.updated_at) !== '—' ? OWDisplay.fmtTime(h.updated_at).slice(6) : '—')}</span>
         </div>
       `).join("");
     } else {
@@ -1125,7 +1138,7 @@ async function loadInteractionQuantification() {
             <div class="iq-kpi"><div class="iq-kpi-label">近 24h</div><div class="iq-kpi-val">${ix24}</div></div>
           </div>
           <div class="iq-meter-row">
-            <span>近 7 天热度（${q.interaction_count || 0} 轮）</span>
+            <span>近 7 天热度（${esc(q.interaction_count || 0)} 轮）</span>
             <span class="badge-active">${esc(tier)} · ${pct.toFixed(1)}%</span>
           </div>
           <div class="iq-meter-track"><div class="iq-meter-fill" style="width:${pct}%"></div></div>
@@ -1222,6 +1235,84 @@ window.addEventListener("resize", () => {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") dd.classList.remove("open");
   });
+})();
+
+// Delegated interactive event handlers (no inline HTML event attributes)
+(function bindControls() {
+  const btnRefresh = document.getElementById("btn-refresh");
+  if (btnRefresh) btnRefresh.addEventListener("click", manualRefresh);
+  const btnFocus = document.getElementById("btn-mode-focus");
+  if (btnFocus) btnFocus.addEventListener("click", () => setChartMode("focus"));
+  const btnCompare = document.getElementById("btn-mode-compare");
+  if (btnCompare) btnCompare.addEventListener("click", () => setChartMode("compare"));
+
+  const affectGrid = document.getElementById("affect-grid");
+  if (affectGrid) {
+    affectGrid.addEventListener("click", (ev) => {
+      const card = ev.target && ev.target.closest ? ev.target.closest(".affect-card[data-dim]") : null;
+      if (card) selectDimension(card.dataset.dim);
+    });
+    affectGrid.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      const card = ev.target && ev.target.closest ? ev.target.closest(".affect-card[data-dim]") : null;
+      if (card) {
+        ev.preventDefault();
+        selectDimension(card.dataset.dim);
+      }
+    });
+  }
+
+  const legend = document.getElementById("chart-legend");
+  if (legend) {
+    legend.addEventListener("click", (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest(".legend-item[data-dim]") : null;
+      if (btn) legendClick(btn.dataset.dim);
+    });
+  }
+
+  const overlay = document.getElementById("chart-overlay");
+  if (overlay) {
+    const triggerTooltip = (ev, node) => {
+      showTooltip(
+        ev,
+        node.dataset.dim || "",
+        Number(node.dataset.val),
+        node.dataset.ix || "",
+        node.dataset.committedAt || "",
+        Number(node.dataset.delta || 0),
+        node.dataset.origin || "UNCHANGED",
+        Number(node.dataset.idx)
+      );
+    };
+    overlay.addEventListener("mouseover", (ev) => {
+      const node = ev.target && ev.target.closest ? ev.target.closest(".chart-node") : null;
+      if (node) triggerTooltip(ev, node);
+    });
+    overlay.addEventListener("mouseout", (ev) => {
+      const node = ev.target && ev.target.closest ? ev.target.closest(".chart-node") : null;
+      if (node) hideTooltip();
+    });
+    overlay.addEventListener("focusin", (ev) => {
+      const node = ev.target && ev.target.closest ? ev.target.closest(".chart-node") : null;
+      if (node) triggerTooltip(null, node);
+    });
+    overlay.addEventListener("focusout", (ev) => {
+      const node = ev.target && ev.target.closest ? ev.target.closest(".chart-node") : null;
+      if (node) hideTooltip();
+    });
+    overlay.addEventListener("click", (ev) => {
+      const node = ev.target && ev.target.closest ? ev.target.closest(".chart-node") : null;
+      if (node) selectTurnPoint(Number(node.dataset.idx));
+    });
+    overlay.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      const node = ev.target && ev.target.closest ? ev.target.closest(".chart-node") : null;
+      if (node) {
+        ev.preventDefault();
+        selectTurnPoint(Number(node.dataset.idx));
+      }
+    });
+  }
 })();
 
 // Initial boot

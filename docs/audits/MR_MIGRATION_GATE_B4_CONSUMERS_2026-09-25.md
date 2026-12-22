@@ -5,7 +5,7 @@
 - Execution brief: GitHub issue #11, Gate B4.
 - Target current-main base: `45cf36a91760f6eb9e39774edd656c1a2fc08a97` (merged Gate B3 close).
 - Forward-port branch/worktree: `w/mr-migration-consumers-gate-b4-20260925` at
-  `C:\workspace\mind-runtime\.worktrees\mr-migration-consumers-gate-b4-20260925`.
+  `/workspace/mind-runtime\.worktrees\mr-migration-consumers-gate-b4-20260925`.
 - Historical source branches & commits:
   - Longing: `8719386807eb932ce96a2cae72e1c9e4e3e3b333` (from `w/mr-longing-proactive-contact-v1-01`)
   - Fast-state consumer contracts: `9387147...`

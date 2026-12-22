@@ -2,7 +2,7 @@
 ## Restore a Deterministic Canonical Test Baseline Report
 
 **Date:** 2026-09-22  
-**Worktree:** `C:\workspace\mind-runtime\.worktrees\mr-baseline-reconcile-02`  
+**Worktree:** `/workspace/mind-runtime\.worktrees\mr-baseline-reconcile-02`  
 **Branch:** `w/mr-baseline-reconcile-02`  
 **Base HEAD:** `7e9119fc582567fc6ad104c55f25e14a3bf1fa05` (main)  
 **Authority:** `MR-BASELINE-RECONCILE-01-DISCOVERY` findings, `d0d5f4f`, `ADR-0013`  
@@ -40,7 +40,7 @@ FAILED = 0, ERRORS = 0
 
 ### Repair B — Local Stale Bytecode
 - **Root Cause Analysis:**
-  - `tests/golden/test_xfail_audit.py::test_every_mr_d11_assignment_has_a_real_d11s_pipeline` failed in the local root because `tests/golden/__pycache__/` contained stale `.pyc` files from migration seed (`C:\workspace\mr-recovery\mr-clean-repo-seed-2026-09-08-final`), embedding non-existent source paths in `code.co_filename`.
+  - `tests/golden/test_xfail_audit.py::test_every_mr_d11_assignment_has_a_real_d11s_pipeline` failed in the local root because `tests/golden/__pycache__/` contained stale `.pyc` files from migration seed (`/workspace/recovery\mr-clean-repo-seed-2026-09-08-final`), embedding non-existent source paths in `code.co_filename`.
 - **Validation in Fresh Worktree:**
   - In the fresh clean worktree (`.worktrees/mr-baseline-reconcile-02`), running `pytest tests/golden/test_xfail_audit.py` passed **5/5 green in 2.57s** immediately without any repository change.
 - **Classification:** `LOCAL_STALE_BYTECODE`. Repository change: `NONE`.

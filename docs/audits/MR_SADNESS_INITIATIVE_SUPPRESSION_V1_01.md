@@ -5,7 +5,7 @@
 **Type**: AUDIT-FIRST FAST-STATE CONSUMER CLOSURE  
 **Base SHA**: `1edd62e4e3a97e469c4c8229229950476e86861b`  
 **Target Branch**: `w/mr-sadness-initiative-suppression-v1-01`  
-**Worktree**: `C:\workspace\mind-runtime\.worktrees\mr-sadness-initiative-suppression-v1-01`  
+**Worktree**: `/workspace/mind-runtime\.worktrees\mr-sadness-initiative-suppression-v1-01`  
 **Surface Initiative Branch Verdict**: `PASS`  
 **Expression Warmth Branch Verdict**: `CLOSED`  
 **Effective Initiative Consumer**: `NONE`  

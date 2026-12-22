@@ -109,24 +109,34 @@ def test_typesafe_rejects_bad_payloads_and_wraps_transport_failures() -> None:
 
 
 def test_typesafe_http_boundary_maps_io_and_invalid_json(monkeypatch) -> None:
-    def io_failure(*_args, **_kwargs):
-        raise OSError("offline")
+    import socket
 
-    monkeypatch.setattr(typesafe, "urlopen", io_failure)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+
+    class _FailOpener:
+        def open(self, *_args, **_kwargs):
+            raise OSError("offline")
+
+    monkeypatch.setattr(typesafe, "build_opener", lambda *handlers: _FailOpener())
     with pytest.raises(DecisionModelUnavailable):
-        typesafe._http_post_json("http://x", {}, {}, 1.0)
+        typesafe._http_post_json("http://example.invalid", {}, {}, 1.0)
 
     class Response:
         def read(self):
             return b"not-json"
 
-    @contextmanager
-    def invalid_json(*_args, **_kwargs):
-        yield Response()
+    class _InvalidJsonOpener:
+        @contextmanager
+        def open(self, *_args, **_kwargs):
+            yield Response()
 
-    monkeypatch.setattr(typesafe, "urlopen", invalid_json)
+    monkeypatch.setattr(typesafe, "build_opener", lambda *handlers: _InvalidJsonOpener())
     with pytest.raises(DecisionModelInvalidResponse):
-        typesafe._http_post_json("http://x", {}, {}, 1.0)
+        typesafe._http_post_json("http://example.invalid", {}, {}, 1.0)
 
 
 def test_memory_projection_guards_do_not_expand_the_model_boundary() -> None:

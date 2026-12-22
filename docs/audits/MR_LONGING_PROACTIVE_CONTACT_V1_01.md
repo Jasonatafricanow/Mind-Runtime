@@ -2,8 +2,8 @@
 
 - **Task**: MR-LONGING-PROACTIVE-CONTACT-V1-01
 - **Type**: BOUNDED PRODUCTION IMPLEMENTATION
-- **Authoritative Repository**: `C:/projects/mind-runtime-main-merge`
-- **Worktree**: `C:/projects/mind-runtime-main-merge/.worktrees/mr-longing-proactive-contact-v1-01`
+- **Authoritative Repository**: `/workspace/mind-runtime`
+- **Worktree**: `/workspace/mind-runtime/.worktrees/mr-longing-proactive-contact-v1-01`
 - **Base HEAD**: `5f9635287e8774dd5f8c086bcbc0677b7a3786e7`
 - **W3 Merged Ancestry**: `386d3e8e19c01fb01ce01103c81e355c70b8a4f9`
 - **Branch**: `w/mr-longing-proactive-contact-v1-01`
@@ -15,7 +15,7 @@
 
 | Check | Result | Evidence |
 |---|---|---|
-| `git rev-parse --show-toplevel` | `C:/projects/mind-runtime-main-merge` | Authoritative merge repository |
+| `git rev-parse --show-toplevel` | `/workspace/mind-runtime` | Authoritative merge repository |
 | `git remote -v` | `origin https://github.com/Jasonatafricanow/Mind-Runtime.git` | Canonical origin |
 | Starting HEAD | `5f9635287e8774dd5f8c086bcbc0677b7a3786e7` | `feat(dynamics): freeze functional fast-state v1 registry` |
 | Integrated Ancestry | `386d3e8` | `fix(surface): close W3 authority and durability gaps` |

@@ -5,7 +5,7 @@
 **Type**: BOUNDED FAST-STATE CONSUMER BINDING & AUDIT FREEZE (QUESTION BRANCH ONLY)  
 **Base SHA**: `be16499d8a673940dba3e6196f51ff7dd79be054`  
 **Target Branch**: `w/mr-curiosity-proactive-inquiry-v1-01`  
-**Worktree**: `C:\workspace\mind-runtime\.worktrees\mr-curiosity-proactive-inquiry-v1-01`  
+**Worktree**: `/workspace/mind-runtime\.worktrees\mr-curiosity-proactive-inquiry-v1-01`  
 **Code Verdict**: `CURIOSITY_PROACTIVE_INQUIRY_V1_READY_CONFIG_PENDING`  
 **Branch Verdict**: `QUESTION_BRANCH_CLOSED_RETRIEVAL_BRANCH_DEFERRED`  
 

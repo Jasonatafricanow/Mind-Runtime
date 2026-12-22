@@ -4,13 +4,13 @@
 
 - Execution brief: GitHub issue #11, Gate B3. Historical source branch and
   preserved worktree: `w/mr-fast-function-v1-01` at
-  `C:\workspace\mind-runtime\.worktrees\mr-fast-function-v1-01`.
+  `/workspace/mind-runtime\.worktrees\mr-fast-function-v1-01`.
   Its clean source HEAD is `5f9635287e8774dd5f8c086bcbc0677b7a3786e7`,
   parent `17772842aaffd44c4ff1a643e9fa4621fa9e6652`.
 - Target current-main base: `664cded5cae036bbc8e6e35f546b70f6e29ac557`,
   after Gate B2 Surface and its evidence closure. Forward-port branch/worktree:
   `w/mr-migration-fast-function-gate-b3-20260925` at
-  `C:\workspace\mind-runtime\.worktrees\mr-migration-fast-function-gate-b3-20260925`.
+  `/workspace/mind-runtime\.worktrees\mr-migration-fast-function-gate-b3-20260925`.
 - Code, architecture, and test port: `19f2542ae041f82d3b29094fe5314229fe2738f0`.
   Additional registry rejection and inherited `Mapping.get` boundary tests:
   `aa42726b319b01c1c4aef1447e0188e0beaf02c3`.

@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from typing import Protocol, cast
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener
 
 from mind_runtime.decision.contracts import (
     DecisionAnswer,
@@ -18,6 +18,11 @@ from mind_runtime.decision.contracts import (
 from mind_runtime.decision.port import (
     DecisionModelInvalidResponse,
     DecisionModelUnavailable,
+)
+from mind_runtime.emotional_transition.provider import (
+    ProviderUnavailableError,
+    _NoRedirect,
+    validate_egress_url,
 )
 
 DEFAULT_TYPESAFE_ENDPOINT = "https://api.typesafe.ai/v1/systemone"
@@ -39,14 +44,19 @@ def _http_post_json(
     payload: Mapping[str, object],
     timeout: float,
 ) -> Mapping[str, object]:
+    try:
+        validate_egress_url(url, allowed_schemes=("http", "https"))
+    except ProviderUnavailableError as exc:
+        raise DecisionModelUnavailable("TypeSafe egress blocked") from exc
     request = Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode(),
         headers=dict(headers),
         method="POST",
     )
+    opener = build_opener(_NoRedirect())
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             raw = response.read()
     except (HTTPError, URLError, TimeoutError, OSError) as exc:
         raise DecisionModelUnavailable("TypeSafe request failed") from exc

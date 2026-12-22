@@ -75,7 +75,7 @@ WorkBench approval approved ≠ tool security policy bypassed
 Retrieved semantic Memory ≠ new Evidence or fresh user commitment
 ```
 
-真实场景：Agent 为用户完成初稿并发送给成员B。Workbench 可写“初稿已发送，等待反馈”；MR 可在未来感知到用户对反馈的真实评价。但是 `sendMessage` 返回成功**不自动说明**成员B满意，更不应凭操作回执强化 MR 的关系权重。
+真实场景：Agent 为用户完成初稿并发送给合作方。Workbench 可写“初稿已发送，等待反馈”；MR 可在未来感知到用户对反馈的真实评价。但是 `sendMessage` 返回成功**不自动说明**合作方满意，更不应凭操作回执强化 MR 的关系权重。
 
 ## 5. 主路径：自然交互 / 延迟审批 / 中断恢复
 

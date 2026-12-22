@@ -7,6 +7,7 @@ same checkout used by the Gateway composition seam before importing OW.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -14,10 +15,13 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _is_legacy_mr_path(entry: str) -> bool:
-    """Reject host-level editable paths from the retired common repository."""
+    """Reject host-level editable paths from a retired repository checkout."""
 
+    legacy_env = os.environ.get("MR_LEGACY_REPO_ROOT", "").strip()
+    if not legacy_env:
+        return False
     normalized = str(Path(entry)).replace("/", "\\").rstrip("\\").casefold()
-    legacy_root = str(Path(r"C:\workspace\mind-runtime")).replace("/", "\\").rstrip("\\").casefold()
+    legacy_root = str(Path(legacy_env)).replace("/", "\\").rstrip("\\").casefold()
     return normalized == legacy_root or normalized.startswith(legacy_root + "\\")
 
 

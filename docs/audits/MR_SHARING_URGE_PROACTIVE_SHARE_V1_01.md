@@ -6,7 +6,7 @@
 **Base SHA**: `87193868205931436568c0d2e7a14d0dc301f340`  
 **Code Freeze Candidate**: `3780d69eb8fc5b1e18e41d0a02117aa32ce137f8`  
 **Target Branch**: `w/mr-sharing-urge-proactive-share-v1-01`  
-**Worktree**: `C:\workspace\mind-runtime\.worktrees\mr-sharing-urge-proactive-share-v1-01`  
+**Worktree**: `/workspace/mind-runtime\.worktrees\mr-sharing-urge-proactive-share-v1-01`  
 **Code Verdict**: `SHARING_URGE_PROACTIVE_SHARE_V1_READY_CONFIG_PENDING`  
 **Final Freeze Verdict**: `SHARING_URGE_PROACTIVE_SHARE_V1_FROZEN_CONFIG_PENDING`  
 

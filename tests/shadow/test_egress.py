@@ -21,7 +21,7 @@ from mind_runtime.shadow.egress import (
 )
 from mind_runtime.shadow.redaction import hash_id, init_store
 
-KNOWN_NAMES = ("示例用户", "小宝", "老婆")
+KNOWN_NAMES = ("Alice", "Bob", "Carol")
 
 # Shape-valid but obviously synthetic fixtures; never real credentials.
 _AWS_LIKE = "AKIA" + "Q" * 16
@@ -78,20 +78,20 @@ def test_p2_otp_like_pin_refuses_egress_entirely() -> None:
     ],
 )
 def test_p4_no_secret_crosses_the_boundary(secret: str, label: str) -> None:
-    message = f"老婆提醒我更新{secret}"
+    message = f"Carol提醒我更新{secret}"
     projection = sanitize_record(
         message, record_id="p4", source_type="shadow_event", known_names=KNOWN_NAMES
     )
     payload = json.dumps(dataclasses.asdict(projection), ensure_ascii=False)
     # neither the secret nor the protected person terms appear anywhere
     assert secret not in payload
-    assert "老婆" not in payload
+    assert "Carol" not in payload
     assert label in projection.redactions
 
 
 def test_p3_export_copy_does_not_mutate_canonical_source(tmp_path: Path) -> None:
     db = tmp_path / "shadow.db"
-    _seed_event(db, 11, "示例用户的电话13812345678")
+    _seed_event(db, 11, "Alice的电话13812345678")
     before = _read_row(db, 11)
 
     projection = sanitize_record(
@@ -105,11 +105,11 @@ def test_p3_export_copy_does_not_mutate_canonical_source(tmp_path: Path) -> None
     assert "[PHONE]" in projection.text
 
     # canonical row re-read after export: unchanged, still private-canonical
-    assert _read_row(db, 11) == before == "示例用户的电话13812345678"
+    assert _read_row(db, 11) == before == "Alice的电话13812345678"
 
 
 def test_p5_sanitization_is_idempotent() -> None:
-    raw = f"小宝找示例用户拿了{_SK_LIKE}登录13812345678"
+    raw = f"Bob找Alice拿了{_SK_LIKE}登录13812345678"
     once = sanitize_record(raw, record_id="r", source_type="t", known_names=KNOWN_NAMES)
     twice = sanitize_record(once.text, record_id="r", source_type="t", known_names=KNOWN_NAMES)
     # re-projecting a sanitized copy neither changes the artifact nor finds
@@ -122,7 +122,7 @@ def test_p5_sanitization_is_idempotent() -> None:
 
 def test_p6_provenance_locates_source_without_leaking(tmp_path: Path) -> None:
     db = tmp_path / "shadow.db"
-    _seed_event(db, 77, "老婆的手机13812345678")
+    _seed_event(db, 77, "Carol的手机13812345678")
     canonical = _read_row(db, 77)
 
     projection = sanitize_record(
@@ -143,7 +143,7 @@ def test_p6_provenance_locates_source_without_leaking(tmp_path: Path) -> None:
     assert projection.policy_version == POLICY_VERSION
     assert _read_row(db, 77) == canonical
     # ...but not reversible leaking: no secret values, no person semantics
-    for forbidden in ("老婆", "示例用户", "13812345678"):
+    for forbidden in ("Carol", "Alice", "13812345678"):
         assert forbidden not in payload
     assert "person" in projection.redactions
     assert "phone" in projection.redactions

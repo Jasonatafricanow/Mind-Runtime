@@ -4,7 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>MR 观察窗 — 交互时间线</title>
-<link rel="stylesheet" href="/static/style.css">\n<script src="/static/display_zh.js"></script>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/display_zh.js"></script>
 </head>
 <body class="theme-dark">
 
@@ -68,13 +69,13 @@ function render() {
       return `<span class="dim" title="${esc(d.dimension)}">${esc(OWDisplay.shortDimension(d.dimension))} ${sign}${d.delta.toFixed(3)}</span>`;
     }).join(' · ');
     const decisions = `${t.applied}/${t.decisions} 已应用`;
-    return `<div class="turn-row" onclick="openTurn('${esc(t.interaction_id)}')">
+    return `<div class="turn-row" data-interaction-id="${esc(t.interaction_id)}">
       <div>
-        <span class="turn-ts">${formatTs(t.created_at)}</span>
+        <span class="turn-ts">${esc(formatTs(t.created_at))}</span>
         <span class="turn-comp ${compCls}" title="${esc(t.composition)}">${esc(OWDisplay.displayStatus(t.composition))}</span>
         <span class="mono" style="font-size:11px; color:var(--dim)">ix:${esc(t.interaction_id)}</span>
       </div>
-      <div class="dim">decisions: ${decisions}${t.abstained > 0 ? ` &nbsp; <span class="badge badge-abstained">abstained: ${t.abstained}</span>` : ''}</div>
+      <div class="dim">decisions: ${esc(decisions)}${t.abstained > 0 ? ` &nbsp; <span class="badge badge-abstained">abstained: ${esc(t.abstained)}</span>` : ''}</div>
       <div class="turn-dims">${dimSummary || '<span class="dim">（无维度变化）</span>'}</div>
     </div>`;
   }).join('');
@@ -96,7 +97,7 @@ function showModal(turn) {
     const cls = d.applied ? 'badge-applied' : 'badge-abstained';
     const lbl = d.applied ? 'APPLIED' : 'ABSTAINED';
     return `<tr>
-      <td>${d.decision_index}</td>
+      <td>${esc(d.decision_index)}</td>
       <td><span class="badge ${cls}">${lbl}</span></td>
       <td class="mono">${esc(d.rule_id)}</td>
       <td class="mono">${esc(d.appraisal_id)}</td>
@@ -132,11 +133,11 @@ function showModal(turn) {
   const abst = (turn.abstention_reasons || []).length
     ? `<div class="dim mt8"><b>弃权原因：</b> ${(turn.abstention_reasons || []).map(r => esc(OWDisplay.displayReason(r))).join('、')}</div>` : '';
   const html = `
-    <div style="position:fixed; inset:0; background:rgba(0,0,0,0.7); z-index:100; padding:24px; overflow:auto">
+    <div class="turn-modal-backdrop" style="position:fixed; inset:0; background:rgba(0,0,0,0.7); z-index:100; padding:24px; overflow:auto">
       <div style="background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:20px; max-width:1000px; margin:0 auto">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px">
           <h2 style="font-family:var(--mono); font-size:14px; color:var(--accent)">TURN ${esc(turn.interaction_id)}</h2>
-          <button onclick="this.closest('[style*=fixed]').remove()" style="background:var(--border); color:var(--text); border:none; padding:4px 10px; border-radius:4px; cursor:pointer">×</button>
+          <button class="turn-modal-close" style="background:var(--border); color:var(--text); border:none; padding:4px 10px; border-radius:4px; cursor:pointer">×</button>
         </div>
         <div class="dim mb8">
           <span class="turn-comp ${turn.composition === 'ON' ? 'comp-ON' : 'comp-OFF'}" title="${esc(turn.composition)}">${esc(OWDisplay.displayStatus(turn.composition))}</span>
@@ -184,10 +185,26 @@ function formatTs(s) {
 
 function esc(s) {
   if (s == null) return '';
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 document.getElementById('filter-comp').addEventListener('change', render);
+document.getElementById('turns-list').addEventListener('click', (ev) => {
+  const row = ev.target && ev.target.closest ? ev.target.closest('.turn-row[data-interaction-id]') : null;
+  if (row) openTurn(row.dataset.interactionId);
+});
+document.body.addEventListener('click', (ev) => {
+  const closeBtn = ev.target && ev.target.closest ? ev.target.closest('.turn-modal-close') : null;
+  if (closeBtn) {
+    const backdrop = closeBtn.closest('.turn-modal-backdrop');
+    if (backdrop) backdrop.remove();
+  }
+});
 load();
 pollTimer = setInterval(load, 1500);
 window.addEventListener('pagehide', () => { if (pollTimer) clearInterval(pollTimer); });

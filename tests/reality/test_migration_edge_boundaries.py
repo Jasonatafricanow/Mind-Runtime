@@ -2,6 +2,7 @@
 
 import io
 import json
+import socket
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
@@ -42,13 +43,19 @@ def test_optional_provider_parses_only_bounded_arrays(
 ) -> None:
     calls: list[tuple[str, float, dict[str, object]]] = []
 
-    def fake_urlopen(request: urllib.request.Request, timeout: float) -> io.BytesIO:
-        calls.append((request.full_url, timeout, json.loads(request.data or b"{}")))
-        return io.BytesIO(
-            json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
-        )
+    class _FakeOpener:
+        def open(self, request: urllib.request.Request, timeout: float) -> io.BytesIO:
+            calls.append((request.full_url, timeout, json.loads(request.data or b"{}")))
+            return io.BytesIO(
+                json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+            )
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _FakeOpener())
     provider = OpenAICompatRealityExtractor(
         base_url="https://example.invalid/v1/", model="bounded-model", timeout=4.0
     )
@@ -72,13 +79,19 @@ def test_optional_provider_parses_only_bounded_arrays(
 def test_optional_provider_failure_returns_no_proposals(
     monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    def fake_urlopen(request: urllib.request.Request, timeout: float) -> io.BytesIO:
-        del request, timeout
-        if failure == "offline":
-            raise urllib.error.URLError("offline")
-        return io.BytesIO(b"not json")
+    class _FakeOpener:
+        def open(self, request: urllib.request.Request, timeout: float) -> io.BytesIO:
+            del request, timeout
+            if failure == "offline":
+                raise urllib.error.URLError("offline")
+            return io.BytesIO(b"not json")
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _FakeOpener())
     provider = OpenAICompatRealityExtractor(base_url="https://example.invalid/v1", model="m")
     assert provider.extract("复合叙述") == ()
 

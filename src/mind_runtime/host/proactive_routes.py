@@ -478,7 +478,7 @@ def register_proactive_routes(
     app: FastAPI,
     *,
     pool: MultiAgentRuntimePool,
-    authorize_request: Callable[..., None],
+    authorize_request: Callable[..., Any],
     resolve_slot: Callable[[str], _AgentSlot],
     pending_turn_cls: type[_PendingProactiveTurn],
     affect_shift_cues_fn: Callable[[_AgentSlot, datetime], tuple[str, ...]],

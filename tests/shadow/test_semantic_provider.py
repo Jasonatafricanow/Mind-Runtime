@@ -301,9 +301,9 @@ def test_s8_local_policy_sees_private_text_verbatim() -> None:
     guarded = _guarded(EgressMode.EXPLICITLY_ALLOWED_PRIVATE_CONTEXT)
     inner = StaticListProvider(batches=[[dict(OK_CANDIDATE)]], guarded=guarded, capture=captured)
     inner.propose(
-        observations=(_obs(text="小宝在示例用户家吃饭"),), context=_situation(), scope=_scope()
+        observations=(_obs(text="Bob在Alice家吃饭"),), context=_situation(), scope=_scope()
     )
-    assert captured and captured[0][0].value["text"] == "小宝在示例用户家吃饭"  # type: ignore[index]
+    assert captured and captured[0][0].value["text"] == "Bob在Alice家吃饭"  # type: ignore[index]
 
 
 def test_s9_remote_disabled_policy_blocks_before_any_activity() -> None:
@@ -331,10 +331,10 @@ def test_s9_remote_disabled_policy_blocks_before_any_activity() -> None:
 
 def test_s10_sanitized_mode_codes_names_keeps_shape() -> None:
     captured: list[tuple[Observation, ...]] = []
-    guarded = _guarded(EgressMode.SANITIZED, names=("示例用户", "小宝"))
+    guarded = _guarded(EgressMode.SANITIZED, names=("Alice", "Bob"))
     inner = StaticListProvider(batches=[[dict(OK_CANDIDATE)]], guarded=guarded, capture=captured)
     inner.propose(
-        observations=(_obs(text="小宝和示例用户吵架了"),), context=_situation(), scope=_scope()
+        observations=(_obs(text="Bob和Alice吵架了"),), context=_situation(), scope=_scope()
     )
     sent_text = captured[0][0].value["text"]  # type: ignore[index]
     assert sent_text == "<person:2>和<person:1>吵架了"
@@ -777,7 +777,7 @@ def test_openai_adapter_happy_path_parses_chat_envelope() -> None:
 
 
 def test_guarded_egress_observations_non_mapping_payload_untouched() -> None:
-    guarded = _guarded(EgressMode.SANITIZED, names=("示例用户",))
+    guarded = _guarded(EgressMode.SANITIZED, names=("Alice",))
     obs = _obs(value=("tuple", "payload"))
     out = guarded.egress_observations((obs,))
     value = out[0].value
@@ -966,7 +966,7 @@ def test_egress_text_passthrough_when_not_sanitized() -> None:
     policy = ModelEgressPolicy(
         mode=EgressMode.EXPLICITLY_ALLOWED_PRIVATE_CONTEXT, provider_name="unit"
     )
-    assert _egress_text("小宝原文", policy) == "小宝原文"
+    assert _egress_text("Bob原文", policy) == "Bob原文"
 
 
 def test_transport_non_dict_envelope_rejected(monkeypatch: pytest.MonkeyPatch) -> None:

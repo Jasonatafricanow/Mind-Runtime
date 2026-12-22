@@ -4,7 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>MR 观察窗 — 概览</title>
-<link rel="stylesheet" href="/static/style.css?v=20261214">\n<script src="/static/display_zh.js"></script>
+<link rel="stylesheet" href="/static/style.css?v=20261214">
+<script src="/static/display_zh.js"></script>
 <style>
 .bundle-header-card {
   background: var(--surface);
@@ -310,7 +311,7 @@
       <div class="states-header">
         <div class="card-title" style="margin-bottom: 0;">当前权威状态</div>
         <label class="debug-toggle-label">
-          <input type="checkbox" id="toggle-debug-states" onchange="renderAllStates()">
+          <input type="checkbox" id="toggle-debug-states">
           显示调试 / 占位项
         </label>
       </div>
@@ -427,7 +428,7 @@ function renderInteractionQuantification(q) {
       <div class="iq-kpi"><div class="iq-kpi-label">近 24h</div><div class="iq-kpi-val">${ix24}</div></div>
     </div>
     <div class="iq-meter-row">
-      <span>近 7 天热度（72h 衰减，${q.interaction_count || 0} 轮）</span>
+      <span>近 7 天热度（72h 衰减，${esc(q.interaction_count || 0)} 轮）</span>
       <span class="badge badge-ready">${esc(tier)} · ${pct.toFixed(1)}%</span>
     </div>
     <div class="iq-meter-track"><div class="iq-meter-fill" style="width:${pct}%"></div></div>
@@ -556,7 +557,7 @@ function renderAllStates() {
 function renderSingleStateRow(s) {
   const isNotEst = s.status === 'not established' || s.value == null;
   const shortName = s.display_name || s.dimension.split('.').pop();
-  const verBadge = s.version != null ? `<span class="dim" style="font-size:10px;"> v${s.version}</span>` : '';
+  const verBadge = s.version != null ? `<span class="dim" style="font-size:10px;"> v${esc(s.version)}</span>` : '';
 
   let valHtml = '';
   let deltaHtml = '';
@@ -640,7 +641,7 @@ function renderLastTurn(turn) {
 function renderLastAppraisal(a) {
   const el = document.getElementById('last-appraisal');
   if (!a) { el.innerHTML = '<div class="empty">—</div>'; return; }
-  const pol = `polarity-${a.polarity || 'neutral'}`;
+  const pol = `polarity-${esc(a.polarity || 'neutral')}`;
   el.innerHTML = `<div class="mono" style="font-size:11px">
     <span class="${pol}" title="${esc(a.polarity || '?')}">${esc(OWDisplay.displayCode(a.polarity || '?'))}</span>
     &nbsp; 权威级别：<span class="dim" title="${esc(a.authority)}">${esc(OWDisplay.displayCode(a.authority))}</span>
@@ -677,8 +678,16 @@ function renderLastChange(c) {
 
 function esc(s) {
   if (s == null) return '';
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
+
+const toggleDebugEl = document.getElementById('toggle-debug-states');
+if (toggleDebugEl) toggleDebugEl.addEventListener('change', renderAllStates);
 
 load();
 pollTimer = setInterval(load, 1500);

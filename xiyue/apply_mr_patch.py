@@ -20,12 +20,14 @@ patch template, failing closed on drift.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-LEGACY_ROOT = Path(r"C:\workspace\mind-runtime")
+_LEGACY_ROOT_ENV = os.environ.get("MR_LEGACY_REPO_ROOT", "").strip()
+LEGACY_ROOT: Path | None = Path(_LEGACY_ROOT_ENV) if _LEGACY_ROOT_ENV else None
 TEMPLATE = Path(__file__).resolve().parent / "patches" / "hermes-0.19.0-mr-current.patch.template"
 BEGIN_MARKER = "Xiyue MR seam: begin_turn + inject bounded context (HI-2)"
 COMMIT_MARKER = "Xiyue MR seam: commit/abort (HI-2)"
@@ -46,6 +48,8 @@ def _literal(value: Path) -> str:
 
 
 def _contains_legacy_path(source: str) -> bool:
+    if LEGACY_ROOT is None:
+        return False
     needle = str(LEGACY_ROOT).replace("/", "\\").casefold()
     normalized = source.replace("/", "\\").casefold()
     return needle in normalized
@@ -54,22 +58,23 @@ def _contains_legacy_path(source: str) -> bool:
 def _rewrite_current(source: str, repo_root: Path, hermes_site_packages: Path) -> str:
     """Rewrite an already-installed seam without changing its behavior."""
 
+    if LEGACY_ROOT is not None:
+        legacy_escaped = re.escape(str(LEGACY_ROOT))
+        source = re.sub(
+            rf"^\s*_mr_sys\.path\.insert\(0, r'{legacy_escaped}\\.venv\\Lib\\site-packages'\)\r?\n",
+            lambda _: f"_mr_sys.path.insert(0, {_literal(hermes_site_packages)})\n",
+            source,
+            flags=re.MULTILINE,
+        )
     source = re.sub(
-        (
-            r"^\s*_mr_sys\.path\.insert\(0, r'C:\\workspace\\mind-runtime\\"
-            r"\.venv\\Lib\\site-packages'\)\r?\n"
-        ),
-        lambda _: f"_mr_sys.path.insert(0, {_literal(hermes_site_packages)})\n",
+        r"(_mr_sys\.path\.insert\(0, )r'[^']+[/\\]src'(\))",
+        lambda m: f"{m.group(1)}{_literal(repo_root / 'src')}{m.group(2)}",
         source,
-        flags=re.MULTILINE,
     )
-    source = source.replace(
-        r"r'C:\workspace\mind-runtime\src'",
-        _literal(repo_root / "src"),
-    )
-    source = source.replace(
-        r"r'C:\workspace\mind-runtime\xiyue'",
-        _literal(repo_root / "xiyue"),
+    source = re.sub(
+        r"(_mr_sys\.path\.insert\(0, )r'[^']+[/\\]xiyue'(\))",
+        lambda m: f"{m.group(1)}{_literal(repo_root / 'xiyue')}{m.group(2)}",
+        source,
     )
     if "process_body_response" not in source:
         line_ending = "\r\n" if "\r\n" in source else "\n"

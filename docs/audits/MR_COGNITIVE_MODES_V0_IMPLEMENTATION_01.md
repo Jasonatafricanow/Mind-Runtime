@@ -16,10 +16,10 @@
 
 | Item | Verification Result |
 |---|---|
-| Repository Root | `C:/projects/mind-runtime-main-merge` |
+| Repository Root | `/workspace/mind-runtime` |
 | Canonical Branch | `main` |
 | Base HEAD | `17772842aaffd44c4ff1a643e9fa4621fa9e6652` |
-| Legacy Repository | `C:\workspace\mind-runtime` (archaeology only; unused) |
+| Legacy Repository | `/workspace/legacy-mind-runtime` (archaeology only; unused) |
 | Worktree Environment | Verified via `git worktree list` |
 
 ---

@@ -5,7 +5,7 @@
 **Type**: AUDIT-FIRST FAST-STATE CONSUMER CLOSURE  
 **Base SHA**: `a83922cc5cadf123abc113d6103552d8d5214adb`  
 **Target Branch**: `w/mr-anger-boundary-confrontation-v1-01`  
-**Worktree**: `C:\workspace\mind-runtime\.worktrees\mr-anger-boundary-confrontation-v1-01`  
+**Worktree**: `/workspace/mind-runtime\.worktrees\mr-anger-boundary-confrontation-v1-01`  
 **Code Verdict**: `ANGER_EXPRESSION_CLOSED_INTENT_DEFERRED`  
 **Expression Branch Verdict**: `CLOSED`  
 **Intent Branch Verdict**: `DEFERRED_NO_BOUNDARY_EVENT_TO_INTENT_AUTHORITY`  

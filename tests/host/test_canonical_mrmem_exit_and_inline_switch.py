@@ -258,7 +258,7 @@ def test_canonical_explicit_write_and_search_zero_llm(
                     "occurred_at": "2026-12-19T02:15:00+00:00",
                     "items": [
                         {
-                            "summary": "用户计划周末去杭州西湖骑行放松",
+                            "summary": "用户计划周末去滨海公园骑行放松",
                             "kind": "event",
                             "facets": ["出行计划"],
                         },
@@ -291,14 +291,14 @@ def test_canonical_explicit_write_and_search_zero_llm(
             # 4) Canonical search exit retrieves newly written standing + episodic memories
             sr = client.post(
                 "/v1/agents/xiyue/memory/search",
-                json={"query": "海鲜过敏 西湖骑行", "top_k": 6},
+                json={"query": "海鲜过敏 公园骑行", "top_k": 6},
             )
             assert sr.status_code == 200
             sdata = sr.json()
             assert sdata["ok"] is True
             joined = "\n".join(str(it.get("content") or "") for it in sdata["items"])
             assert "贝类" in joined
-            assert "西湖骑行" in joined
+            assert "公园骑行" in joined
             assert llm_calls == []
         finally:
             pool.close()

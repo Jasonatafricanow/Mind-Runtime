@@ -45,15 +45,15 @@ def _seed_one_event(
 
 
 def test_restore_names_reverses_person_codes() -> None:
-    restored = _restore_names("哄<person:2>睡觉", ("示例用户", "小宝"))
-    assert restored == "哄小宝睡觉"
+    restored = _restore_names("哄<person:2>睡觉", ("Alice", "宝宝"))
+    assert restored == "哄宝宝睡觉"
 
 
 def test_extract_matches_plaintext_names(tmp_path: Path) -> None:
     """Private mode (keep_names=True): corpus stores plaintext person names."""
     shadow_db = tmp_path / "shadow.db"
     states_db = tmp_path / "states.db"
-    _seed_one_event(shadow_db, 1, "我去哄小宝睡觉了")
+    _seed_one_event(shadow_db, 1, "我去哄宝宝睡觉了")
     stats = extract_states(shadow_db, states_db)
     assert stats["states"] == 1
     states = active_states(states_db)
@@ -64,7 +64,7 @@ def test_extract_tolerates_person_codes_without_known_names(tmp_path: Path) -> N
     """Export mode: <person:N> codes stay on disk; rules tolerate the token."""
     shadow_db = tmp_path / "shadow.db"
     states_db = tmp_path / "states.db"
-    # seed export-mode text: <person:2> stands for 小宝; no restore available
+    # seed export-mode text: <person:2> stands for a redacted child name; no restore available
     _seed_one_event(shadow_db, 2, "我去哄<person:2>睡觉了")
     stats = extract_states(shadow_db, states_db)
     assert stats["states"] == 1
@@ -77,7 +77,7 @@ def test_extract_matches_coded_corpus_with_known_names(tmp_path: Path) -> None:
     shadow_db = tmp_path / "shadow.db"
     states_db = tmp_path / "states.db"
     _seed_one_event(shadow_db, 3, "我去哄<person:2>睡觉了")
-    stats = extract_states(shadow_db, states_db, known_names=("示例用户", "小宝"))
+    stats = extract_states(shadow_db, states_db, known_names=("Alice", "宝宝"))
     assert stats["states"] == 1
     states = active_states(states_db)
     assert any(s[1] == "child_sleep" for s in states)
@@ -88,7 +88,7 @@ def test_extract_skips_rows_without_rule_hits(tmp_path: Path) -> None:
     shadow_db = tmp_path / "shadow.db"
     states_db = tmp_path / "states.db"
     _seed_one_event(shadow_db, 20, "今天天气不错心情平静")
-    _seed_one_event(shadow_db, 21, "我去哄小宝睡觉了")
+    _seed_one_event(shadow_db, 21, "我去哄宝宝睡觉了")
     stats = extract_states(shadow_db, states_db)
     assert stats == {"scanned": 2, "states": 1}
     states = active_states(states_db)
@@ -104,13 +104,13 @@ def test_private_cognition_keeps_persons_distinguishable(tmp_path: Path) -> None
     """
     shadow_db = tmp_path / "shadow.db"
     states_db = tmp_path / "states.db"
-    _seed_one_event(shadow_db, 10, "示例用户在加班写代码")
-    _seed_one_event(shadow_db, 11, "我去哄小宝睡觉了")
+    _seed_one_event(shadow_db, 10, "Alice在加班写代码")
+    _seed_one_event(shadow_db, 11, "我去哄宝宝睡觉了")
     with sqlite3.connect(str(shadow_db)) as con:
         rows = con.execute("SELECT redacted_text FROM shadow_events ORDER BY content_id").fetchall()
     texts = [str(r[0]) for r in rows]
-    assert "示例用户" in texts[0] and "示例用户" not in texts[1]
-    assert "小宝" in texts[1] and "小宝" not in texts[0]
+    assert "Alice" in texts[0] and "Alice" not in texts[1]
+    assert "宝宝" in texts[1] and "宝宝" not in texts[0]
     extract_states(shadow_db, states_db)
     states = {s[1]: s[2] for s in active_states(states_db)}
     assert states["working"] == "working"

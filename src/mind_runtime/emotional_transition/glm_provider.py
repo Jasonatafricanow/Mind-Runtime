@@ -37,8 +37,17 @@ from mind_runtime.emotional_transition.semantic import (
     SemanticCandidateProvider,
 )
 
+_DEFAULT_GLM_HOST = "open.bigmodel.cn"
+_DEFAULT_GLM_ALLOWED_HOSTS: tuple[str, ...] = (_DEFAULT_GLM_HOST,)
 GLM_URL = os.environ.get("GLM_URL", "https://open.bigmodel.cn/api/paas/v4/chat/completions")
 GLM_MODEL = os.environ.get("GLM_MODEL", "glm-4.5-air")
+
+
+def _validate_glm_egress(url: str) -> None:
+    """Validate GLM egress URL; only the default BigModel host uses static allowlist."""
+    host = (urlsplit(url).hostname or "").lower()
+    allowed_hosts = _DEFAULT_GLM_ALLOWED_HOSTS if host == _DEFAULT_GLM_HOST else ()
+    validate_egress_url(url, allowed_hosts=allowed_hosts)
 
 #: Compatibility examples only; ADR-0027 does not make recipes an ontology.
 CANONICAL_EVENT_KINDS = (
@@ -359,10 +368,7 @@ class GLMSemanticProvider(_OpenAICompatSemanticProvider):
         }
         import urllib.request
 
-        validate_egress_url(
-            self._endpoint_url,
-            allowed_hosts=(urlsplit(self._endpoint_url).hostname or "",),
-        )
+        _validate_glm_egress(self._endpoint_url)
         req = urllib.request.Request(
             self._endpoint_url,
             data=json.dumps(body).encode(),

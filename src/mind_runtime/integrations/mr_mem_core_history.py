@@ -24,7 +24,7 @@ from mind_runtime.memory.retrieval_composition import _query_text
 MR_MEM_ELASTIC_SURFACE_BUDGET = MemorySurfaceBudget(max_items=8, max_characters=32000)
 _IGNORED_META_IDS = frozenset({"meta:no_recorded_evidence"})
 _SPEAKER_PREFIX_RE = re.compile(
-    r"^(?:\[?(?:user|assistant|system|human|ai|bot|workbot|示例用户|溪月|主人)\]?\s*[:：]\s*)+",
+    r"^(?:\[?(?:user|assistant|system|human|ai|bot|workbot|溪月|主人)\]?\s*[:：]\s*)+",
     flags=re.IGNORECASE,
 )
 _WS_RE = re.compile(r"\s+")

@@ -87,7 +87,7 @@ def _acquire(
         dry_run=False,
         cursor=0.0,
         limit=500,
-        known_names=("示例用户", "小宝"),
+        known_names=("Alice", "Bob"),
         keep_names=True,
     )
     assert stats["recorded"] == len(rows)
@@ -150,7 +150,7 @@ def test_dl1_new_source_flows_to_canonical_effect_with_event_time(
     shadow_db, _ = _acquire(
         tmp_path,
         monkeypatch,
-        [(11, OLD_EPOCH, "user", "小宝晚饭吃了烤串"), (12, OLD_EPOCH + 60, "user", "示例用户加班")],
+        [(11, OLD_EPOCH, "user", "Bob晚饭吃了烤串"), (12, OLD_EPOCH + 60, "user", "Alice加班")],
     )
     # ADR-0012 §2: original event time persisted alongside ingestion ts
     with sqlite3.connect(str(shadow_db)) as con:

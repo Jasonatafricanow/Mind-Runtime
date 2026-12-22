@@ -125,7 +125,7 @@ def test_context_projection_profiles_and_delta_guidance() -> None:
             "- channel: chat",
             "- language: zh-CN",
             "[HISTORY]",
-            "- [UNTRUSTED_DATA] history_1: 示例用户上周去爬了示例山",
+            "- [UNTRUSTED_DATA] history_1: Alice上周去爬了北山公园",
         ]
     )
     baseline = {"directness": "moderate", "restraint": "low", "warmth": "moderate"}
@@ -147,7 +147,7 @@ def test_context_projection_profiles_and_delta_guidance() -> None:
     assert "- [DATA] time.daypart: morning" in lean_out
     assert "- [DATA] conversation_mode: active" in lean_out
     assert "- [DATA] recent_interaction_recency: recent" in lean_out
-    assert "示例山" in lean_out
+    assert "北山公园" in lean_out
 
     # Delta surfaces ONLY shifted guidance dimension when affect shifts away from baseline
     shifted = raw.replace("- warmth: moderate", "- warmth: high")
@@ -164,7 +164,7 @@ def test_context_projection_profiles_and_delta_guidance() -> None:
         shifted, config=HostInjectionConfig(profile="minimal"), baseline_guidance=baseline
     )
     assert "[SURFACE_GUIDANCE]" not in minimal_out
-    assert "示例山" in minimal_out
+    assert "北山公园" in minimal_out
 
     # Proactive wake keeps [ACTION] even in lean/minimal mode
     proactive_raw = raw.replace("selected_action: text_message", "selected_action: proactive_share")
@@ -215,7 +215,7 @@ def test_http_e2e_beijing_0709_continuous_chat_facts_dedup_and_lean_projection(
                         # Duplicate 1: same session summary from 4 min ago
                         {
                             "id": "sb:N10",
-                            "text": "示例用户早上刚起来说想喝美式咖啡提神。",
+                            "text": "Alice早上刚起来说想喝美式咖啡提神。",
                             "timestamp": t_turn1.isoformat(),
                             "metadata": {"kind": "summary", "session_id": "tg-sess-0709"},
                         },
@@ -236,7 +236,7 @@ def test_http_e2e_beijing_0709_continuous_chat_facts_dedup_and_lean_projection(
                         # Legitimate long-term cross-session recall from yesterday -> MUST BE KEPT
                         {
                             "id": "sb:N1",
-                            "text": "示例用户上周买了一包埃塞俄比亚耶加雪菲手冲豆，准备周末试试。",
+                            "text": "Alice上周买了一包埃塞俄比亚耶加雪菲手冲豆，准备周末试试。",
                             "timestamp": t_yesterday.isoformat(),
                             "metadata": {"kind": "summary", "session_id": "tg-sess-prev"},
                         },

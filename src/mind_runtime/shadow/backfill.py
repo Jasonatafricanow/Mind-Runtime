@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 from mind_runtime.shadow.classifier import classify
@@ -22,16 +23,16 @@ from mind_runtime.shadow.runner import gate_enabled, shadow_db_path
 from mind_runtime.shadow.sources.hermes import HermesMessageSource
 
 DEFAULT_STATE_DB = str(Path.home() / ".hermes" / "profiles" / "xiyue" / "state.db")
-# Names we always code out of shadow-learned content.
-KNOWN_NAMES = (
-    "示例用户",
-    "小宝",
-    "溪月",
-    "老婆",
-    "心潮",
-    "示例园",
-    "示例居",
-)
+
+
+def load_known_names() -> tuple[str, ...]:
+    """Load optional comma-separated person/place names to redact from MR_SHADOW_KNOWN_NAMES."""
+    raw = os.environ.get("MR_SHADOW_KNOWN_NAMES", "")
+    return tuple(name.strip() for name in raw.split(",") if name.strip())
+
+
+# Names coded out of shadow-learned content (empty by default; set MR_SHADOW_KNOWN_NAMES).
+KNOWN_NAMES: tuple[str, ...] = load_known_names()
 
 
 def run_backfill(
@@ -152,7 +153,7 @@ def main() -> None:
         dry_run=args.dry_run,
         cursor=args.cursor,
         limit=args.limit,
-        known_names=KNOWN_NAMES,
+        known_names=load_known_names(),
     )
     print(f"backfill: gate={gate_enabled()} dry={args.dry_run} stats={stats}")
     if not args.dry_run and gate_enabled():

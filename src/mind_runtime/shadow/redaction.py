@@ -86,7 +86,7 @@ def sensitive_labels(text: str) -> tuple[str, ...]:
 def redact_text(text: str, known_names: tuple[str, ...] = ()) -> str:
     """Replace sensitive plaintext with redaction tokens.
 
-    known_names: explicit person/place names to code (e.g. ("示例用户", "小宝")).
+    known_names: explicit person/place names to code (e.g. ("Alice", "Bob")).
     Order matters: longest/named replacements first to avoid golden-rule
     conflicts (a name inside an address should still be coded).
     """

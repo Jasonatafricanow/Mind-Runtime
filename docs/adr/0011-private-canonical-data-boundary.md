@@ -10,7 +10,7 @@ The D11L shadow pipeline originally coded every person name to
 every event). This broke downstream consumers that need real names:
 
 1. State-extraction rules such as
-   `哄(?:<person:\d+>|小宝|她).{0,6}睡` had to guess around tokens, and any
+   `哄(?:<person:\d+>|宝宝|孩子|她|他).{0,6}睡` had to guess around tokens, and any
    future rule needing an exact name could never match.
 2. The private companion runtime is the canonical cognition consumer of this
    corpus; AGENTS.md §7 (data privacy boundary) explicitly allows the private

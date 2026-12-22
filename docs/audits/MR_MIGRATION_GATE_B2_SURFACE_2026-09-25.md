@@ -6,9 +6,9 @@
   `386d3e8d8e49a1f2d8e9d6d4e18641ed2d0c504e`; W3 delta begins after
   `ee6b25d535ffc3e3b1e0f37c567ab5572049b0ea`. Source branch/worktree:
   `w/mr-w3-e-authority-hardening-01` at
-  `C:\workspace\mind-runtime\.worktrees\mr-w3-e-authority-hardening-01`.
+  `/workspace/mind-runtime\.worktrees\mr-w3-e-authority-hardening-01`.
 - Forward-port branch/worktree: `w/mr-migration-surface-gate-b2-20260925`,
-  `C:\workspace\mind-runtime\.worktrees\mr-migration-surface-gate-b2-20260925`.
+  `/workspace/mind-runtime\.worktrees\mr-migration-surface-gate-b2-20260925`.
   Initial target main base: `26305fefec3a81fa77688eb42d28c7d8f0dd7102`,
   containing merged Gate A/B1 and their evidence correction PR #14. Current
   target main base: `478860257fa494c4801a9c565fa9b578fa315d82`.

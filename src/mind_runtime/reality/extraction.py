@@ -20,6 +20,11 @@ from typing import Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
 
 from mind_runtime.contracts import Evidence, Observation
+from mind_runtime.emotional_transition.provider import (
+    ProviderUnavailableError,
+    _NoRedirect,
+    validate_egress_url,
+)
 from mind_runtime.facts.ports import (
     FactAdmissionDisposition,
     FactIngestPort,
@@ -131,8 +136,14 @@ class OpenAICompatRealityExtractor:
             "temperature": 0.0,
             "max_tokens": 512,
         }
+        url = f"{self.base_url}/chat/completions"
+        try:
+            validate_egress_url(url, allowed_schemes=("http", "https"))
+        except ProviderUnavailableError as exc:
+            _logger.warning("reality structured extraction egress blocked: %s", type(exc).__name__)
+            return ()
         request = urllib.request.Request(
-            f"{self.base_url}/chat/completions",
+            url,
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
@@ -140,8 +151,9 @@ class OpenAICompatRealityExtractor:
             },
             method="POST",
         )
+        opener = urllib.request.build_opener(_NoRedirect())
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with opener.open(request, timeout=self.timeout) as response:
                 response_payload = json.loads(response.read().decode("utf-8"))
             content = response_payload["choices"][0]["message"]["content"]
             text_payload = str(content).strip()

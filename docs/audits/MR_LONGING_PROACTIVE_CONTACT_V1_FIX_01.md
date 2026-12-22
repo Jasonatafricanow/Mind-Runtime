@@ -2,8 +2,8 @@
 
 - **Task**: MR-LONGING-PROACTIVE-CONTACT-V1-FIX-01
 - **Type**: BOUNDED ARCHITECTURE CORRECTION + PRODUCTION FIX
-- **Authoritative Repository**: `C:/projects/mind-runtime-main-merge`
-- **Worktree**: `C:/projects/mind-runtime-main-merge/.worktrees/mr-longing-proactive-contact-v1-01`
+- **Authoritative Repository**: `/workspace/mind-runtime`
+- **Worktree**: `/workspace/mind-runtime/.worktrees/mr-longing-proactive-contact-v1-01`
 - **Base HEAD**: `016fbbe3e34b6f82c92b1280b0f581e46417c8da` (`feat(intent): bind longing to proactive contact path`)
 - **Verified W3 Ancestor**: `386d3e8d8e49a1f2d8e9d6d4e18641ed2d0c504e` (`fix(surface): close W3 authority and durability gaps`)
 - **Branch**: `w/mr-longing-proactive-contact-v1-01`
@@ -15,7 +15,7 @@
 
 | Check | Result | Detail |
 |---|---|---|
-| `git rev-parse --show-toplevel` | `C:/projects/mind-runtime-main-merge` | Authoritative merge repository root |
+| `git rev-parse --show-toplevel` | `/workspace/mind-runtime` | Authoritative merge repository root |
 | `git rev-parse HEAD` (starting) | `016fbbe3e34b6f82c92b1280b0f581e46417c8da` | Target bad commit to correct |
 | `git merge-base --is-ancestor 386d3e8...` | `PASS` (exit code 0) | `W3_FINAL_ANCESTRY=PASS` |
 

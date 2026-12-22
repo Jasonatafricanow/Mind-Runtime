@@ -2,11 +2,11 @@
 
 - **Date:** 2026-09-26
 - **Auditor / Execution Agent:** Antigravity (AGY)
-- **Primary Repository Authority:** `C:\workspace\mind-runtime`
+- **Primary Repository Authority:** `/workspace/mind-runtime`
 - **Canonical Main HEAD:** `77457b1cfbadebb7b5805b5dbf06ef100638aa21`
 - **Origin Remote URL:** `https://github.com/Jasonatafricanow/Mind-Runtime.git`
-- **Historical Read-Only Root:** `C:\workspace\mind-runtime`
-- **Preserved Recovery Area:** `C:\workspace\mr-recovery\migration-audit-2026-09-25`
+- **Historical Read-Only Root:** `/workspace/legacy-mind-runtime`
+- **Preserved Recovery Area:** `/workspace/recovery\migration-audit-2026-09-25`
 - **Audit Mandate:** Forensic audit per **GitHub Issue #27** (`MR-LOCAL-RESIDUAL-AUDIT-01`). Read-only investigation: no branch deletion, no worktree pruning, no git reset, no cherry-picking, no merge.
 
 ---
@@ -22,7 +22,7 @@ No completed production feature intended for the canonical kernel was left uncom
 
 Three items of in-progress or research/audit development are explicitly cataloged under **`UNRESOLVED_NEEDS_REVIEW`**:
 1. **`w/mr-initiative-admission-gate-v1-01` (`64deecc`)**: Pushed to remote branch `origin/w/mr-initiative-admission-gate-v1-01` with 41 passing tests and ADR-0030, but deliberately unmerged during Gate B4 because all deferred behaviors (including Sadness) were frozen.
-2. **`w/mr-restlessness-activity-wake-v1-01` (`38aab3f` in `C:\workspace\mind-runtime`)**: An audit-first consumer audit establishing `RESTLESSNESS_ACTIVITY_WAKE_CONSUMER_GAP_FOUND`. Committed locally in legacy checkout but never pushed to origin.
+2. **`w/mr-restlessness-activity-wake-v1-01` (`38aab3f` in `/workspace/legacy-mind-runtime`)**: An audit-first consumer audit establishing `RESTLESSNESS_ACTIVITY_WAKE_CONSUMER_GAP_FOUND`. Committed locally in legacy checkout but never pushed to origin.
 3. **Uncommitted Research Spike in `.worktrees/mr-affect-daily-longitudinal-harness-01` (`08cca45`)**: 4 dirty/untracked files implementing experimental "Slice 02: Longitudinal Temporal Structure" tests.
 
 ---
@@ -48,11 +48,11 @@ The authoritative, verified GitHub PR mapping is:
 
 ## 3. Surviving Worktrees Full Inventory
 
-Across `C:\workspace\mind-runtime`, exactly 21 worktrees exist. 20 are clean; exactly 1 is dirty.
+Across `/workspace/mind-runtime`, exactly 21 worktrees exist. 20 are clean; exactly 1 is dirty.
 
 | # | Worktree Directory | Branch | HEAD SHA | Dirty / Clean State | Content Summary & Disposition |
 |---|---|---|---|---|---|
-| 1 | `C:/projects/mind-runtime-main-merge` | `main` | `77457b1` | **CLEAN** | Canonical repository trunk. `REPRESENTED_IN_MAIN`. |
+| 1 | `/workspace/mind-runtime` | `main` | `77457b1` | **CLEAN** | Canonical repository trunk. `REPRESENTED_IN_MAIN`. |
 | 2 | `.worktrees/mr-affect-daily-longitudinal-harness-01` | `w/mr-affect-longitudinal-temporal-structure-02` | `08cca45` | **DIRTY (4 files)** | Uncommitted Slice 02 research spike. `PRESERVED_RESEARCH_ONLY`. |
 | 3 | `.worktrees/mr-anger-boundary-confrontation-v1-01` | `w/mr-anger-boundary-confrontation-v1-01` | `1edd62e` | **CLEAN** | Source for Anger boundary confrontation. `INTENTIONALLY_DEFERRED` / merged in B4. |
 | 4 | `.worktrees/mr-curiosity-proactive-inquiry-v1-01` | `w/mr-curiosity-proactive-inquiry-v1-01` | `a83922c` | **CLEAN** | Source for Curiosity proactive inquiry. `INTENTIONALLY_DEFERRED` / merged in B4. |
@@ -72,7 +72,7 @@ Across `C:\workspace\mind-runtime`, exactly 21 worktrees exist. 20 are clean; ex
 | 18 | `.worktrees/mr-sharing-urge-proactive-share-v1-01` | `w/mr-sharing-urge-proactive-share-v1-01` | `be16499` | **CLEAN** | Source for Sharing urge proactive share. `INTENTIONALLY_DEFERRED`. |
 | 19 | `.worktrees/mr-w3-e-authority-hardening-01` | `w/mr-w3-e-authority-hardening-01` | `386d3e8` | **CLEAN** | Historical W3-E hardening branch. `SUPERSEDED_BY_EQUIVALENT_WORK` (PR #15). |
 | 20 | `.worktrees/post-w3-guqinghe-01a` | `exp/post-w3-guqinghe-01a` | `3e68d75` | **CLEAN** | Gu Qinghe experimental history replay (EXP-01B). `PRESERVED_RESEARCH_ONLY`. |
-| 21 | `C:/projects/w/mr-pre-hygiene-recovery-20260924` | `recovery/pre-hygiene-untracked-20260924` | `d7bd226` | **CLEAN** | Pre-hygiene safety recovery commit. `PRESERVED_RECOVERY_ONLY`. |
+| 21 | `/workspace/worktrees/mr-pre-hygiene-recovery-20260924` | `recovery/pre-hygiene-untracked-20260924` | `d7bd226` | **CLEAN** | Pre-hygiene safety recovery commit. `PRESERVED_RECOVERY_ONLY`. |
 
 ### Detailed Analysis of the Single Dirty Worktree:
 - **Location:** `.worktrees/mr-affect-daily-longitudinal-harness-01`
@@ -152,11 +152,11 @@ The 7 safety snapshots committed on 2026-09-24 prior to hygiene cleanup were aud
 
 ## 7. Forensic Audit of Historical Checkouts & Preserved Recovery
 
-### 7.1 Preserved Recovery Area (`C:\workspace\mr-recovery\migration-audit-2026-09-25`)
+### 7.1 Preserved Recovery Area (`/workspace/recovery\migration-audit-2026-09-25`)
 Contains 58 files comprising patch files (`gate-a-source.patch`, `gate-b1-source.patch`, `gate-b2-tests.patch`, etc.), intermediate coverage dumps (`gate-b2-coverage-*.json`), and audit notes generated during the execution of Gates A, B1, B2, and B3 on 2026-09-25. All patches correspond exactly to commits merged into `main` via PRs #12, #13, #15, and #17. **Disposition: `PRESERVED_RECOVERY_ONLY` / `EPHEMERAL_SAFE_TO_DELETE`**.
 
-### 7.2 Historical Checkout (`C:\workspace\mind-runtime`)
-Inspected for unique commits beyond those present in `C:\workspace\mind-runtime`:
+### 7.2 Historical Checkout (`/workspace/legacy-mind-runtime`)
+Inspected for unique commits beyond those present in `/workspace/mind-runtime`:
 - Most branches represent pre-cutover D0–D11 milestones or merged PRs (#20, #21, #23, #24).
 - **One unique branch exists**: `w/mr-restlessness-activity-wake-v1-01` (`38aab3f`), committed by `ZCode` on 2026-09-25 at 22:31:03.
   - Contains `docs/audits/MR_RESTLESSNESS_ACTIVITY_WAKE_V1_01.md` and `tests/cognition/test_restlessness_activity_wake.py`.
@@ -209,7 +209,7 @@ Inspected for unique commits beyond those present in `C:\workspace\mind-runtime`
 | `exp/post-w3-guqinghe-01a` (`3e68d75`) | Gu Qinghe EXP-01B history replay | **`PRESERVED_RESEARCH_ONLY`** |
 | `w/mr-affect-longitudinal-temporal-structure-02` (`08cca45`) | Longitudinal affect replay report and traces | **`PRESERVED_RESEARCH_ONLY`** |
 | Safety commits (`d7bd226`, `4da579e`, `07d4053`, `6ab39cd`, etc.)| Pre-hygiene snapshots from 2026-09-24 | **`PRESERVED_RECOVERY_ONLY`** |
-| `C:\workspace\mr-recovery\migration-audit-2026-09-25` | Patches, test dumps, coverage logs from migration | **`EPHEMERAL_SAFE_TO_DELETE`** |
+| `/workspace/recovery\migration-audit-2026-09-25` | Patches, test dumps, coverage logs from migration | **`EPHEMERAL_SAFE_TO_DELETE`** |
 
 ---
 
@@ -228,8 +228,8 @@ No completed production code or certified behavioral feature intended for the ca
 - **Rationale for Non-Inclusion in Gate B4:** Gate B4 was explicitly constrained to preserve all deferred behaviors without activating new downstream consumers. Sadness primary downstream consumer was recorded as `SADNESS_PRIMARY_FUNCTION_RUNTIME_GAP=FOUND`.
 - **Recommendation:** Keep on branch `origin/w/mr-initiative-admission-gate-v1-01`. Submit as a separate, dedicated PR for post-B4 review once maintainers decide to officially close the sadness consumer gap.
 
-#### Item 2: `w/mr-restlessness-activity-wake-v1-01` (`38aab3f` in `C:\workspace\mind-runtime`)
-- **Location:** Exists only in the historical repository checkout `C:\workspace\mind-runtime`. Never pushed to origin.
+#### Item 2: `w/mr-restlessness-activity-wake-v1-01` (`38aab3f` in `/workspace/legacy-mind-runtime`)
+- **Location:** Exists only in the historical repository checkout `/workspace/legacy-mind-runtime`. Never pushed to origin.
 - **Content:** Contains `docs/audits/MR_RESTLESSNESS_ACTIVITY_WAKE_V1_01.md` and `tests/cognition/test_restlessness_activity_wake.py`. Truthfully audits `agent.affect.restlessness` -> `ACTIVITY_WAKE` and concludes `RESTLESSNESS_ACTIVITY_WAKE_CONSUMER_GAP_FOUND`.
 - **Recommendation:** Do not lose this audit. When ready, forward-port the audit document and tests into `mind-runtime-main-merge` under a documentation/audit PR, or archive alongside other fast-function audits.
 
@@ -255,7 +255,7 @@ In strict adherence to the audit mandate:
 Per repository owner instructions on Issue #27 (Comment 4), a dedicated read-only sub-audit was executed comparing the PR #25 test-slimming baseline (`d393a1af90a62cc529f13380c409cfb26db883e9`, 3,582 passed) against the Gate B4 merge commit (`d21cbcf3f83429192869b02a1f19600b843eda5e`, 3,820 passed).
 
 ### Summary of Sub-Audit Findings
-- **Full Report Published:** [`docs/audits/MR_POST_MIGRATION_TEST_REEXPANSION_AUDIT_2026-09-26.md`](file:///c:/projects/mind-runtime-main-merge/docs/audits/MR_POST_MIGRATION_TEST_REEXPANSION_AUDIT_2026-09-26.md)
+- **Full Report Published:** [`docs/audits/MR_POST_MIGRATION_TEST_REEXPANSION_AUDIT_2026-09-26.md`](docs/audits/MR_POST_MIGRATION_TEST_REEXPANSION_AUDIT_2026-09-26.md)
 - **Net Test Increase:** **+238 passed** (+214 added test cases across 8 files, +24 vector memory integration tests executed under full environment).
 - **Classification (2026-09-26 Adversarial Failure-Path Standard):**
   - **`DISTINCT_FAILURE_PATH`**: **147 tests (4,524 LOC)** — Must preserve 100%. (Includes defect regression for `abort_proactive_turn` pending_exec control flow, wake admission fail-closed gates, curiosity retrieval deferral authority, anger pressure != permission boundary, and sadness initiative zero-leakage).

@@ -38,10 +38,10 @@ The 2026-09-24 worktree hygiene pass intentionally reduced the local checkout fr
 Authoritative local root:
 
 ```text
-C:\workspace\mind-runtime
+/workspace/mind-runtime
 ```
 
-The old `C:\workspace\mind-runtime` path is historical and must not be treated as authority.
+The old `/workspace/legacy-mind-runtime` path is historical and must not be treated as authority.
 
 The cleanup preserved the following active/recovery lines:
 

@@ -50,7 +50,7 @@
     </div>
   </div>
   <div style="margin-left:auto; display:flex; align-items:center; gap:10px;">
-    <button id="btn-refresh" class="btn" style="background:#161b22; border:1px solid var(--border); color:var(--text); font-family:var(--mono); font-size:11px; padding:2px 8px; border-radius:4px; cursor:pointer;" onclick="manualRefresh()">⟳<span class="hide-narrow"> 刷新</span></button>
+    <button id="btn-refresh" class="btn" style="background:#161b22; border:1px solid var(--border); color:var(--text); font-family:var(--mono); font-size:11px; padding:2px 8px; border-radius:4px; cursor:pointer;">⟳<span class="hide-narrow"> 刷新</span></button>
     <span class="conn-dot ok" id="dot" style="display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--green);"></span>
     <span class="mono dim" id="status-text" style="font-size:11px;">在线</span>
     <span class="mono dim" id="clock" style="font-size:11px; margin-left:4px;">--:--:--</span>
@@ -132,8 +132,17 @@ OWRuntimeScope.renderRuntimeIndicator(document.getElementById("runtime-indicator
 OWRuntimeSelector.bootstrap(runtimeSelection);
 
 function esc(str) {
-  if (!str) return '';
-  return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  if (str == null) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function manualRefresh() {
+  load();
 }
 
 let pollTimer = null;
@@ -200,13 +209,13 @@ function renderTrace(stages) {
     return;
   }
   tbody.innerHTML = stages.map(s => {
-    const stClass = 'badge-' + s.status.toLowerCase();
+    const stClass = 'badge-' + esc(String(s.status || '').toLowerCase());
     const stZh = OWDisplay.displayStatus(s.status) !== s.status
       ? OWDisplay.displayStatus(s.status)
       : OWDisplay.displayStatus(String(s.status).toUpperCase());
     const reasonHtml = s.reason ? `<span class="reason-text" title="${esc(s.reason)}">原因=${esc(OWDisplay.displayReason(s.reason))}</span>` : '—';
     return `<tr>
-      <td style="color:var(--dim);">${s.step_num}</td>
+      <td style="color:var(--dim);">${esc(s.step_num)}</td>
       <td style="font-weight:600;" title="${esc(s.name)}">${esc(OWDisplay.displayStage(s.name))}</td>
       <td><span class="badge ${stClass}" title="${esc(s.status)}">${esc(stZh)}</span></td>
       <td title="${escapeHtml(s.value)}">${escapeHtml(OWDisplay.displayReason(s.value))}</td>
@@ -230,22 +239,20 @@ function renderSlow(slowStates) {
     return `<tr>
       <td style="font-weight:600;" title="${esc(ps.dimension)}">${esc(OWDisplay.shortDimension(ps.dimension))}</td>
       <td>${stBadge}</td>
-      <td>${ps.value !== null ? ps.value : '—'}</td>
-      <td>${ps.version !== null ? ps.version : '—'}</td>
-      <td>${ps.updated_at || '—'}</td>
+      <td>${ps.value !== null ? esc(ps.value) : '—'}</td>
+      <td>${ps.version !== null ? esc(ps.version) : '—'}</td>
+      <td>${ps.updated_at ? esc(ps.updated_at) : '—'}</td>
       <td>${c2Html}</td>
     </tr>`;
   }).join('');
 }
 
 function escapeHtml(str) {
-  if (!str) return '';
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+  return esc(str);
 }
+
+const btnRefresh = document.getElementById('btn-refresh');
+if (btnRefresh) btnRefresh.addEventListener('click', manualRefresh);
 
 window.addEventListener('pagehide', () => { if (pollTimer) clearInterval(pollTimer); });
 window.addEventListener('beforeunload', () => { if (pollTimer) clearInterval(pollTimer); });

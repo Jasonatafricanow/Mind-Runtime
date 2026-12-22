@@ -29,7 +29,7 @@ from mind_runtime.contracts import Scope, ScopeDomain
 
 ROWS = [
     # content_id, ts, channel, sender, text, event_ts
-    (1, "2026-08-26T14:16:06+00:00", "weixin", "user", "我去哄小宝睡觉了", None),
+    (1, "2026-08-26T14:16:06+00:00", "weixin", "user", "我去哄宝宝睡觉了", None),
     (2, "2026-08-26T14:16:06+00:00", "weixin", "agent", "好的，晚安🌙", "2026-08-26T14:16:08+00:00"),
     (3, "2026-08-27T10:00:00+00:00", "telegram", "user", "今天心情不错", None),
     (4, "2026-08-27T10:00:05+00:00", "telegram", "agent", "那就好😊", None),
@@ -151,7 +151,7 @@ def test_t3_content_id_provenance(env: dict[str, Path]) -> None:
         assert e.payload["legacy_provenance"]["source"] == "d11-shadow"
         assert e.payload["legacy_provenance"]["database"] == "shadow.db"
         assert e.payload["legacy_provenance"]["table"] == "shadow_events"
-        assert e.payload["text"] == "我去哄小宝睡觉了"
+        assert e.payload["text"] == "我去哄宝宝睡觉了"
         assert e.payload["channel"] == "weixin"
     finally:
         be.close()

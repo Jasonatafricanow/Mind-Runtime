@@ -37,7 +37,7 @@ def _create_legacy_env(tmp_path: Path) -> dict[str, Path]:
     init_store(events)
     ev_con = sqlite3.connect(str(events))
     for cid, sender, txt, ts in [
-        (1, "user", "我去哄小宝睡觉了", "2026-08-26T14:16:06+00:00"),
+        (1, "user", "我去哄宝宝睡觉了", "2026-08-26T14:16:06+00:00"),
         (2, "agent", "好的，晚安🌙", "2026-08-26T14:16:06+00:00"),
         (3, "user", "今天心情不错", "2026-08-27T10:00:00+00:00"),
     ]:

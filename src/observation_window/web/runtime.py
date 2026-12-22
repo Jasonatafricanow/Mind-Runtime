@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -47,6 +48,7 @@ def build_ow_app_from_db_dir(
     maxlen: int = 200,
     state_surface: "StateSurface | None" = None,
     live_trace_provider: Any = None,
+    bearer_token: str | None = None,
 ) -> "tuple[object, OrchestratorLiveTraceSink]":  # type: ignore[name-defined]
     """Build the FastAPI app wired to explicit MR SQLite source paths.
 
@@ -130,7 +132,7 @@ def build_ow_app_from_db_dir(
 
     app = FastAPI()
     register_scoped_binding_error_handler(app)
-    app.include_router(build_router(sources, context))
+    app.include_router(build_router(sources, context, bearer_token=bearer_token))
     app.state.observation_context = context
     return app, sink
 
@@ -161,6 +163,7 @@ def compose_ow_app(
     maxlen: int = 200,
     live_trace_provider=None,
     catalog: Any | None = None,
+    bearer_token: str | None = None,
 ) -> "tuple[object, OrchestratorLiveTraceSink]":  # type: ignore[name-defined]
     """Production composition (Phase 0/1): binding context → OW app.
 
@@ -207,7 +210,9 @@ def compose_ow_app(
 
     app = FastAPI()
     register_scoped_binding_error_handler(app)
-    app.include_router(build_router(sources, context, catalog=catalog))
+    app.include_router(
+        build_router(sources, context, catalog=catalog, bearer_token=bearer_token)
+    )
     app.state.observation_context = context
     if catalog is not None:
         app.state.observation_binding_catalog = catalog
@@ -262,13 +267,23 @@ def main(argv: list[str] | None = None) -> int:
         "--maxlen", default=200, type=int,
         help="Live-trace ring-buffer size (default 200 turns)",
     )
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("OW_HTTP_TOKEN", ""),
+        help="Optional Bearer auth token (or set OW_HTTP_TOKEN). Required for non-loopback --host.",
+    )
     args = parser.parse_args(argv)
+
+    from observation_window.web.api import validate_ow_bind_security
+
+    bearer_token = validate_ow_bind_security(args.host, args.token)
 
     if args.db_dir is not None:
         print("EXPLICIT-SOURCE compat composition (no binding discovery)")
         app, sink = build_ow_app_from_db_dir(
             db_dir=args.db_dir,
             maxlen=args.maxlen,
+            bearer_token=bearer_token,
         )
     else:
         try:
@@ -305,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
             maxlen=args.maxlen,
             live_trace_provider=live_trace_provider,
             catalog=catalog,
+            bearer_token=bearer_token,
         )
         binding = resolved.runtime_binding
         print(f"Binding   : {scoped_default.binding_id} "

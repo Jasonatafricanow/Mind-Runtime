@@ -34,7 +34,6 @@ _LEXICON: tuple[tuple[str, str, float], ...] = (
     ("爽歪歪", "joy", 0.9),
     ("真不错", "joy", 0.8),
     ("成功", "joy", 0.7),
-    ("小宝", "joy", 0.9),
     ("哈哈", "joy", 0.8),
     ("好耶", "joy", 0.9),
     # anxiety / worry

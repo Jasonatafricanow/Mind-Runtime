@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,7 +61,7 @@ from observation_window.causal_trace import CausalChainBuilder
 from observation_window.live_trace import OWLiveTraceSource
 from observation_window.query_service import ObservationQueryService
 from observation_window.web import LiveTraceCache
-from observation_window.web.api import build_router
+from observation_window.web.api import build_router, validate_ow_bind_security
 from observation_window.web.sources import (
     CacheTurnProvider,
     OWDashboardDataSources,
@@ -428,6 +429,8 @@ def _seed_demo_live_trace(
 def build_app(
     sources: OWDashboardDataSources,
     context=None,
+    *,
+    bearer_token: str | None = None,
 ) -> "FastAPI":  # type: ignore[name-defined]
     """Construct the FastAPI app bound to the given OW data sources.
 
@@ -444,7 +447,7 @@ def build_app(
         version="0.1.0",
         description="Read-only Web UI over OW-P1 + OW-3. No MR authority.",
     )
-    app.include_router(build_router(sources, context))
+    app.include_router(build_router(sources, context, bearer_token=bearer_token))
     return app
 
 
@@ -471,13 +474,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="skip the standalone demo data seed (only the runtime data is shown)",
     )
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("OW_HTTP_TOKEN", ""),
+        help="Optional Bearer auth token (or set OW_HTTP_TOKEN). Required for non-loopback --host.",
+    )
     args = parser.parse_args(argv)
+
+    bearer_token = validate_ow_bind_security(args.host, args.token)
 
     sources = _build_standalone_sources(
         cache_maxlen=args.maxlen,
         seed_demo=not args.no_demo,
     )
-    app = build_app(sources)
+    app = build_app(sources, bearer_token=bearer_token)
 
     print("Mind Runtime Observation Window")
     print(f"Listening: http://{args.host}:{args.port}")

@@ -124,7 +124,7 @@ def _hermes_event(rid: int, ts: float, role: str, text: str) -> HermesEvent:
 def test_l1_same_record_sync_twice_replay_once_is_one_authority() -> None:
     orch = _orchestrator()
     bridge = _bridge(orch)
-    record = _rec("777", text="今晚哄小宝睡觉")
+    record = _rec("777", text="今晚哄宝宝睡觉")
 
     first = bridge.process(record, mode=AdmissionMode.LIVE)
     assert first.disposition == "new"
@@ -191,9 +191,9 @@ def test_l3_hermes_source_reaches_real_orchestrator(tmp_path: Path) -> None:
     db = _make_hermes_db(
         tmp_path / "state.db",
         [
-            (11, HISTORICAL_EPOCH, "user", "小宝晚饭吃了烤串"),
+            (11, HISTORICAL_EPOCH, "user", "Bob晚饭吃了烤串"),
             (12, HISTORICAL_EPOCH + 60, "assistant", "替你记下啦"),
-            (13, HISTORICAL_EPOCH + 120, "user", "示例用户明天要加班"),
+            (13, HISTORICAL_EPOCH + 120, "user", "Alice明天要加班"),
         ],
     )
     source = HermesMessageSource(db)
@@ -369,7 +369,7 @@ def test_l8_shadow_artifacts_cannot_mutate_production_cognition(
                 "user",
                 "message",
                 "kayla_persona",
-                "我去哄小宝睡觉了",
+                "我去哄宝宝睡觉了",
             ),
             # a second child-sleep event: same (category,key), distinct
             # record — exercises the snapshot dedupe of repeated states
@@ -382,7 +382,7 @@ def test_l8_shadow_artifacts_cannot_mutate_production_cognition(
                 "user",
                 "message",
                 "kayla_persona",
-                "刚刚又哄小宝上床睡了",
+                "刚刚又哄宝宝上床睡了",
             ),
         ):
             con.execute(
@@ -415,8 +415,8 @@ def test_l8_shadow_artifacts_cannot_mutate_production_cognition(
 def test_l9_two_persons_remain_distinct_through_production_path() -> None:
     orch = _orchestrator()
     bridge = _bridge(orch)
-    person_a = bridge.process(_rec("801", text="示例用户在加班写代码"))
-    person_b = bridge.process(_rec("802", text="我去哄小宝睡觉了"))
+    person_a = bridge.process(_rec("801", text="Alice在加班写代码"))
+    person_b = bridge.process(_rec("802", text="我去哄宝宝睡觉了"))
 
     assert person_a.projection_committed and person_b.projection_committed
     service = _service(orch)
@@ -424,8 +424,8 @@ def test_l9_two_persons_remain_distinct_through_production_path() -> None:
     stored_b = service.evidence.get(bridge.scope, "hermes:802")
     assert stored_a is not None and stored_b is not None
     # identity preserved verbatim — no <person:N> re-coding anywhere
-    assert stored_a.payload == {"text": "示例用户在加班写代码"}
-    assert stored_b.payload == {"text": "我去哄小宝睡觉了"}
+    assert stored_a.payload == {"text": "Alice在加班写代码"}
+    assert stored_b.payload == {"text": "我去哄宝宝睡觉了"}
     for stored in service.evidence.all():
         assert "<person:" not in repr(stored.payload)
     obs_ids = sorted(o.id for o in service.observations.all())

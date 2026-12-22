@@ -67,9 +67,9 @@ def test_long_digit_run_redacted() -> None:
 
 
 def test_known_name_coded() -> None:
-    out = redact_text("示例用户和小宝去公园", known_names=("示例用户", "小宝"))
-    assert "示例用户" not in out
-    assert "小宝" not in out
+    out = redact_text("Alice和Bob去公园", known_names=("Alice", "Bob"))
+    assert "Alice" not in out
+    assert "Bob" not in out
     assert "<person:1>" in out and "<person:2>" in out
 
 

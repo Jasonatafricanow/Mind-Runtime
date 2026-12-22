@@ -7,7 +7,7 @@
 - Source branch/worktree lineage: archived Late Projection F1/F2 and W1 refs, then `w/mr-late-projection-w2-runtime-consumption-01`; the final W2 commit is also an ancestor of `w/mr-w3-surface-*` and later behavior branches.
 - Initial target main base: `ed229e694b9f98e834430f5be7f18784ace02881` (Gate A merge).
 - Updated target main base: `04e545b9c1b42be2e22ee95de1490ac6d455acdc`, after concurrent Memory hybrid retrieval publication. The B1 branch incorporated this main commit by normal merge, without force push.
-- Forward-port branch/worktree: `w/mr-migration-w2-gate-b1-20260925`, `C:\workspace\mind-runtime\.worktrees\mr-migration-w2-gate-b1-20260925`.
+- Forward-port branch/worktree: `w/mr-migration-w2-gate-b1-20260925`, `/workspace/mind-runtime\.worktrees\mr-migration-w2-gate-b1-20260925`.
 - Migration code/test commit: `912210e366cc006ef7b82195657bff8da16e4d70`; current-main incorporation commit: `68729253e68fcfd60c72cdf2df599fc333f5403e`.
 - Pull request: [#13](https://github.com/Jasonatafricanow/Mind-Runtime/pull/13). Final main replacement SHA: `15c73f710be87e86e15187062c63e0bc6710df31`.
 - Actual first parent at merge: `5ed5df9ee9f44ebc13ba06f5e8faf85cd93bf0b8`, which added the concurrent Memory HyDE fallback after B1's `04e545b` development base. Second parent: report commit `83aa4c88e398aae8d6e79fc0dbebc9aea8ee2938`. The four intervening Memory file paths had zero overlap with the 36 B1 PR paths, and the merged Memory ADR-0029 blob equals the `5ed5df9` blob.

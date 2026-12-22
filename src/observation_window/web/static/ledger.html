@@ -50,7 +50,7 @@
       </div>
     </div>
     <div style="margin-left:auto; display:flex; align-items:center; gap:10px;">
-      <button id="btn-refresh" class="btn" style="background:#161b22; border:1px solid var(--border); color:var(--text); font-family:var(--mono); font-size:11px; padding:2px 8px; border-radius:4px; cursor:pointer;" onclick="manualRefresh()">⟳<span class="hide-narrow"> 刷新</span></button>
+      <button id="btn-refresh" class="btn" style="background:#161b22; border:1px solid var(--border); color:var(--text); font-family:var(--mono); font-size:11px; padding:2px 8px; border-radius:4px; cursor:pointer;">⟳<span class="hide-narrow"> 刷新</span></button>
       <span class="conn-dot ok" id="dot" style="display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--green);"></span>
       <span class="mono dim" id="status-text" style="font-size:11px;">在线</span>
       <span class="mono dim" id="clock" style="font-size:11px; margin-left:4px;">--:--:--</span>
@@ -66,7 +66,7 @@
     <div style="margin-bottom:12px; display:flex; align-items:center; gap:12px;">
       <label class="dim mono" style="font-size:11px;">
         按维度筛选:
-        <select id="dim-filter" style="margin-left:6px; font-family:var(--mono);" onchange="render()">
+        <select id="dim-filter" style="margin-left:6px; font-family:var(--mono);">
           <option value="">全部维度</option>
         </select>
       </label>
@@ -88,7 +88,15 @@ OWRuntimeScope.propagateNavigation(runtimeSelection);
 OWRuntimeScope.renderRuntimeIndicator(document.getElementById("runtime-indicator"), runtimeSelection);
 OWRuntimeSelector.bootstrap(runtimeSelection);
 
-function esc(s) { if (s == null) return ''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function esc(s) {
+  if (s == null) return '';
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 let allStates = [];
 let isPageActive = true;
 let fetchAbortController = null;
@@ -177,23 +185,23 @@ function render() {
     const hasEv = evCount > 0 || trCount > 0;
 
     return `
-      <div class="history-row" id="row-${r.state_id}">
-        <div class="version">v${r.version}</div>
-        <div style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${r.dimension}">${OWDisplay.shortDimension(r.dimension)}</div>
-        <div class="dim" style="font-size:10px;" title="${esc(r.status)}">${OWDisplay.displayStatus(r.status)}</div>
-        <div class="value">${typeof r.value === 'number' ? r.value.toFixed(4) : r.value}</div>
-        <div class="delta ${deltaClass}">${deltaStr}</div>
-        <div class="dim">${timeStr}</div>
+      <div class="history-row" id="row-${esc(r.state_id)}">
+        <div class="version">v${esc(r.version)}</div>
+        <div style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(r.dimension)}">${esc(OWDisplay.shortDimension(r.dimension))}</div>
+        <div class="dim" style="font-size:10px;" title="${esc(r.status)}">${esc(OWDisplay.displayStatus(r.status))}</div>
+        <div class="value">${typeof r.value === 'number' ? r.value.toFixed(4) : esc(r.value)}</div>
+        <div class="delta ${deltaClass}">${esc(deltaStr)}</div>
+        <div class="dim">${esc(timeStr)}</div>
         <div>
           ${hasEv
-            ? `<a class="evidence-link" onclick="toggleEvidence('${r.state_id}')">ev:${evCount} tr:${trCount} ▾</a>`
+            ? `<a class="evidence-link" data-state-id="${esc(r.state_id)}">ev:${evCount} tr:${trCount} ▾</a>`
             : '<span class="dim">—</span>'}
         </div>
       </div>
-      <div id="ev-panel-${r.state_id}" class="evidence-panel" style="display:none">
-        <div class="dim" style="margin-bottom:4px">状态 ID：${r.state_id}</div>
-        <div class="dim">证据引用：${JSON.stringify(r.evidence_refs || [])}</div>
-        <div class="dim">转换引用：${JSON.stringify(r.transition_refs || [])}</div>
+      <div id="ev-panel-${esc(r.state_id)}" class="evidence-panel" style="display:none">
+        <div class="dim" style="margin-bottom:4px">状态 ID：${esc(r.state_id)}</div>
+        <div class="dim">证据引用：${esc(JSON.stringify(r.evidence_refs || []))}</div>
+        <div class="dim">转换引用：${esc(JSON.stringify(r.transition_refs || []))}</div>
       </div>
     `;
   }).join('');
@@ -230,6 +238,20 @@ window.addEventListener("pageshow", () => {
     load();
   }
 });
+
+(function bindControls() {
+  const btnRefresh = document.getElementById("btn-refresh");
+  if (btnRefresh) btnRefresh.addEventListener("click", manualRefresh);
+  const dimFilter = document.getElementById("dim-filter");
+  if (dimFilter) dimFilter.addEventListener("change", render);
+  const historyList = document.getElementById("history-list");
+  if (historyList) {
+    historyList.addEventListener("click", (ev) => {
+      const link = ev.target && ev.target.closest ? ev.target.closest(".evidence-link[data-state-id]") : null;
+      if (link) toggleEvidence(link.dataset.stateId);
+    });
+  }
+})();
 
 if (runtimeSelection.mode === "INVALID") {
   OWRuntimeScope.renderRuntimeError(document.querySelector(".layout"), "INVALID", runtimeSelection.detail, null);

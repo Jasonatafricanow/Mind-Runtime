@@ -28,6 +28,7 @@ import argparse
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -189,7 +190,33 @@ from observation_window.web.wiring import (
 
 _logger = logging.getLogger("mind_runtime.host.http_server")
 _AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_SAFE_INTERACTION_PART_PATTERN = r"^[A-Za-z0-9_.:@-]+$"
+_SAFE_OPTIONAL_INTERACTION_PART_PATTERN = r"^[A-Za-z0-9_.:@-]*$"
+_CSP_NONCE_RE = re.compile(r"'nonce-([A-Za-z0-9_-]+)'")
 _T = TypeVar("_T")
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return True iff *host* is a loopback bind address (localhost, 127.0.0.0/8, ::1)."""
+    normalized = (host or "").strip().lower()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_host_bind_auth(host: str, *, has_auth_token: bool) -> None:
+    """Fail closed when binding a non-loopback host without configured authentication."""
+    if not _is_loopback_host(host) and not has_auth_token:
+        raise ValueError(
+            f"Refusing to bind Mind-Runtime HTTP server on non-loopback host {host!r} "
+            "without authentication; configure MR_HTTP_TOKEN, MR_HTTP_ADMIN_TOKEN, "
+            "or scoped tokens."
+        )
 _STATIC_INSTRUCTION_SHA256 = hashlib.sha256(BODY_IR_INSTRUCTION.encode("utf-8")).hexdigest()[:16]
 MemoryMode = Literal["in_process", "http", "disabled"]
 
@@ -608,10 +635,11 @@ def _recall_mood_memories(
     return snippets
 
 
-def _rewrite_ow_html(html: str, prefix: str) -> str:
+def _rewrite_ow_html(html: str, prefix: str, *, nonce: str | None = None) -> str:
     """Adapt root-relative OW static/navigation/API links for mounted ``/ow/{agent_id}``."""
+    script_open = f'<script nonce="{nonce}">' if nonce else "<script>"
     nav_shim = (
-        "<script>"
+        f"{script_open}"
         "(function(){"
         f"var p={json.dumps(prefix)};"
         "var roots=['/debug/','/moments','/causal','/timeline','/history',"
@@ -700,12 +728,17 @@ async def _forward_to_ow_app(
     body = b"".join(body_chunks)
 
     content_type = ""
+    csp_header = ""
     for raw_key, raw_value in raw_headers:
-        if raw_key.decode("latin-1").lower() == "content-type":
+        key_lower = raw_key.decode("latin-1").lower()
+        if key_lower == "content-type":
             content_type = raw_value.decode("latin-1").lower()
-            break
+        elif key_lower == "content-security-policy":
+            csp_header = raw_value.decode("latin-1")
     if content_type.startswith("text/html"):
-        body = _rewrite_ow_html(body.decode("utf-8"), prefix).encode("utf-8")
+        nonce_match = _CSP_NONCE_RE.search(csp_header)
+        nonce = nonce_match.group(1) if nonce_match else None
+        body = _rewrite_ow_html(body.decode("utf-8"), prefix, nonce=nonce).encode("utf-8")
 
     resp = Response(content=body, status_code=status_code)
     for raw_key, raw_value in raw_headers:
@@ -1428,9 +1461,22 @@ class MultiAgentRuntimePool:
 class BeginTurnPayload(BaseModel):
     agent_id: str = Field(..., min_length=1, max_length=64)
     message: str = Field(..., min_length=1)
-    channel: str = Field(default="default", min_length=1)
-    session_id: str = Field(default="default")
-    message_id: str = Field(default="")
+    channel: str = Field(
+        default="default",
+        min_length=1,
+        max_length=64,
+        pattern=_SAFE_INTERACTION_PART_PATTERN,
+    )
+    session_id: str = Field(
+        default="default",
+        max_length=256,
+        pattern=_SAFE_OPTIONAL_INTERACTION_PART_PATTERN,
+    )
+    message_id: str = Field(
+        default="",
+        max_length=512,
+        pattern=_SAFE_OPTIONAL_INTERACTION_PART_PATTERN,
+    )
     occurred_at: datetime | None = None
     recent_messages: list[str] = Field(default_factory=list)
 
@@ -2276,6 +2322,7 @@ def create_app(
     scoped_tokens: Mapping[str, Mapping[str, Any]] | None = None,
     require_separate_admin: bool = False,
     mr_mem_admin_token_env: str | None = None,
+    host: str | None = None,
 ) -> FastAPI:
     """Build the multi-agent Mind-Runtime FastAPI app."""
     if mr_mem_admin_token_env is not None:
@@ -2302,9 +2349,10 @@ def create_app(
         caps_set = frozenset(str(c).strip() for c in raw_caps if str(c).strip())
         norm_scoped[tok.strip()] = (agents_set, caps_set)
 
-    auth_enabled = bool(
-        norm_bearer or norm_admin or norm_scoped or require_separate_admin
-    )
+    has_auth_token = bool(norm_bearer or norm_admin or norm_scoped)
+    if host is not None:
+        _validate_host_bind_auth(host, has_auth_token=has_auth_token)
+    auth_enabled = bool(has_auth_token or require_separate_admin)
     separate_admin_enforced = bool(norm_admin or norm_scoped or require_separate_admin)
 
     def _authorize_request(
@@ -2312,31 +2360,34 @@ def create_app(
         *,
         required_capability: str = "chat",
         agent_id: str | None = None,
-    ) -> None:
+    ) -> frozenset[str]:
         if not auth_enabled:
-            return
+            return frozenset({"*"})
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="unauthorized")
         presented = authorization[len("Bearer ") :].strip()
         if not presented:
             raise HTTPException(status_code=401, detail="unauthorized")
+        presented_bytes = presented.encode("utf-8")
 
         matched_agents: frozenset[str] | None = None
         matched_caps: frozenset[str] | None = None
 
-        if norm_admin is not None and hmac.compare_digest(presented, norm_admin):
+        if norm_admin is not None and hmac.compare_digest(
+            presented_bytes, norm_admin.encode("utf-8")
+        ):
             matched_agents = frozenset({"*"})
             matched_caps = frozenset({"chat", "proactive", "memory.admin"})
         else:
             for tok_key, (a_set, c_set) in norm_scoped.items():
-                if hmac.compare_digest(presented, tok_key):
+                if hmac.compare_digest(presented_bytes, tok_key.encode("utf-8")):
                     matched_agents = a_set
                     matched_caps = c_set
                     break
             if (
                 matched_caps is None
                 and norm_bearer is not None
-                and hmac.compare_digest(presented, norm_bearer)
+                and hmac.compare_digest(presented_bytes, norm_bearer.encode("utf-8"))
             ):
                 matched_agents = frozenset({"*"})
                 matched_caps = (
@@ -2363,6 +2414,7 @@ def create_app(
                 raise HTTPException(status_code=400, detail=str(exc)) from None
             if norm_aid not in matched_agents:
                 raise HTTPException(status_code=403, detail="agent_scope_forbidden")
+        return matched_agents
 
     def _resolve_slot(agent_id: str) -> _AgentSlot:
         try:
@@ -2386,9 +2438,9 @@ def create_app(
                 detail="agent_storage_locked_by_another_process",
             ) from None
 
-    def _require_auth_dep(required_capability: str = "chat") -> Callable[..., None]:
-        def _dep(authorization: str | None = Header(default=None)) -> None:
-            _authorize_request(authorization, required_capability=required_capability)
+    def _require_auth_dep(required_capability: str = "chat") -> Callable[..., frozenset[str]]:
+        def _dep(authorization: str | None = Header(default=None)) -> frozenset[str]:
+            return _authorize_request(authorization, required_capability=required_capability)
 
         return _dep
 
@@ -2409,11 +2461,27 @@ def create_app(
     proactive_agent = Depends(_agent_auth_dep("proactive"))
 
     @app.get("/health")
-    def health() -> dict[str, Any]:
+    def health(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        if auth_enabled:
+            try:
+                authorized_agents = _authorize_request(
+                    authorization, required_capability="chat"
+                )
+            except HTTPException:
+                return {"status": "ok", "memory_mode": pool.memory_mode}
+        else:
+            authorized_agents = frozenset({"*"})
+        all_agents = list(pool.agent_ids())
+        all_status = pool.agent_status()
+        if "*" not in authorized_agents:
+            all_agents = [aid for aid in all_agents if aid in authorized_agents]
+            all_status = {
+                aid: info for aid, info in all_status.items() if aid in authorized_agents
+            }
         return {
             "status": "ok",
-            "agents": list(pool.agent_ids()),
-            "agent_status": pool.agent_status(),
+            "agents": all_agents,
+            "agent_status": all_status,
             "body_semantic_ir": True,
             "memory_mode": pool.memory_mode,
             "mr_mem_api_mode": pool._mr_mem_api_mode,
@@ -2422,7 +2490,7 @@ def create_app(
         }
 
     @app.get("/v1/prompt-contract")
-    def prompt_contract(_: None = chat_auth) -> dict[str, Any]:
+    def prompt_contract(_: frozenset[str] = chat_auth) -> dict[str, Any]:
         return {
             "schema_version": "semantic_ir_v1",
             "static_system_instruction": BODY_IR_INSTRUCTION,
@@ -2524,8 +2592,13 @@ def create_app(
         return _compute_slot_quantification(_resolve_slot(agent_id), window_days=window_days)
 
     @app.get("/ow")
-    def ow_index(_: None = chat_auth) -> dict[str, Any]:
+    def ow_index(authorized_agents: frozenset[str] = chat_auth) -> dict[str, Any]:
         active = set(pool.agent_ids())
+        visible_agents = [
+            aid
+            for aid in pool.available_agent_ids()
+            if "*" in authorized_agents or aid in authorized_agents
+        ]
         return {
             "read_only": True,
             "agents": [
@@ -2537,7 +2610,7 @@ def create_app(
                     "states_url": f"/ow/{aid}/api/states",
                     "turns_url": f"/ow/{aid}/api/turns",
                 }
-                for aid in pool.available_agent_ids()
+                for aid in visible_agents
             ],
         }
 
@@ -2661,6 +2734,35 @@ def main(argv: list[str] | None = None) -> None:
         os.environ.get("MR_HISTORY_RECENT_WINDOW_MINUTES", "10")
     )
 
+    token = os.environ.get("MR_HTTP_TOKEN") or None
+    admin_token = os.environ.get("MR_HTTP_ADMIN_TOKEN") or None
+    require_admin = os.environ.get("MR_HTTP_REQUIRE_ADMIN_TOKEN", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    scoped_tokens: dict[str, Any] | None = None
+    if args.scoped_tokens_file:
+        scoped_tokens = json.loads(
+            Path(args.scoped_tokens_file).read_text(encoding="utf-8")
+        )
+    elif os.environ.get("MR_HTTP_SCOPED_TOKENS_JSON", "").strip():
+        scoped_tokens = json.loads(os.environ["MR_HTTP_SCOPED_TOKENS_JSON"])
+
+    has_auth_token = bool(
+        (token and token.strip())
+        or (admin_token and admin_token.strip())
+        or (
+            isinstance(scoped_tokens, Mapping)
+            and any(
+                isinstance(k, str) and k.strip() and isinstance(v, Mapping)
+                for k, v in scoped_tokens.items()
+            )
+        )
+    )
+    _validate_host_bind_auth(args.host, has_auth_token=has_auth_token)
+
     pool = MultiAgentRuntimePool(
         storage_root=args.storage_root,
         default_user_id=args.default_user_id,
@@ -2685,27 +2787,13 @@ def main(argv: list[str] | None = None) -> None:
         history_same_session_window_minutes=history_same_session_window_minutes,
         history_recent_window_minutes=history_recent_window_minutes,
     )
-    token = os.environ.get("MR_HTTP_TOKEN") or None
-    admin_token = os.environ.get("MR_HTTP_ADMIN_TOKEN") or None
-    require_admin = os.environ.get("MR_HTTP_REQUIRE_ADMIN_TOKEN", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-    scoped_tokens: dict[str, Any] | None = None
-    if args.scoped_tokens_file:
-        scoped_tokens = json.loads(
-            Path(args.scoped_tokens_file).read_text(encoding="utf-8")
-        )
-    elif os.environ.get("MR_HTTP_SCOPED_TOKENS_JSON", "").strip():
-        scoped_tokens = json.loads(os.environ["MR_HTTP_SCOPED_TOKENS_JSON"])
     app = create_app(
         pool,
         bearer_token=token,
         admin_bearer_token=admin_token,
         scoped_tokens=scoped_tokens,
         require_separate_admin=require_admin,
+        host=args.host,
     )
 
     import uvicorn

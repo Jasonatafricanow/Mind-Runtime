@@ -2,7 +2,7 @@
 
 - **Date:** 2026-09-26
 - **Auditor / Execution Agent:** Antigravity (AGY)
-- **Authoritative Repo Root:** `C:\workspace\mind-runtime`
+- **Authoritative Repo Root:** `/workspace/mind-runtime`
 - **Reference Brief:** GitHub Issue #11 ("执行迁移总派单")
 - **Target Branch / HEAD:** `main` @ `d21cbcf3f83429192869b02a1f19600b843eda5e`
 - **Final Status:** **ALL GATES CLOSED (A, B1, B2, B3, B4, C), 100% CI GREEN ON MERGED MAIN**

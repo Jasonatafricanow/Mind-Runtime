@@ -2,7 +2,7 @@
 
 Mirrors the statebar design (observations -> states with validity windows)
 for the activity/situational layer that lexicon emotion classification
-cannot express: "哄小宝睡觉", "去洗澡", "加班", "睡不着" ...
+cannot express: "哄宝宝睡觉", "去洗澡", "加班", "睡不着" ...
 
 Writes shadow_states:
     content_id | ts | session_hash | category | key | value | valid_until
@@ -25,7 +25,7 @@ _RULES: tuple[tuple[str, str, str, str, int], ...] = (
     (
         "activity",
         "child_sleep",
-        r"哄(?:<person:\d+>|小宝|她).{0,6}睡",
+        r"哄(?:<person:\d+>|宝宝|孩子|她|他).{0,6}睡",
         "putting_child_to_sleep",
         90,
     ),

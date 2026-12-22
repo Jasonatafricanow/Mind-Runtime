@@ -118,7 +118,7 @@ def _acquire(
         dry_run=False,
         cursor=0.0,
         limit=500,
-        known_names=("示例用户", "小宝"),
+        known_names=("Alice", "Bob"),
         keep_names=True,
     )
     return tmp_path / "shadow.db"

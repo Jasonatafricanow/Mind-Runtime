@@ -293,8 +293,13 @@ def _egress_observation(observation: Observation, policy: ModelEgressPolicy) -> 
     return observation
 
 
-def validate_egress_url(url: str, *, allowed_hosts: tuple[str, ...] = ()) -> None:
-    """SSRF guard: https-only, resolve-and-block non-public destinations.
+def validate_egress_url(
+    url: str,
+    *,
+    allowed_hosts: tuple[str, ...] = (),
+    allowed_schemes: tuple[str, ...] = ("https",),
+) -> None:
+    """SSRF guard: scheme-restricted, resolve-and-block non-public destinations.
 
     Blocks loopback/private/link-local/reserved IPs and cloud-metadata
     style literals; redirects are never followed by the transport. When
@@ -303,9 +308,12 @@ def validate_egress_url(url: str, *, allowed_hosts: tuple[str, ...] = ()) -> Non
     DNS-resolution probe (wildcard-DNS environments make probing noisy).
     """
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != "https":
-        raise ProviderUnavailableError("model endpoint must use https")
+    if parsed.scheme not in allowed_schemes:
+        expected = "/".join(allowed_schemes)
+        raise ProviderUnavailableError(f"model endpoint must use {expected}")
     host = parsed.hostname or ""
+    if not host:
+        raise ProviderUnavailableError("model endpoint must include a hostname")
     if allowed_hosts:
         if host not in allowed_hosts:
             raise ProviderUnavailableError(f"model host {host!r} not in allowlist")
@@ -316,6 +324,8 @@ def validate_egress_url(url: str, *, allowed_hosts: tuple[str, ...] = ()) -> Non
         raise ProviderUnavailableError(f"cannot resolve model host: {exc}") from exc
     for info in infos:
         address = ipaddress.ip_address(info[4][0])
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
         if not address.is_global:
             raise ProviderUnavailableError(f"model host resolves to non-public address {address}")
 

@@ -58,13 +58,13 @@ def test_agent_reply_in_chat_eligible() -> None:
         {"trigger": "heartbeat"},  # 心跳
         {"trigger": "task"},  # 任务
         {"trigger": "sync"},  # 同步
-        {"trigger": "mirror"},  # 示例居镜像（trigger 级）
+        {"trigger": "mirror"},  # 镜像事件（trigger 级）
         {"trigger": "unknown"},
         {"session": "test/abc"},  # 测试 bot
         {"session": "test/sandbox-1"},
         {"source_domain": "xinchao"},  # 心潮
         {"source_domain": "ombre_brain"},  # OB
-        {"source_domain": "garden"},  # 示例居
+        {"source_domain": "garden"},  # 隔离域
         {"source_domain": "test"},
         {"source_domain": "sandbox"},
     ],
@@ -98,7 +98,7 @@ def test_runner_real_store_path_records_private_semantics(
     db = tmp_path / "shadow.db"
     monkeypatch.setenv("MIND_RUNTIME_SHADOW_ENABLED", "1")
     monkeypatch.setenv("MIND_RUNTIME_SHADOW_DB", str(db))
-    status = handle_event(_meta(session="chat-9"), text="小宝在吃饭")
+    status = handle_event(_meta(session="chat-9"), text="Bob在吃饭")
     assert status == "eligible-recorded"
     with sqlite3.connect(str(db)) as con:
         row = con.execute("SELECT user_hash, redacted_text FROM shadow_events").fetchone()
@@ -106,7 +106,7 @@ def test_runner_real_store_path_records_private_semantics(
     # ADR-0011 private mode default: the person stays plaintext verbatim,
     # and identity fields are hashed
     assert str(row[0]) == hash_id("chat-9")
-    assert str(row[1]) == "小宝在吃饭"
+    assert str(row[1]) == "Bob在吃饭"
 
 
 def test_runner_store_refuses_secret_leak_fail_closed(

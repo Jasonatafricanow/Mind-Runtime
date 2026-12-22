@@ -25,16 +25,19 @@ OW read-model types (contracts) and the existing OW read modules
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import json
 import logging
 import re
+import secrets
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from observation_window.causal_contracts import (
@@ -159,12 +162,78 @@ _STATIC_DIR = Path(__file__).parent / "static"
 _RUNTIME_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 
+def is_loopback_host(host: str) -> bool:
+    """Return True iff *host* is a loopback bind address (localhost, 127.0.0.0/8, ::1)."""
+    normalized = (host or "").strip().lower()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_ow_bind_security(host: str, bearer_token: str | None) -> str | None:
+    """Normalize optional Bearer token and refuse unauthenticated non-loopback binds."""
+    token = bearer_token.strip() if bearer_token and bearer_token.strip() else None
+    if not is_loopback_host(host) and token is None:
+        raise ValueError(
+            f"Refusing to bind Observation Window on non-loopback host {host!r} "
+            "without authentication; set OW_HTTP_TOKEN or pass --token."
+        )
+    return token
+
+
+def _make_bearer_auth_dependency(bearer_token: str):
+    expected_bytes = bearer_token.encode("utf-8")
+
+    def _require_bearer(authorization: str | None = Header(default=None)) -> None:
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(
+                status_code=401,
+                detail="unauthorized",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        presented = authorization[len("Bearer ") :].strip()
+        if not presented or not hmac.compare_digest(
+            presented.encode("utf-8"), expected_bytes
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="unauthorized",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    return _require_bearer
+
+
+def _ow_html_csp(nonce: str) -> str:
+    return (
+        "default-src 'self'; "
+        f"script-src 'self' 'nonce-{nonce}'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'none'"
+    )
+
+
 def _render_page(name: str, context: dict[str, Any] | None = None) -> HTMLResponse:
     path = _STATIC_DIR / name
     if not path.exists():
         raise HTTPException(status_code=404, detail=f"page {name!r} not found")
-    html = path.read_text(encoding="utf-8")
-    return HTMLResponse(html)
+    nonce = secrets.token_urlsafe(16)
+    html = path.read_text(encoding="utf-8").replace("<script>", f'<script nonce="{nonce}">')
+    return HTMLResponse(
+        html,
+        headers={
+            "Content-Security-Policy": _ow_html_csp(nonce),
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1010,6 +1079,8 @@ def build_router(
     sources: OWDashboardDataSources,
     context: ObservationContext | None = None,
     catalog: ObservationBindingCatalog | None = None,
+    *,
+    bearer_token: str | None = None,
 ) -> APIRouter:
     """Construct the FastAPI router bound to data sources and optional binding catalog.
 
@@ -1021,7 +1092,9 @@ def build_router(
     if context is None:
         context = _default_context()
 
-    router = APIRouter()
+    norm_token = bearer_token.strip() if bearer_token and bearer_token.strip() else None
+    router_deps = [Depends(_make_bearer_auth_dependency(norm_token))] if norm_token else []
+    router = APIRouter(dependencies=router_deps)
 
     def _scoped(binding_id: str) -> ScopedObservationBinding:
         if catalog is None:
@@ -1423,12 +1496,13 @@ def build_router(
     @router.get("/static/{file_path:path}")
     def static_file(file_path: str):
         from fastapi.responses import FileResponse
-        full = (_STATIC_DIR / file_path).resolve()
-        if not str(full).startswith(str(_STATIC_DIR.resolve())):
+        static_root = _STATIC_DIR.resolve()
+        full = (static_root / file_path).resolve()
+        if not full.is_relative_to(static_root):
             raise HTTPException(status_code=400, detail="path escapes static dir")
         if not full.is_file():
             raise HTTPException(status_code=404, detail="not found")
-        return FileResponse(str(full))
+        return FileResponse(str(full), headers={"X-Content-Type-Options": "nosniff"})
 
     return router
 

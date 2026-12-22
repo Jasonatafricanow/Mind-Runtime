@@ -3,7 +3,7 @@
 ## Identity and outcome
 
 - Execution brief: GitHub issue #11; dedicated Reality issue #8.
-- Source worktree/branch: `C:\workspace\mind-runtime\.worktrees\mr-reality-eligibility-replay-stability-01`, `w/mr-reality-eligibility-replay-stability-01`.
+- Source worktree/branch: `/workspace/mind-runtime\.worktrees\mr-reality-eligibility-replay-stability-01`, `w/mr-reality-eligibility-replay-stability-01`.
 - Source authority: `14154a52848906b67ad200ce39f0094b2d06e0e5` (clean at audit).
 - Target base: current `main@c378e1ae246bb5b7ab3505165d8f701c7bf5dfae`.
 - Forward-port branch: `w/mr-migration-reality-gate-a-20260925`.

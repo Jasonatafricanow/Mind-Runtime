@@ -877,7 +877,7 @@ def test_truespan_v41_async_write_search_and_agent_scoping(tmp_path: Path) -> No
                     "data": [
                         {
                             "id": "sb:sb-1",
-                            "text": "示例用户周末打算去西湖散步",
+                            "text": "Alice周末打算去河滨公园散步",
                             "timestamp": "2026-12-13T00:00:00+00:00",
                         }
                     ],
@@ -912,15 +912,15 @@ def test_truespan_v41_async_write_search_and_agent_scoping(tmp_path: Path) -> No
         # 1. Xiyue turn -> searches TrueSpan and commits via async outbox
         b1 = client.post(
             "/v1/turns/begin",
-            json={"agent_id": "xiyue", "message": "这周末想去西湖走走"},
+            json={"agent_id": "xiyue", "message": "这周末想去河滨公园走走"},
         ).json()
-        assert "西湖散步" in b1["turn_context_block"]
+        assert "河滨公园散步" in b1["turn_context_block"]
         c1 = client.post(
             "/v1/turns/commit",
             json={
                 "agent_id": "xiyue",
                 "interaction_id": b1["interaction_id"],
-                "raw_body_response": "好呀，周末一起去西湖转转！",
+                "raw_body_response": "好呀，周末一起去河滨公园转转！",
             },
         ).json()
         assert c1["ok"] is True
@@ -1067,7 +1067,7 @@ def test_v031_merge_seam_truespan_v41_persona_v2_silent_gate_and_restart_stub(
             "/v1/turns/begin",
             json={
                 "agent_id": "xiyue",
-                "message": "刚聊完舒服多了，这周末去西湖散步吧",
+                "message": "刚聊完舒服多了，这周末去河滨公园散步吧",
                 "session_id": "s-v031",
                 "occurred_at": "2026-12-08T02:00:00+00:00",
             },
@@ -1085,7 +1085,7 @@ def test_v031_merge_seam_truespan_v41_persona_v2_silent_gate_and_restart_stub(
             json={
                 "agent_id": "xiyue",
                 "interaction_id": b1["interaction_id"],
-                "raw_body_response": "好呀，周末一起去西湖散步。",
+                "raw_body_response": "好呀，周末一起去河滨公园散步。",
             },
         ).json()
         assert c1["ok"] is True
@@ -1149,7 +1149,7 @@ def test_v031_merge_seam_truespan_v41_persona_v2_silent_gate_and_restart_stub(
             json={
                 "agent_id": "xiyue",
                 "wake_id": wake_id,
-                "raw_body_response": "这周末去西湖的话记得带件薄外套呀。",
+                "raw_body_response": "这周末去河滨公园的话记得带件薄外套呀。",
             },
         )
         assert r_pguard.status_code == 200, r_pguard.text

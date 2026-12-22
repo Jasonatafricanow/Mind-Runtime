@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -85,12 +86,30 @@ def mr_enabled() -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+_SAFE_INTERACTION_PART_RE = re.compile(r"^[A-Za-z0-9_.:@-]+$")
+
+
+def _validate_interaction_part(name: str, value: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    if not value:
+        if allow_empty:
+            return ""
+        raise ValueError(f"{name} must be non-empty")
+    if not _SAFE_INTERACTION_PART_RE.fullmatch(value):
+        raise ValueError(f"{name} contains disallowed characters")
+    return value
+
+
 def _interaction_id(channel: str, session_id: str, message_id: str) -> str:
     """Stable Hermes message identity → MR interaction_id.
 
     Same Hermes message (channel+session+message_id) MUST map to the same
     interaction_id so Host replay / at-least-once delivery works (HI-2 §2).
     """
+    channel = _validate_interaction_part("channel", channel)
+    session_id = _validate_interaction_part("session_id", session_id, allow_empty=True)
+    message_id = _validate_interaction_part("message_id", message_id, allow_empty=True)
     base = f"{channel}:{session_id}:{message_id}" if message_id else f"{channel}:{session_id}"
     # MR ids are plain strings; keep readable, hash only when very long.
     if len(base) > 200:

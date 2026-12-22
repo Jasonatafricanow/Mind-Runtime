@@ -343,7 +343,7 @@
       </div>
     </div>
     <div style="margin-left:auto; display:flex; align-items:center; gap:10px;">
-      <button id="btn-refresh" class="btn" style="background:#161b22; border:1px solid var(--border); color:var(--text); font-family:var(--mono); font-size:11px; padding:2px 8px; border-radius:4px; cursor:pointer;" onclick="manualRefresh()">⟳<span class="hide-narrow"> 刷新</span></button>
+      <button id="btn-refresh" class="btn" style="background:#161b22; border:1px solid var(--border); color:var(--text); font-family:var(--mono); font-size:11px; padding:2px 8px; border-radius:4px; cursor:pointer;">⟳<span class="hide-narrow"> 刷新</span></button>
       <span class="conn-dot ok" id="dot" style="display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--green);"></span>
       <span class="mono dim" id="status-text" style="font-size:11px;">在线</span>
       <span class="mono dim" id="clock" style="font-size:11px; margin-left:4px;">--:--:--</span>
@@ -401,7 +401,12 @@ let currentInspectorData = null;
 
 function esc(s) {
   if (s == null) return '';
-  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function formatTs(iso) {
@@ -587,9 +592,9 @@ function renderSelector() {
       : esc(t.interaction_id);
 
     return `
-      <div class="turn-item ${isSel ? 'selected' : ''}" onclick="selectTurn('${esc(t.interaction_id)}')">
+      <div class="turn-item ${isSel ? 'selected' : ''}" data-turn-id="${esc(t.interaction_id)}">
         <div class="turn-meta">
-          <span>${formatTs(t.committed_at || t.created_at)}</span>
+          <span>${esc(formatTs(t.committed_at || t.created_at))}</span>
           <span class="turn-comp ${compClass}" title="composition: ${esc(t.composition || 'OFF')}">${esc(OWDisplay.displayStatus(t.composition || 'OFF'))}</span>
           ${deltaBadge}
           <span class="dim" style="margin-left:auto; font-size:10px;">${esc(t.interaction_id)}</span>
@@ -601,7 +606,7 @@ function renderSelector() {
 
   if (nextCursor) {
     pagContainer.innerHTML = `
-      <button id="btn-load-more" class="btn" style="width:100%; background:#161b22; border:1px solid var(--border); color:var(--text); font-family:var(--mono); font-size:11px; padding:6px; border-radius:4px; cursor:pointer;" onclick="loadOlderTurns()">
+      <button id="btn-load-more" class="btn" style="width:100%; background:#161b22; border:1px solid var(--border); color:var(--text); font-family:var(--mono); font-size:11px; padding:6px; border-radius:4px; cursor:pointer;">
         Load older turns ↓
       </button>
     `;
@@ -664,6 +669,10 @@ function renderCausal(data) {
   html += renderRawInspector(data);
 
   document.getElementById('detail-area').innerHTML = html;
+  const rawDetails = document.querySelector('#detail-area details.raw-details');
+  if (rawDetails) {
+    rawDetails.addEventListener('toggle', () => onToggleRawInspector(rawDetails));
+  }
 }
 
 function renderHumanCard(ht) {
@@ -699,7 +708,7 @@ function renderHumanCard(ht) {
               <span title="USER INPUT">1. 用户输入</span>
               ${provBadge(u.provenance)}
             </div>
-            <span class="mono dim" style="font-size:10px;">${formatTs(u.occurred_at || ht.committed_at)}</span>
+            <span class="mono dim" style="font-size:10px;">${esc(formatTs(u.occurred_at || ht.committed_at))}</span>
           </div>
           ${u.status === 'AVAILABLE' && u.text ? `
             <div class="text-box-user">${esc(u.text)}</div>
@@ -757,7 +766,7 @@ function renderHumanCard(ht) {
           </div>
           ${app.status === 'AVAILABLE' ? `
             <div style="display:flex; flex-wrap:wrap; gap:12px; font-family:var(--mono); font-size:12px;">
-              <span>valence: <span style="color:${app.valence >= 0 ? 'var(--green)' : 'var(--red)'}; font-weight:600;">${app.valence >= 0 ? '+' : ''}${app.valence}</span></span>
+              <span>valence: <span style="color:${app.valence >= 0 ? 'var(--green)' : 'var(--red)'}; font-weight:600;">${app.valence >= 0 ? '+' : ''}${esc(app.valence)}</span></span>
               <span>salience: <span>${esc(app.salience != null ? app.salience : '—')}</span></span>
               <span>置信度：<span>${esc(app.appraisal_confidence != null ? app.appraisal_confidence : '—')}</span></span>
               ${app.meanings && app.meanings.length ? `<span>meanings: <span class="dim">${esc(app.meanings.join(', '))}</span></span>` : ''}
@@ -815,7 +824,7 @@ function renderHumanCard(ht) {
             <div style="display:flex; flex-wrap:wrap; gap:12px; font-family:var(--mono); font-size:12px; align-items:center;">
               <span>裁定: <span style="font-weight:600; color:var(--accent);" title="${esc(homeo.disposition)}">${esc(OWDisplay.displayDisposition(homeo.disposition))}</span></span>
               ${homeo.target_dimension ? `<span>目标：<span class="dim" title="${esc(homeo.target_dimension)}">${esc(OWDisplay.shortDimension(homeo.target_dimension))}</span></span>` : ''}
-              ${homeo.salience != null ? `<span>salience: <span>${homeo.salience}</span></span>` : ''}
+              ${homeo.salience != null ? `<span>salience: <span>${esc(homeo.salience)}</span></span>` : ''}
               ${homeo.reason ? `<span class="dim">(${reasonPair(homeo.reason)})</span>` : ''}
             </div>
           ` : `
@@ -851,10 +860,10 @@ function renderHumanCard(ht) {
                   </div>
                   <div class="delta-values">
                     <span>${c.before.toFixed(4)} → ${c.after.toFixed(4)}</span>
-                    <span class="delta-diff ${c.delta >= 0 ? 'delta-positive' : 'delta-negative'}">(${c.formatted_delta})</span>
+                    <span class="delta-diff ${c.delta >= 0 ? 'delta-positive' : 'delta-negative'}">(${esc(c.formatted_delta)})</span>
                   </div>
                   <div class="prov-row" style="margin-top:6px;">
-                    <span class="prov-tag"><span class="k">ver:</span><span class="v">v${c.from_version ?? '—'}→v${c.to_version ?? '—'}</span></span>
+                    <span class="prov-tag"><span class="k">ver:</span><span class="v">v${esc(c.from_version ?? '—')}→v${esc(c.to_version ?? '—')}</span></span>
                     <span class="prov-tag"><span class="k">tr_id:</span><span class="v">${esc(c.transition_id || '—')}</span></span>
                   </div>
                 </div>
@@ -875,7 +884,7 @@ function renderHumanCard(ht) {
                     <tr>
                       <td style="color:var(--dim);">${esc(u.short_label)}</td>
                       <td>${u.after.toFixed(4)}</td>
-                      <td>v${u.to_version ?? '—'}</td>
+                      <td>v${esc(u.to_version ?? '—')}</td>
                     </tr>
                   `).join('')}
                 </tbody>
@@ -928,7 +937,7 @@ function renderHumanCard(ht) {
               <span title="ASSISTANT RESPONSE">8. 助手回复</span>
               ${provBadge(asst.provenance)}
             </div>
-            <span class="mono dim" style="font-size:10px;">${formatTs(asst.timestamp || ht.committed_at)}</span>
+            <span class="mono dim" style="font-size:10px;">${esc(formatTs(asst.timestamp || ht.committed_at))}</span>
           </div>
           ${asst.status === 'AVAILABLE' && asst.text ? `
             <div class="text-box-asst">${esc(asst.text)}</div>
@@ -950,7 +959,7 @@ function renderRawInspector(data) {
   currentInspectorData = data;
   const chains = data.chains || [];
   return `
-    <details class="raw-details" ontoggle="onToggleRawInspector(this)">
+    <details class="raw-details">
       <summary class="raw-summary">▶ 机器层原始数据检查（Raw Inspector · ${chains.length} 条因果链）</summary>
       <div id="raw-inspector-content" style="margin-top: 10px;">
         <div class="dim mono" style="font-size:11px; padding:4px 0;">(Expand to load machine-level chains and raw JSON)</div>
@@ -1064,7 +1073,28 @@ window.addEventListener('beforeunload', cleanupLifecycle);
 
 window.addEventListener('pageshow', (event) => {
   if (event.persisted) {
-    startLifecycle();
+    (function bindControls() {
+  const btnRefresh = document.getElementById('btn-refresh');
+  if (btnRefresh) btnRefresh.addEventListener('click', manualRefresh);
+
+  const turnsItems = document.getElementById('turns-items');
+  if (turnsItems) {
+    turnsItems.addEventListener('click', (ev) => {
+      const item = ev.target && ev.target.closest ? ev.target.closest('.turn-item[data-turn-id]') : null;
+      if (item) selectTurn(item.dataset.turnId);
+    });
+  }
+
+  const pag = document.getElementById('turns-pagination');
+  if (pag) {
+    pag.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('#btn-load-more') : null;
+      if (btn) loadOlderTurns();
+    });
+  }
+})();
+
+startLifecycle();
   }
 });
 
@@ -1089,6 +1119,27 @@ function startLifecycle() {
   const st = document.getElementById('status-text');
   if (st) st.textContent = 'live';
 }
+
+(function bindControls() {
+  const btnRefresh = document.getElementById('btn-refresh');
+  if (btnRefresh) btnRefresh.addEventListener('click', manualRefresh);
+
+  const turnsItems = document.getElementById('turns-items');
+  if (turnsItems) {
+    turnsItems.addEventListener('click', (ev) => {
+      const item = ev.target && ev.target.closest ? ev.target.closest('.turn-item[data-turn-id]') : null;
+      if (item) selectTurn(item.dataset.turnId);
+    });
+  }
+
+  const pag = document.getElementById('turns-pagination');
+  if (pag) {
+    pag.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('#btn-load-more') : null;
+      if (btn) loadOlderTurns();
+    });
+  }
+})();
 
 startLifecycle();
 </script>

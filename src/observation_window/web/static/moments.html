@@ -88,7 +88,7 @@
       <span id="live-badge" style="margin-left:0;">在线</span>
       <span class="mono dim" id="status-text" style="display:none;">在线</span>
       <span class="mono dim" id="clock" style="font-size:11.5px; color:var(--faint);"></span>
-      <button id="btn-refresh" class="btn-refresh" style="background:var(--surface); border:1px solid var(--border); color:var(--text-secondary); font-family:var(--body); font-size:12px; font-weight:500; padding:4px 12px; border-radius:6px; cursor:pointer;" onclick="manualRefresh()">⟳<span class="hide-narrow"> 刷新</span></button>
+      <button id="btn-refresh" class="btn-refresh" style="background:var(--surface); border:1px solid var(--border); color:var(--text-secondary); font-family:var(--body); font-size:12px; font-weight:500; padding:4px 12px; border-radius:6px; cursor:pointer;">⟳<span class="hide-narrow"> 刷新</span></button>
     </div>
   </div>
 
@@ -105,18 +105,18 @@
   <!-- User-Controlled Client-Side Filter Bar -->
   <div class="filter-bar">
     <div class="filter-group">
-      <button class="filter-pill active" id="btn-filter-all" onclick="setFilterMode('all')">全部</button>
-      <button class="filter-pill" id="btn-filter-changes" onclick="setFilterMode('changes')">有情绪变化</button>
-      <button class="filter-pill" id="btn-filter-major" onclick="setFilterMode('major')">明显波动 ≥0.05</button>
-      <button class="filter-pill" id="btn-filter-semantic" onclick="setFilterMode('semantic')">语义事件</button>
-      <button class="filter-pill" id="btn-filter-slow" onclick="setFilterMode('slow')" style="display:none;">慢状态写入</button>
-      <button class="filter-pill" id="btn-filter-aborted" onclick="setFilterMode('aborted')">已中止</button>
+      <button class="filter-pill active" id="btn-filter-all" data-filter-mode="all">全部</button>
+      <button class="filter-pill" id="btn-filter-changes" data-filter-mode="changes">有情绪变化</button>
+      <button class="filter-pill" id="btn-filter-major" data-filter-mode="major">明显波动 ≥0.05</button>
+      <button class="filter-pill" id="btn-filter-semantic" data-filter-mode="semantic">语义事件</button>
+      <button class="filter-pill" id="btn-filter-slow" data-filter-mode="slow" style="display:none;">慢状态写入</button>
+      <button class="filter-pill" id="btn-filter-aborted" data-filter-mode="aborted">已中止</button>
     </div>
 
     <div class="filter-group" style="margin-left:auto;">
       <label class="dim" style="font-size:12px; display:flex; align-items:center; gap:6px;">
         <span>最小波动</span>
-        <input type="number" id="threshold-input" min="0" max="1" step="0.01" value="0.00" style="width:64px; font-family:var(--mono); font-size:12px; padding:4px 7px;" oninput="onThresholdChange(this.value)" />
+        <input type="number" id="threshold-input" min="0" max="1" step="0.01" value="0.00" style="width:64px; font-family:var(--mono); font-size:12px; padding:4px 7px;" />
       </label>
     </div>
   </div>
@@ -128,7 +128,7 @@
 
   <!-- Pagination / Load More -->
   <div style="text-align:center; margin:16px 0;" id="pagination-box">
-    <button id="btn-load-more" class="btn" style="background:var(--surface); border:1px solid var(--border); color:var(--text-secondary); font-family:var(--body); font-size:13px; font-weight:500; padding:7px 18px; border-radius:7px; cursor:pointer;" onclick="loadMore()">加载更多 ↓</button>
+    <button id="btn-load-more" class="btn" style="background:var(--surface); border:1px solid var(--border); color:var(--text-secondary); font-family:var(--body); font-size:13px; font-weight:500; padding:7px 18px; border-radius:7px; cursor:pointer;">加载更多 ↓</button>
   </div>
 </div>
 
@@ -220,7 +220,12 @@ function renderFeed() {
 
 function esc(s) {
   if (s == null) return "";
-  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function shortTurnId(ix) {
@@ -310,7 +315,7 @@ function parseDeltaChips(summaryText) {
             <span class="turn-id-pill" title="${esc(turn.interaction_id)}">${esc(shortTurnId(turn.interaction_id))}</span>
             <span>${badgeHtml}</span>
           </div>
-          <a href="${OWRuntimeScope.withRuntime('/debug/causal?turn_id=' + encodeURIComponent(turn.interaction_id), runtimeSelection)}" class="btn" style="background:var(--accent-soft); border:1px solid transparent; color:var(--accent); text-decoration:none; padding:4px 11px; border-radius:7px; font-size:12px; font-weight:500; white-space:nowrap;">查看因果链 →</a>
+          <a href="${esc(OWRuntimeScope.withRuntime('/debug/causal?turn_id=' + encodeURIComponent(turn.interaction_id), runtimeSelection))}" class="btn" style="background:var(--accent-soft); border:1px solid transparent; color:var(--accent); text-decoration:none; padding:4px 11px; border-radius:7px; font-size:12px; font-weight:500; white-space:nowrap;">查看因果链 →</a>
         </div>
         <div class="moment-user">${esc(turn.user_preview || '—')}</div>
         <div class="delta-chips">${deltaHtml}</div>
@@ -453,6 +458,24 @@ window.addEventListener("pageshow", (e) => {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") dd.classList.remove("open");
   });
+})();
+
+(function bindControls() {
+  const btnRefresh = document.getElementById("btn-refresh");
+  if (btnRefresh) btnRefresh.addEventListener("click", manualRefresh);
+  const btnLoadMore = document.getElementById("btn-load-more");
+  if (btnLoadMore) btnLoadMore.addEventListener("click", loadMore);
+  const thresholdInput = document.getElementById("threshold-input");
+  if (thresholdInput) {
+    thresholdInput.addEventListener("input", () => onThresholdChange(thresholdInput.value));
+  }
+  const filterBar = document.querySelector(".filter-bar");
+  if (filterBar) {
+    filterBar.addEventListener("click", (ev) => {
+      const pill = ev.target && ev.target.closest ? ev.target.closest(".filter-pill[data-filter-mode]") : null;
+      if (pill) setFilterMode(pill.dataset.filterMode);
+    });
+  }
 })();
 
 if (runtimeSelection.mode === "INVALID") {

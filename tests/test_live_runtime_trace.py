@@ -429,7 +429,7 @@ def test_ingress_strip_host_system_note_preserves_user_text():
     )
 
     # 1. Wrapper + user text: only the wrapper is removed.
-    user_text = "示例用户今天烦死了，别绕圈了"
+    user_text = "Alice今天烦死了，别绕圈了"
     contaminated = prefix + user_text
     stripped = _strip_host_system_note(contaminated)
     assert stripped == user_text, (

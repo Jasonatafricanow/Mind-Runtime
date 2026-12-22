@@ -158,20 +158,20 @@ def test_backfill_dry_run_counts_ineligible_without_store_write(shadow_env: Path
 def test_private_mode_keeps_names_and_tokens_credentials(shadow_env: Path) -> None:
     state_db = _make_state_db(
         shadow_env / "state.db",
-        [(1, 600, "小宝的电话13812345678"), (2, 601, "支付验证码123456")],
+        [(1, 600, "Bob今天好开心，电话13812345678"), (2, 601, "支付验证码123456")],
     )
-    stats = sync(state_db, dry_run=False, limit=10, known_names=("示例用户", "小宝"))
+    stats = sync(state_db, dry_run=False, limit=10, known_names=("Alice", "Bob"))
     # PIN-like token cannot be redacted confidently -> fail-closed rejection;
     # the ordinary message is stored with names plaintext + credentials coded
     assert stats["leak_rejected"] == 1
     assert stats["recorded"] == 1
     with sqlite3.connect(str(shadow_env / "shadow.db")) as con:
         stored = con.execute("SELECT redacted_text FROM shadow_events").fetchone()[0]
-    assert "小宝" in stored
+    assert "Bob" in stored
     assert "[PHONE]" in stored
     assert "13812345678" not in stored
     # affect pipeline consumed the plaintext corpus with intact semantics:
-    # 小宝 is a joy lexicon trigger and must label as joy (no person-code
+    # 开心 is a joy lexicon trigger and must label as joy (no person-code
     # mismatch), and the rejected PIN message contributes no affect row.
     con = sqlite3.connect(str(sync_module.AFFECT_DB))
     try:

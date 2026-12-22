@@ -1488,9 +1488,9 @@ Scope {
 例：
 
 ```text
-user:jiasen
+user:example-user
 agent:kayla
-relationship:jiasen:kayla
+relationship:example-user:kayla
 ```
 
 为什么必须现在做：

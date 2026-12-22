@@ -270,8 +270,8 @@ def test_phatic_chitchat_skips_auto_history_recall(monkeypatch):
         "6月吃过什么面条",
         "昨天晚上吃了什么",
         "早安，今天搬家的事怎么样了？",
-        "好的，顺便查一下葡萄牙那张阳台照片",
-        "PrefMap怎么调",
+        "好的，顺便查一下上周那张风景照片",
+        "插件配置怎么调",
     ):
         assert _is_phatic_chitchat(msg) is False
 
