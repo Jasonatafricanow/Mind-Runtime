@@ -1608,11 +1608,10 @@ def test_rejected_422_and_400_requests_never_materialize_agent_slot(tmp_path: Pa
         pool.close()
 
 
-def test_p1_mood_recall_dream_mode_single_search_non_canonical_reflection_and_inproc_purge(
+def test_p1_mood_recall_dream_mode_and_non_canonical_reflection(
     tmp_path: Path,
 ) -> None:
-    """P1 seams: TrueSpan mood recall keys, DREAM forwarding, non-canonical reflection,
-    single-search begin_turn with piggyback, and in-process TrueSpan /memory/purge."""
+    """P1 seams: TrueSpan mood recall keys, DREAM forwarding, and non-canonical reflection."""
     from datetime import UTC, datetime
 
     from mind_runtime.cognition.modes import CognitiveMode
@@ -1672,7 +1671,32 @@ def test_p1_mood_recall_dream_mode_single_search_non_canonical_reflection_and_in
         == []
     )
 
-    # 3. Non-canonical reflection (0 canonical outbox writes) + in-process TrueSpan purge + 1 search
+    # 3. Reflection writes strictly to non-canonical trace (0 outbox canonical enqueue)
+    pool = MultiAgentRuntimePool(
+        storage_root=tmp_path / "p1_reflect",
+        default_user_id="jason",
+        mr_mem_in_process=False,
+    )
+    try:
+        client = TestClient(create_app(pool))
+        slot = pool.get_slot("xiyue")
+        ref = client.post(
+            "/v1/agents/xiyue/reflection",
+            json={"text": "静下心来想了一会儿，不该写进事实记忆。", "mood_tag": "calm"},
+        )
+        assert ref.status_code == 200
+        assert ref.json()["status"] == "recorded_non_canonical"
+        assert slot.memory_sync_outbox.pending_count() == 0
+    finally:
+        pool.close()
+
+
+def test_p1_inproc_truespan_single_search_piggyback_and_purge(
+    tmp_path: Path,
+) -> None:
+    """P1 seams requiring optional mr_mem_aml: single-search piggyback and in-process purge."""
+    pytest.importorskip("mr_mem_aml.server")
+
     pool = MultiAgentRuntimePool(
         storage_root=tmp_path / "p1_mr",
         default_user_id="jason",
@@ -1701,15 +1725,6 @@ def test_p1_mood_recall_dream_mode_single_search_non_canonical_reflection_and_in
         assert b_res.status_code == 200
         assert len(search_payloads) == 1
         assert search_payloads[0].get("include_inspiration_piggyback") is True
-
-        # Reflection writes strictly to non-canonical trace (0 outbox canonical enqueue)
-        ref = client.post(
-            "/v1/agents/xiyue/reflection",
-            json={"text": "静下心来想了一会儿，不该写进事实记忆。", "mood_tag": "calm"},
-        )
-        assert ref.status_code == 200
-        assert ref.json()["status"] == "recorded_non_canonical"
-        assert slot.memory_sync_outbox.pending_count() == 0
 
         # In-process TrueSpan purge returns 200 (not 503 mr_mem_disabled)
         p_res = client.post(

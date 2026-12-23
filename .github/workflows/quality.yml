@@ -96,4 +96,5 @@ jobs:
           tests/host/test_truespan_proactive_inspiration_e2e.py
           tests/host/test_truespan_v043_race_interlock.py
           tests/host/test_canonical_mrmem_exit_and_inline_switch.py
+          tests/host/test_multi_agent_http_server.py::test_p1_inproc_truespan_single_search_piggyback_and_purge
           xiyue/tests/test_current_mr_mem_core.py -q
