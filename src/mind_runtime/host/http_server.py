@@ -1723,43 +1723,43 @@ def _handle_begin_turn(
         proposal_static_prefix = ""
         proposal_dynamic_tail = ""
         warm_session_context = ""
-        if slot.truespan_inline_engine is not None:
-            pending_insp_id = slot.proactive_ledger.get_pending_proactive_inspiration(
-                agent_id=slot.agent_id,
-                now=effective_occurred_at,
-            )
-            try:
-                turn_ctx = slot.truespan_inline_engine.pre_turn(
-                    session_id=payload.session_id,
-                    user_message=payload.message,
-                    as_of=effective_occurred_at,
-                    include_inspiration_piggyback=bool(
-                        slot.truespan_inspiration_worker is not None
-                    ),
-                    pending_proactive_inspiration_id=pending_insp_id,
-                )
-                slot.history_context.set_prefetched_search(turn_ctx.raw_search)
-                proposal_instruction = turn_ctx.body_piggyback_instruction
-                proposal_static_prefix = turn_ctx.body_piggyback_static_prefix
-                proposal_dynamic_tail = turn_ctx.body_piggyback_dynamic_tail
-                if turn_ctx.warm_session_windows and not (
-                    turn_ctx.abstained and turn_ctx.forget_tombstones
-                ):
-                    warm_session_context = render_warm_session_context(
-                        turn_ctx.warm_session_windows
-                    )
-            except Exception as exc:  # noqa: BLE001 — fail-soft TrueSpan pre-turn
-                _logger.warning(
-                    "TrueSpan pre_turn failed (fail-soft) agent=%s: %s",
-                    slot.agent_id,
-                    exc,
-                )
-                if pending_insp_id:
-                    proposal_instruction = build_proactive_inspiration_dismiss_hint(
-                        pending_insp_id
-                    )
-                    proposal_dynamic_tail = proposal_instruction
         try:
+            if slot.truespan_inline_engine is not None:
+                pending_insp_id = slot.proactive_ledger.get_pending_proactive_inspiration(
+                    agent_id=slot.agent_id,
+                    now=effective_occurred_at,
+                )
+                try:
+                    turn_ctx = slot.truespan_inline_engine.pre_turn(
+                        session_id=payload.session_id,
+                        user_message=payload.message,
+                        as_of=effective_occurred_at,
+                        include_inspiration_piggyback=bool(
+                            slot.truespan_inspiration_worker is not None
+                        ),
+                        pending_proactive_inspiration_id=pending_insp_id,
+                    )
+                    slot.history_context.set_prefetched_search(turn_ctx.raw_search)
+                    proposal_instruction = turn_ctx.body_piggyback_instruction
+                    proposal_static_prefix = turn_ctx.body_piggyback_static_prefix
+                    proposal_dynamic_tail = turn_ctx.body_piggyback_dynamic_tail
+                    if turn_ctx.warm_session_windows and not (
+                        turn_ctx.abstained and turn_ctx.forget_tombstones
+                    ):
+                        warm_session_context = render_warm_session_context(
+                            turn_ctx.warm_session_windows
+                        )
+                except Exception as exc:  # noqa: BLE001 — fail-soft TrueSpan pre-turn
+                    _logger.warning(
+                        "TrueSpan pre_turn failed (fail-soft) agent=%s: %s",
+                        slot.agent_id,
+                        exc,
+                    )
+                    if pending_insp_id:
+                        proposal_instruction = build_proactive_inspiration_dismiss_hint(
+                            pending_insp_id
+                        )
+                        proposal_dynamic_tail = proposal_instruction
             h = slot.adapter.begin_turn(
                 message=payload.message,
                 channel=payload.channel,
