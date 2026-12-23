@@ -1607,3 +1607,118 @@ def test_rejected_422_and_400_requests_never_materialize_agent_slot(tmp_path: Pa
     finally:
         pool.close()
 
+
+def test_p1_mood_recall_dream_mode_single_search_non_canonical_reflection_and_inproc_purge(
+    tmp_path: Path,
+) -> None:
+    """P1 seams: TrueSpan mood recall keys, DREAM forwarding, non-canonical reflection,
+    single-search begin_turn with piggyback, and in-process TrueSpan /memory/purge."""
+    from datetime import UTC, datetime
+
+    from mind_runtime.cognition.modes import CognitiveMode
+    from mind_runtime.host.http_server import _recall_mood_memories
+    from mind_runtime.integrations.truespan_inspiration import (
+        TrueSpanInspirationBackgroundWorker,
+    )
+
+    # 1. TrueSpanInspirationBackgroundWorker honors CognitiveMode.DREAM (never hardcoded daydream)
+    seen_modes: list[str] = []
+
+    class _FakePort:
+        def discover_sleep(self, *, mode: str, now: datetime) -> dict[str, Any]:
+            seen_modes.append(mode)
+            return {
+                "inspiration_report": {
+                    "new_active_sbs": 1,
+                    "discovered_materials": 0,
+                    "pending_materials": 0,
+                }
+            }
+
+    worker = TrueSpanInspirationBackgroundWorker(
+        _FakePort(),  # type: ignore[arg-type]
+        tick_refresh_mode="throttled_daydream",
+        daydream_cooldown_minutes=1,
+    )
+    rep = worker.refresh(mode=CognitiveMode.DREAM, now=datetime(2026, 12, 23, 1, 0, tzinfo=UTC))
+    assert rep.refreshed is True
+    assert seen_modes == ["dream"]
+
+    # 2. _recall_mood_memories parses TrueSpan `data`/`summaries` and respects `abstained`
+    class _FakeClient:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.payload = payload
+
+        def search(self, query: str, *, top_k: int = 4) -> dict[str, Any]:
+            return self.payload
+
+    class _FakeSlot:
+        agent_id = "xiyue"
+        truespan_inline_engine = None
+
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.mr_mem_client = _FakeClient(payload)
+
+    snips = _recall_mood_memories(
+        _FakeSlot({"data": [{"text": "周末一起逛了旧书店"}], "summaries": []}),  # type: ignore[arg-type]
+        "warm_memories",
+    )
+    assert snips == ["周末一起逛了旧书店"]
+    assert (
+        _recall_mood_memories(
+            _FakeSlot({"abstained": True, "data": [{"text": "应忽略"}]}),  # type: ignore[arg-type]
+            "warm_memories",
+        )
+        == []
+    )
+
+    # 3. Non-canonical reflection (0 canonical outbox writes) + in-process TrueSpan purge + 1 search
+    pool = MultiAgentRuntimePool(
+        storage_root=tmp_path / "p1_mr",
+        default_user_id="jason",
+        mr_mem_in_process=True,
+        truespan_inspiration_enabled=True,
+    )
+    try:
+        client = TestClient(create_app(pool))
+        slot = pool.get_slot("xiyue")
+        assert slot.truespan_inline_engine is not None
+
+        # Spy on TrueSpan service.search calls to assert single search + piggyback flag
+        search_payloads: list[dict[str, Any]] = []
+        orig_search = slot.truespan_inline_engine._service.search
+
+        def _spy_search(payload: dict[str, Any]) -> dict[str, Any]:
+            search_payloads.append(dict(payload))
+            return orig_search(payload)
+
+        slot.truespan_inline_engine._service.search = _spy_search
+
+        b_res = client.post(
+            "/v1/turns/begin",
+            json={"agent_id": "xiyue", "session_id": "s_p1", "message": "今天感觉怎么样？"},
+        )
+        assert b_res.status_code == 200
+        assert len(search_payloads) == 1
+        assert search_payloads[0].get("include_inspiration_piggyback") is True
+
+        # Reflection writes strictly to non-canonical trace (0 outbox canonical enqueue)
+        ref = client.post(
+            "/v1/agents/xiyue/reflection",
+            json={"text": "静下心来想了一会儿，不该写进事实记忆。", "mood_tag": "calm"},
+        )
+        assert ref.status_code == 200
+        assert ref.json()["status"] == "recorded_non_canonical"
+        assert slot.memory_sync_outbox.pending_count() == 0
+
+        # In-process TrueSpan purge returns 200 (not 503 mr_mem_disabled)
+        p_res = client.post(
+            "/v1/agents/xiyue/memory/purge",
+            json={"session_id": "s_p1"},
+        )
+        assert p_res.status_code == 200
+        assert p_res.json()["ok"] is True
+    finally:
+        pool.close()
+
+

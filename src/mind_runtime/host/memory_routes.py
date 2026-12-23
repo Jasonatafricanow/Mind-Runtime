@@ -807,10 +807,14 @@ def register_agent_memory_routes(
         record_ids = payload.record_ids if payload is not None else None
 
         def _do_purge() -> tuple[int, dict[str, Any]]:
-            target = (
+            target: Any = (
                 slot.mr_mem_binding
                 if slot.mr_mem_binding is not None
-                else slot.mr_mem_client
+                else (
+                    slot.mr_mem_client
+                    if slot.mr_mem_client is not None
+                    else slot.truespan_inline_engine
+                )
             )
             if target is None:
                 return 503, {"detail": "mr_mem_disabled"}
