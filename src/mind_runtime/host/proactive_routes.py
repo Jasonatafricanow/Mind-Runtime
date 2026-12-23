@@ -109,6 +109,71 @@ def _settle_recovered_intent(
     )
 
 
+def _pop_ticker_wake_context(slot: _AgentSlot, wake_id: str) -> dict[str, Any] | None:
+    pending_map = getattr(slot.ticker, "_pending_wake_contexts", None)
+    if isinstance(pending_map, dict):
+        ctx = pending_map.pop(wake_id, None)
+        if isinstance(ctx, dict):
+            return ctx
+    return None
+
+
+def _find_wake_intent(slot: _AgentSlot, wake_id: str) -> tuple[str | None, IntentStatus | None]:
+    ticker_ctx = _pop_ticker_wake_context(slot, wake_id)
+    if isinstance(ticker_ctx, dict):
+        intent_obj = ticker_ctx.get("intent")
+        intent_id = getattr(intent_obj, "intent_id", None)
+        if isinstance(intent_id, str) and intent_id:
+            try:
+                history = slot.intent_lifecycle.backend.history(slot.user_scope, intent_id)
+                if history:
+                    return intent_id, history[-1].status
+            except KeyError:
+                pass
+    if not wake_id.startswith("wake-"):
+        return None, None
+    prefix = f"intent-{wake_id.removeprefix('wake-')}-"
+    superseded_match: str | None = None
+    for intent in slot.intent_lifecycle.backend.current(slot.user_scope):
+        if not intent.intent_id.startswith(prefix):
+            continue
+        if intent.status is IntentStatus.ALLOWED:
+            return intent.intent_id, IntentStatus.ALLOWED
+        if intent.status is IntentStatus.SUPERSEDED and superseded_match is None:
+            superseded_match = intent.intent_id
+    if superseded_match is not None:
+        return superseded_match, IntentStatus.SUPERSEDED
+    return None, None
+
+
+def _settle_unbegun_wake_intent(
+    slot: _AgentSlot,
+    wake_id: str,
+    *,
+    reason: str,
+    occurred_at: datetime,
+) -> str:
+    """Settle an ALLOWED proactive intent aborted before `/v1/proactive/begin`."""
+    intent_id, status = _find_wake_intent(slot, wake_id)
+    if intent_id is None:
+        return "unknown"
+    if slot.truespan_inspiration_worker is not None:
+        slot.truespan_inspiration_worker.release_for_wake(wake_id)
+    if status is IntentStatus.SUPERSEDED:
+        return "already_aborted"
+    if status is not IntentStatus.ALLOWED:
+        return "unknown"
+    _settle_recovered_intent(
+        slot,
+        intent_id,
+        IntentStatus.SUPERSEDED,
+        reason_codes=("proactive_delivery_aborted", reason or "host_abort"),
+        occurred_at=occurred_at,
+        idempotency_prefix="proactive-abort",
+    )
+    return "aborted"
+
+
 def _proactive_error(
     wake_id: str, reason_codes: list[str], *, code: int = 409
 ) -> tuple[int, dict[str, Any]]:
@@ -160,6 +225,19 @@ def _handle_proactive_begin(
             slot.clock.set(None)
 
         if result.status is HostTurnStatus.FAILED:
+            if (
+                "wake_conflict" not in result.reason_codes
+                and "wake_rejected" not in result.reason_codes
+            ):
+                _pop_ticker_wake_context(slot, wake.wake_id)
+                _settle_recovered_intent(
+                    slot,
+                    wake.intent_id,
+                    IntentStatus.SUPERSEDED,
+                    reason_codes=("proactive_begin_failed", *result.reason_codes),
+                    occurred_at=woken_at_utc,
+                    idempotency_prefix="proactive-begin-fail",
+                )
             status_code = 409 if "wake_conflict" in result.reason_codes else 422
             return _proactive_error(result.wake_id, list(result.reason_codes), code=status_code)
 
@@ -463,6 +541,29 @@ def _handle_proactive_abort(slot: _AgentSlot, payload: ProactiveAbortPayload) ->
                 ),
                 "reason_codes": [],
             }
+        if result.status not in (HostTurnStatus.ABORTED, HostTurnStatus.ALREADY_PROCESSED):
+            unbegun_status = _settle_unbegun_wake_intent(
+                slot,
+                payload.wake_id,
+                reason=payload.reason,
+                occurred_at=aborted_at,
+            )
+            if unbegun_status in ("aborted", "already_aborted"):
+                return 200, {
+                    "ok": True,
+                    "agent_id": slot.agent_id,
+                    "wake_id": payload.wake_id,
+                    "status": (
+                        HostTurnStatus.ABORTED.value
+                        if unbegun_status == "aborted"
+                        else HostTurnStatus.ALREADY_PROCESSED.value
+                    ),
+                    "reason_codes": (
+                        ["proactive_delivery_aborted", payload.reason or "host_abort"]
+                        if unbegun_status == "aborted"
+                        else []
+                    ),
+                }
         return 200, {
             "ok": result.status in (HostTurnStatus.ABORTED, HostTurnStatus.ALREADY_PROCESSED),
             "agent_id": slot.agent_id,

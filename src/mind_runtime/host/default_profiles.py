@@ -36,6 +36,65 @@ from mind_runtime.surface.recipe import ALL_DECLARED_DYNAMICS_ROOTS
 
 _logger = logging.getLogger("mind_runtime.host.http_server")
 _AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_DISABLE_TOKENS = frozenset({"off", "none", "false", "0", "disabled", "no"})
+
+
+def _env_optional_positive_int(name: str, default: int | None) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned in _DISABLE_TOKENS:
+        return None
+    try:
+        parsed = int(cleaned)
+    except ValueError:
+        _logger.warning("Ignoring invalid %s=%r; keeping default %r", name, raw, default)
+        return default
+    if parsed < 1:
+        _logger.warning("Ignoring non-positive %s=%r; keeping default %r", name, raw, default)
+        return default
+    return parsed
+
+
+def _env_nonneg_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        _logger.warning("Ignoring invalid %s=%r; keeping default %d", name, raw, default)
+        return default
+    return parsed if parsed >= 0 else default
+
+
+def _env_quiet_hours(name: str, default: tuple[int, int] | None) -> tuple[int, int] | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned in _DISABLE_TOKENS:
+        return None
+    parts = re.split(r"[,:\-\s]+", cleaned)
+    if len(parts) == 2:
+        try:
+            start_h, end_h = int(parts[0]), int(parts[1])
+            if 0 <= start_h <= 23 and 0 <= end_h <= 23 and start_h != end_h:
+                return (start_h, end_h)
+        except ValueError:
+            pass
+    _logger.warning("Ignoring invalid %s=%r; keeping default %r", name, raw, default)
+    return default
+
+
+def _proactive_active_window() -> timedelta:
+    return timedelta(minutes=_env_nonneg_int("MR_PROACTIVE_ACTIVE_WINDOW_MINUTES", 15))
+
+
+def _proactive_stale_allowed_ttl() -> timedelta:
+    minutes = _env_optional_positive_int("MR_PROACTIVE_STALE_ALLOWED_MINUTES", 10)
+    return timedelta(minutes=minutes if minutes is not None else 10)
 
 
 def validate_agent_id(agent_id: str) -> str:
@@ -473,11 +532,17 @@ def _default_action_policy_config() -> ActionPolicyConfig:
                 required_resource=None,
             ),
         ),
-        proactive_cooldown=timedelta(minutes=180),
-        quiet_hours_local=(23, 8),
+        proactive_cooldown=timedelta(
+            minutes=_env_nonneg_int("MR_PROACTIVE_COOLDOWN_MINUTES", 180)
+        ),
+        quiet_hours_local=_env_quiet_hours("MR_PROACTIVE_QUIET_HOURS", (23, 8)),
         timezone_name=os.environ.get("MR_USER_TZ", "Asia/Shanghai"),
-        max_unanswered_proactive=1,
-        max_proactive_per_day=2,
+        max_unanswered_proactive=_env_optional_positive_int(
+            "MR_PROACTIVE_MAX_UNANSWERED", 1
+        ),
+        max_proactive_per_day=_env_optional_positive_int(
+            "MR_PROACTIVE_MAX_PER_DAY", 2
+        ),
     )
 
 

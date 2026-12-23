@@ -90,6 +90,8 @@ from mind_runtime.host.default_profiles import (  # noqa: F401
     _default_intent_rules,
     _default_state_definitions,
     _load_personas_from_dir,
+    _proactive_active_window,
+    _proactive_stale_allowed_ttl,
     assistant_default_profile,
     validate_agent_id,
     xiyue_v0_profile,
@@ -421,6 +423,7 @@ class _CompositePolicyFactReader:
         is_active_turn: Callable[[], bool],
         clock: _SlotClock,
         timezone_name: str,
+        active_window: timedelta = timedelta(minutes=15),
     ) -> None:
         self._base_reader = base_reader
         self._ledger = ledger
@@ -428,6 +431,7 @@ class _CompositePolicyFactReader:
         self._is_active_turn = is_active_turn
         self._clock = clock
         self._timezone_name = timezone_name
+        self._active_window = active_window
 
     def facts(self, scope: Scope) -> tuple[tuple[str, str], ...]:
         merged: dict[str, str] = dict(self._base_reader.facts(scope))
@@ -436,6 +440,7 @@ class _CompositePolicyFactReader:
             active_turn=self._is_active_turn(),
             now=self._clock.now(),
             timezone_name=self._timezone_name,
+            active_window=self._active_window,
         ):
             merged[key] = value
         return tuple(sorted(merged.items()))
@@ -567,6 +572,7 @@ class _SlotBundle:
     baseline_guidance: Mapping[str, str]
     history_context: _TurnHistoryContext
     closeables: tuple[_Closeable, ...]
+    proactive_kinds: frozenset[str] = frozenset()
     truespan_inline_engine: TrueSpanInlineMemoryEngine | None = None
     truespan_inspiration_worker: TrueSpanInspirationBackgroundWorker | None = None
 
@@ -813,6 +819,7 @@ class _AgentSlot:
         self.baseline_guidance = dict(bundle.baseline_guidance)
         self.history_context = bundle.history_context
         self._closeables = bundle.closeables
+        self.proactive_kinds = bundle.proactive_kinds
         self.truespan_inline_engine = bundle.truespan_inline_engine
         self.truespan_inspiration_worker = bundle.truespan_inspiration_worker
         self.active_handle: MrTurnHandle | None = None
@@ -1364,6 +1371,7 @@ class MultiAgentRuntimePool:
                 is_active_turn=_has_active_turn,
                 clock=slot_clock,
                 timezone_name=effective_policy_cfg.timezone_name,
+                active_window=_proactive_active_window(),
             )
             context_preparer = tick_components.get("context_preparer")
             if context_preparer is not None and hasattr(context_preparer, "_previous_expression"):
@@ -1460,6 +1468,7 @@ class MultiAgentRuntimePool:
                 baseline_guidance=baseline_guidance,
                 history_context=history_context,
                 closeables=closeables,
+                proactive_kinds=frozenset(proactive_kinds),
                 truespan_inline_engine=truespan_inline_engine,
                 truespan_inspiration_worker=truespan_inspiration_worker,
             )
@@ -2072,6 +2081,72 @@ def _handle_abort_turn(slot: _AgentSlot, payload: AbortTurnPayload) -> dict[str,
     return {"ok": slot.run(_do_abort)}
 
 
+def _cleanup_pending_wake_for_intent(slot: _AgentSlot, intent_id: str) -> None:
+    """Drop stale ticker wake context and release any reserved inspiration for `intent_id`."""
+    pending_map = getattr(slot.ticker, "_pending_wake_contexts", None)
+    if not isinstance(pending_map, dict):
+        return
+    matched = [
+        wid
+        for wid, ctx in pending_map.items()
+        if isinstance(ctx, dict) and getattr(ctx.get("intent"), "intent_id", None) == intent_id
+    ]
+    for wid in matched:
+        pending_map.pop(wid, None)
+        if slot.truespan_inspiration_worker is not None:
+            slot.truespan_inspiration_worker.release_for_wake(wid)
+
+
+def _reclaim_stale_allowed_proactive_intents(
+    slot: _AgentSlot,
+    effective_now: datetime,
+    *,
+    stale_after: timedelta,
+) -> None:
+    """Reclaim orphaned ALLOWED proactive intents so `active_kinds` never deadlocks."""
+    if not slot.proactive_kinds:
+        return
+    active_intent_ids = {p.wake.intent_id for p in slot.pending_proactive.values()}
+    committed_intent_ids = {r["intent_id"] for r in slot.proactive_ledger.list_receipts()}
+    for existing in slot.intent_lifecycle.backend.current(slot.user_scope):
+        if existing.status is not IntentStatus.ALLOWED:
+            continue
+        if existing.kind not in slot.proactive_kinds:
+            continue
+        if existing.intent_id in active_intent_ids:
+            continue
+        prev_tx = slot.intent_lifecycle.backend.transitions(slot.user_scope, existing.intent_id)
+        allowed_at = prev_tx[-1].occurred_at if prev_tx else existing.earliest_at
+        if allowed_at is None or (effective_now - allowed_at) < stale_after:
+            continue
+        target_status = (
+            IntentStatus.COMPLETED
+            if existing.intent_id in committed_intent_ids
+            else IntentStatus.SUPERSEDED
+        )
+        reason_codes = (
+            ("proactive_delivery_committed",)
+            if target_status is IntentStatus.COMPLETED
+            else ("stale_allowed_reclaimed",)
+        )
+        _logger.warning(
+            "Reclaiming stale ALLOWED proactive intent=%s kind=%s -> %s agent=%s",
+            existing.intent_id,
+            existing.kind,
+            target_status.value,
+            slot.agent_id,
+        )
+        slot.intent_lifecycle.transition(
+            slot.user_scope,
+            existing.intent_id,
+            target_status,
+            reason_codes,
+            effective_now,
+            f"tick-reclaim-allowed-{existing.intent_id}-v{existing.sync.version}",
+        )
+        _cleanup_pending_wake_for_intent(slot, existing.intent_id)
+
+
 def _handle_run_tick(
     payload: TickPayload,
     *,
@@ -2094,6 +2169,9 @@ def _handle_run_tick(
             }
         slot.clock.set(effective_now)
         try:
+            _reclaim_stale_allowed_proactive_intents(
+                slot, effective_now, stale_after=_proactive_stale_allowed_ttl()
+            )
             for existing in slot.intent_lifecycle.backend.current(slot.user_scope):
                 if (
                     existing.status is IntentStatus.DEFERRED
@@ -2156,6 +2234,15 @@ def _handle_run_tick(
         signals = _slot_behavior_signals(slot, effective_now)
         wake = report.wake_signal
         if wake is not None and signals.get("cooling_off"):
+            _settle_recovered_intent(
+                slot,
+                wake.intent_id,
+                IntentStatus.SUPERSEDED,
+                reason_codes=("affect_cooling_off",),
+                occurred_at=effective_now,
+                idempotency_prefix="tick-cooling-off",
+            )
+            _cleanup_pending_wake_for_intent(slot, wake.intent_id)
             wake = None
             if "affect_cooling_off" not in deferred_reasons:
                 deferred_reasons.append("affect_cooling_off")
