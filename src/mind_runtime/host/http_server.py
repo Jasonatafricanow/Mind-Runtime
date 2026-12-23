@@ -485,6 +485,7 @@ class _TurnHistoryContext:
     def __init__(self, *, max_entries: int = 32) -> None:
         self._active_session_id: str | None = None
         self._active_recent_texts: tuple[str, ...] = ()
+        self._prefetched_search: Mapping[str, Any] | None = None
         self._committed: deque[tuple[datetime, str, str]] = deque(maxlen=max_entries)
 
     def set_active(self, session_id: str | None, recent_texts: tuple[str, ...]) -> None:
@@ -498,9 +499,18 @@ class _TurnHistoryContext:
             s.strip() for s in recent_texts if isinstance(s, str) and s.strip()
         )
 
+    def set_prefetched_search(self, raw: Mapping[str, Any] | None) -> None:
+        self._prefetched_search = raw if isinstance(raw, Mapping) and raw else None
+
+    def consume_prefetched_search(self) -> Mapping[str, Any] | None:
+        raw = self._prefetched_search
+        self._prefetched_search = None
+        return raw
+
     def clear_active(self) -> None:
         self._active_session_id = None
         self._active_recent_texts = ()
+        self._prefetched_search = None
 
     def record_committed(self, *, occurred_at: datetime, session_id: str, text: str) -> None:
         cleaned = text.strip()
@@ -603,18 +613,31 @@ def _recall_mood_memories(
     *,
     limit: int = 2,
 ) -> list[str]:
-    """Fail-soft mood-congruent memory snippet lookup via configured MR-Mem client."""
-    if not recall_bias or slot.mr_mem_client is None:
+    """Fail-soft mood-congruent memory snippet lookup via configured MR-Mem client or TrueSpan."""
+    if not recall_bias or (slot.mr_mem_client is None and slot.truespan_inline_engine is None):
         return []
     query = _MOOD_RECALL_QUERIES.get(recall_bias)
     if not query:
         return []
     try:
-        raw = slot.mr_mem_client.search(query, top_k=max(limit * 2, 4))
+        if slot.mr_mem_client is not None:
+            raw: Mapping[str, Any] = slot.mr_mem_client.search(query, top_k=max(limit * 2, 4))
+        else:
+            assert slot.truespan_inline_engine is not None
+            raw = slot.truespan_inline_engine.search_raw(query)
     except Exception as exc:  # noqa: BLE001 — fail-soft recall bias
         _logger.debug("mood recall skipped agent=%s bias=%s: %s", slot.agent_id, recall_bias, exc)
         return []
-    rows = raw.get("results") or raw.get("memories") or raw.get("items") or []
+    if raw.get("abstained") is True:
+        return []
+    rows = (
+        raw.get("data")
+        or raw.get("summaries")
+        or raw.get("results")
+        or raw.get("memories")
+        or raw.get("items")
+        or []
+    )
     snippets: list[str] = []
     seen: set[str] = set()
     for row in rows:
@@ -1203,6 +1226,7 @@ class MultiAgentRuntimePool:
                             same_session_window=self._history_same_session_window,
                             global_window=self._history_recent_window,
                         ),
+                        prefetched_search_provider=history_context.consume_prefetched_search,
                     )
                 else:
                     history = MrMemCoreHistory(
@@ -1248,6 +1272,7 @@ class MultiAgentRuntimePool:
                             same_session_window=self._history_same_session_window,
                             global_window=self._history_recent_window,
                         ),
+                        prefetched_search_provider=history_context.consume_prefetched_search,
                     )
                 else:
                     mr_mem_binding = MrMemInProcessBinding(
@@ -1693,21 +1718,6 @@ def _handle_begin_turn(
             payload.session_id,
             tuple(payload.recent_messages),
         )
-        try:
-            h = slot.adapter.begin_turn(
-                message=payload.message,
-                channel=payload.channel,
-                session_id=payload.session_id,
-                message_id=effective_message_id,
-                occurred_at=effective_occurred_at,
-            )
-        finally:
-            slot.history_context.clear_active()
-            slot.clock.set(None)
-        if h is None:
-            return "failed", None, None, "", "", "", "", (), {}
-        slot.active_handle = h
-        slot.active_expires_at = time.monotonic() + slot.turn_ttl_s
         pending_insp_id: str | None = None
         proposal_instruction = ""
         proposal_static_prefix = ""
@@ -1723,8 +1733,12 @@ def _handle_begin_turn(
                     session_id=payload.session_id,
                     user_message=payload.message,
                     as_of=effective_occurred_at,
+                    include_inspiration_piggyback=bool(
+                        slot.truespan_inspiration_worker is not None
+                    ),
                     pending_proactive_inspiration_id=pending_insp_id,
                 )
+                slot.history_context.set_prefetched_search(turn_ctx.raw_search)
                 proposal_instruction = turn_ctx.body_piggyback_instruction
                 proposal_static_prefix = turn_ctx.body_piggyback_static_prefix
                 proposal_dynamic_tail = turn_ctx.body_piggyback_dynamic_tail
@@ -1745,6 +1759,21 @@ def _handle_begin_turn(
                         pending_insp_id
                     )
                     proposal_dynamic_tail = proposal_instruction
+        try:
+            h = slot.adapter.begin_turn(
+                message=payload.message,
+                channel=payload.channel,
+                session_id=payload.session_id,
+                message_id=effective_message_id,
+                occurred_at=effective_occurred_at,
+            )
+        finally:
+            slot.history_context.clear_active()
+            slot.clock.set(None)
+        if h is None:
+            return "failed", None, None, "", "", "", "", (), {}
+        slot.active_handle = h
+        slot.active_expires_at = time.monotonic() + slot.turn_ttl_s
         cues = _slot_affect_shift_cues(slot, effective_occurred_at)
         signals = _slot_behavior_signals(slot, effective_occurred_at)
         return (
@@ -2170,26 +2199,19 @@ def _handle_reflection(
     slot = resolve_slot(agent_id)
 
     def _do_reflect() -> dict[str, Any]:
-        if slot.mr_mem_client is None:
-            return {"ok": True, "agent_id": slot.agent_id, "status": "memory_disabled"}
+        # MR_COGNITIVE_MODES_V0 invariant: offline introspection is non-canonical candidate
+        # trace and must never self-pollute canonical MR-Mem dialogue evidence.
         req_id = f"reflect-{slot.agent_id}-{uuid.uuid4().hex[:12]}"
-        ts_ms = int(effective_at.timestamp() * 1000)
-        slot.memory_sync_outbox.enqueue(
-            request_id=req_id,
-            agent_id=slot.agent_id,
-            interaction_id=req_id,
-            session_id=f"reflection:{slot.agent_id}",
-            user_message=f"[离线心情独白 · {payload.mood_tag}]",
-            assistant_prose=clean_text,
-            occurred_at=effective_at,
-            timestamp_ms=ts_ms,
-            last_error="reflection_queued",
+        slot.orchestrator.trace.record(
+            req_id,
+            "introspective_reflection",
+            outcome=f"mood={payload.mood_tag};chars={len(clean_text)}",
+            at=effective_at,
         )
-        _flush_memory_sync_outbox(slot, limit=1)
         return {
             "ok": True,
             "agent_id": slot.agent_id,
-            "status": "queued",
+            "status": "recorded_non_canonical",
             "request_id": req_id,
         }
 

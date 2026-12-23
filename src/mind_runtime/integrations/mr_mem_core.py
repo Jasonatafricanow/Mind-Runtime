@@ -833,6 +833,42 @@ class MrMemClient:
             inspiration_mode=inspiration_mode,
         )
 
+    def truespan_sleep_prepare(
+        self,
+        *,
+        as_of: str | None = None,
+        discover_inspirations: bool = True,
+        discover_tree_sops: bool = True,
+        inspiration_mode: str = "dream",
+        max_tasks: int = 1,
+    ) -> dict[str, Any]:
+        """Pull next agent-curated sleep packet via `/v1/memory/sleep/prepare`."""
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "discover_inspirations": bool(discover_inspirations),
+            "discover_tree_sops": bool(discover_tree_sops),
+            "inspiration_mode": inspiration_mode.strip().lower() or "dream",
+            "max_tasks": max(1, min(8, int(max_tasks))),
+        }
+        if as_of is not None and as_of.strip():
+            payload["as_of"] = as_of.strip()
+        return self._request("/v1/memory/sleep/prepare", payload)
+
+    def truespan_sleep_commit(
+        self,
+        job_id: str,
+        results: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...],
+    ) -> dict[str, Any]:
+        """Commit agent-curated sleep decisions via `/v1/memory/sleep/commit`."""
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ValueError("MR-Mem sleep_commit job_id must be a nonempty string")
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "job_id": job_id.strip(),
+            "results": [dict(r) for r in results],
+        }
+        return self._request("/v1/memory/sleep/commit", payload)
+
     def reserve_inspiration(
         self,
         wake_id: str,
@@ -914,8 +950,9 @@ class MrMemClient:
         material_id: str,
         *,
         reason: str = "user_dismissed",
+        narrow_only: bool = False,
     ) -> dict[str, Any]:
-        """Dismiss a TrueSpan inspiration material (PENDING/RESERVED/CONSUMED -> DISMISSED)."""
+        """Dismiss a TrueSpan inspiration material (broad or narrow REJECTED_DERIVATION)."""
         if not isinstance(material_id, str) or not material_id.strip():
             raise ValueError("MR-Mem material_id must be a nonempty string")
         payload: dict[str, Any] = {
@@ -923,9 +960,30 @@ class MrMemClient:
             "material_id": material_id.strip(),
             "reason": reason.strip() or "user_dismissed",
         }
+        if narrow_only:
+            payload["narrow_only"] = True
         result = self._request("/v1/memory/inspirations/dismiss", payload)
         if result.get("ok") is not True:
             raise MrMemUnavailable("MR-Mem inspiration dismiss returned unexpected status")
+        return result
+
+    def reopen_inspiration_rejection(
+        self,
+        rejection_id: str,
+        *,
+        authority_ref: str = "user",
+    ) -> dict[str, Any]:
+        """Lift a narrow derivation rejection via `/v1/memory/inspirations/reopen`."""
+        if not isinstance(rejection_id, str) or not rejection_id.strip():
+            raise ValueError("MR-Mem rejection_id must be a nonempty string")
+        payload: dict[str, Any] = {
+            "user_id": self.user_id,
+            "rejection_id": rejection_id.strip(),
+            "authority_ref": authority_ref.strip() or "user",
+        }
+        result = self._request("/v1/memory/inspirations/reopen", payload)
+        if result.get("ok") is not True:
+            raise MrMemUnavailable("MR-Mem inspiration reopen returned unexpected status")
         return result
 
     def flush(self) -> dict[str, Any]:

@@ -501,6 +501,7 @@ class TrueSpanTurnContext:
     abstained: bool = False
     warm_session_windows: tuple[dict[str, Any], ...] = ()
     compacted_windows: tuple[CompactedSpanWindow, ...] = ()
+    raw_search: Mapping[str, Any] | None = None
 
     def render_body_context(self, *, include_history_spans: bool = True) -> str:
         """Render partitioned readout sections + warm session context + inline proposal trailer."""
@@ -1390,6 +1391,7 @@ class TrueSpanInlineMemoryEngine:
             abstained=abstained,
             warm_session_windows=warm_windows,
             compacted_windows=compacted_tuple,
+            raw_search=raw,
         )
 
     def post_turn(
@@ -1594,6 +1596,40 @@ class TrueSpanInlineMemoryEngine:
             payload["inspiration_mode"] = mode_norm
         result: dict[str, Any] = self._service.sleep(payload)
         return result
+
+    def search_raw(self, query: str, *, preset: str = "v4.1_interactive") -> dict[str, Any]:
+        """Direct read-only TrueSpan search over HTTP or in-process service."""
+        q_clean = query.strip()[:4096]
+        if not q_clean:
+            return {"data": [], "summaries": [], "spans": []}
+        if self._client is not None:
+            return self._client.truespan_search(q_clean, preset=preset)
+        assert self._service is not None
+        res: dict[str, Any] = self._service.search(
+            {"user_id": self.user_id, "query": q_clean, "preset": preset}
+        )
+        return res
+
+    def purge(
+        self,
+        *,
+        session_id: str | None = None,
+        record_ids: list[str] | None = None,
+        span_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Cascade physical erase over HTTP or in-process TrueSpan service."""
+        if self._client is not None:
+            return self._client.purge(session_id=session_id, record_ids=record_ids)
+        assert self._service is not None
+        payload: dict[str, Any] = {"user_id": self.user_id}
+        if session_id is not None and session_id.strip():
+            payload["session_id"] = session_id.strip()
+        if span_ids:
+            payload["span_ids"] = list(span_ids)
+        elif record_ids:
+            payload["span_ids"] = list(record_ids)
+        res: dict[str, Any] = self._service.purge(payload)
+        return res
 
     def health(self) -> dict[str, Any]:
         if self._client is not None:

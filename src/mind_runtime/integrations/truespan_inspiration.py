@@ -613,11 +613,13 @@ class TrueSpanInspirationBackgroundWorker:
                     skipped_reason="cooldown",
                 )
 
+        mode_str = "dream" if mode is CognitiveMode.DREAM else "daydream"
         try:
-            raw = self._port.discover_sleep(mode="daydream", now=now_utc)
+            raw = self._port.discover_sleep(mode=mode_str, now=now_utc)
         except Exception as exc:  # noqa: BLE001 — fail-soft background refresh
             _logger.warning(
-                "TrueSpan inspiration throttled_daydream refresh failed (fail-soft): %s",
+                "TrueSpan inspiration %s refresh failed (fail-soft): %s",
+                mode_str,
                 exc,
             )
             return BackgroundInspirationReport(
@@ -658,6 +660,7 @@ class TrueSpanCoreHistory:
         same_session_recent_window: timedelta | None = None,
         global_recent_window: timedelta | None = None,
         recent_context_provider: Callable[[], tuple[str | None, tuple[str, ...]]] | None = None,
+        prefetched_search_provider: Callable[[], Mapping[str, Any] | None] | None = None,
     ) -> None:
         if (client is None) == (in_process_service is None):
             raise ValueError("Specify exactly one of client or in_process_service")
@@ -669,6 +672,7 @@ class TrueSpanCoreHistory:
         self._same_session_recent_window = same_session_recent_window
         self._global_recent_window = global_recent_window
         self._recent_context_provider = recent_context_provider
+        self._prefetched_search_provider = prefetched_search_provider
         origin_key = (
             client.base_url.rstrip("/") if client is not None else f"in_process:{self._user_id}"
         )
@@ -713,9 +717,16 @@ class TrueSpanCoreHistory:
             recent_norms = tuple(
                 dict.fromkeys(n for n in (_normalize_for_dedup(r) for r in refs) if n)
             )
+        prefetched = (
+            self._prefetched_search_provider()
+            if self._prefetched_search_provider is not None
+            else None
+        )
         try:
-            if self._client is not None:
-                raw: Mapping[str, Any] = self._client.truespan_search(
+            if isinstance(prefetched, Mapping) and prefetched:
+                raw: Mapping[str, Any] = prefetched
+            elif self._client is not None:
+                raw = self._client.truespan_search(
                     text[:4096],
                     as_of=as_of_str,
                 )
