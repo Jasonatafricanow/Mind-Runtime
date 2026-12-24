@@ -37,7 +37,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
@@ -664,9 +664,93 @@ def _recall_mood_memories(
     return snippets
 
 
-def _rewrite_ow_html(html: str, prefix: str, *, nonce: str | None = None) -> str:
+def _visible_ow_agents(
+    pool: MultiAgentRuntimePool,
+    authorized_agents: frozenset[str],
+    current_agent_id: str,
+) -> tuple[str, ...]:
+    ids = [
+        aid
+        for aid in pool.available_agent_ids()
+        if "*" in authorized_agents or aid in authorized_agents
+    ]
+    if current_agent_id not in ids:
+        ids.append(current_agent_id)
+    return tuple(sorted(set(ids)))
+
+
+def _build_ow_pool_selector_shim(
+    *,
+    prefix: str,
+    agent_id: str | None,
+    available_agents: Sequence[str],
+) -> str:
+    if not agent_id or not available_agents:
+        return ""
+    agents_json = json.dumps(list(available_agents)).replace("<", "\\u003c")
+    cur_json = json.dumps(agent_id).replace("<", "\\u003c")
+    return (
+        f"var curAgent={cur_json},poolAgents={agents_json};"
+        "var agentLabels={xiyue:'\\u6eaa\\u6708 (xiyue)',kayla:'Kayla (kayla)'};"
+        "var dropParams=['runtime','interaction_id','turn_id','before','dimension',"
+        "'selected_moment','selectedMoment','moment_id','causal','causal_id',"
+        "'causal_selection','causalSelection'];"
+        "function switchAgentUrl(target){"
+        "var u=new URL(window.location.href);"
+        "var sub=u.pathname.startsWith(p+'/')?u.pathname.slice(p.length):'/';"
+        "if(!sub){sub='/';}"
+        "for(var i=0;i<dropParams.length;i++){u.searchParams.delete(dropParams[i]);}"
+        "return '/ow/'+encodeURIComponent(target)+sub+u.search+u.hash;}"
+        "function mountPoolSel(el){"
+        "var c=el||document.getElementById('runtime-selector');"
+        "if(!c){return null;}"
+        "if(c.dataset&&c.dataset.owPoolMounted===curAgent){return c.querySelector('select');}"
+        "c.textContent='';c.removeAttribute('aria-disabled');"
+        "c.classList.remove('runtime-selector-unavailable');"
+        "if(c.dataset){c.dataset.owPoolMounted=curAgent;}"
+        "var lb=document.createElement('label');"
+        "lb.className='runtime-selector-label';"
+        "lb.textContent='\\u667a\\u80fd\\u4f53';"
+        "var sel=document.createElement('select');"
+        "sel.className='runtime-selector-input';"
+        "sel.setAttribute('aria-label','\\u5207\\u6362\\u89c2\\u5bdf\\u5bf9\\u8c61');"
+        "for(var i=0;i<poolAgents.length;i++){"
+        "var aid=poolAgents[i];var opt=document.createElement('option');"
+        "opt.value=aid;opt.textContent=agentLabels[aid]||aid;"
+        "opt.selected=(aid===curAgent);sel.appendChild(opt);}"
+        "sel.disabled=(poolAgents.length<=1);"
+        "sel.addEventListener('change',function(){"
+        "if(sel.value&&sel.value!==curAgent){"
+        "window.location.assign(switchAgentUrl(sel.value));}});"
+        "lb.appendChild(sel);c.appendChild(lb);return sel;}"
+        "var _owSel;"
+        "try{Object.defineProperty(window,'OWRuntimeSelector',{"
+        "configurable:true,enumerable:true,"
+        "get:function(){return _owSel;},"
+        "set:function(v){if(v&&typeof v==='object'){"
+        "v.bootstrap=function(_s,opts){"
+        "mountPoolSel(opts&&opts.container);"
+        "return Promise.resolve({status:'READY',fetched:false,agentIds:poolAgents.slice()});};}"
+        "_owSel=v;}});}catch(e){}"
+        "document.addEventListener('DOMContentLoaded',function(){mountPoolSel();});"
+    )
+
+
+def _rewrite_ow_html(
+    html: str,
+    prefix: str,
+    *,
+    nonce: str | None = None,
+    agent_id: str | None = None,
+    available_agents: Sequence[str] = (),
+) -> str:
     """Adapt root-relative OW static/navigation/API links for mounted ``/ow/{agent_id}``."""
     script_open = f'<script nonce="{nonce}">' if nonce else "<script>"
+    pool_shim = _build_ow_pool_selector_shim(
+        prefix=prefix,
+        agent_id=agent_id,
+        available_agents=available_agents,
+    )
     nav_shim = (
         f"{script_open}"
         "(function(){"
@@ -696,6 +780,7 @@ def _rewrite_ow_html(html: str, prefix: str, *, nonce: str | None = None) -> str
         "var orig=window.OWRuntimeScope.withRuntime;"
         "window.OWRuntimeScope.withRuntime=function(url,sel){return pref(orig(url,sel));};"
         "}});"
+        f"{pool_shim}"
         "})();"
         "</script>"
     )
@@ -712,6 +797,8 @@ async def _forward_to_ow_app(
     request: Request,
     subpath: str,
     agent_id: str,
+    *,
+    available_agents: Sequence[str] = (),
 ) -> Response:
     """Forward a read-only GET request into a slot's isolated OW sub-app."""
     target_path = "/" + subpath.lstrip("/") if subpath else "/"
@@ -767,7 +854,13 @@ async def _forward_to_ow_app(
     if content_type.startswith("text/html"):
         nonce_match = _CSP_NONCE_RE.search(csp_header)
         nonce = nonce_match.group(1) if nonce_match else None
-        body = _rewrite_ow_html(body.decode("utf-8"), prefix, nonce=nonce).encode("utf-8")
+        body = _rewrite_ow_html(
+            body.decode("utf-8"),
+            prefix,
+            nonce=nonce,
+            agent_id=agent_id,
+            available_agents=available_agents,
+        ).encode("utf-8")
 
     resp = Response(content=body, status_code=status_code)
     for raw_key, raw_value in raw_headers:
@@ -1694,6 +1787,29 @@ def _flush_memory_sync_outbox(
     return {"synced": flushed, "pending": counts["pending"], "dead": counts["dead"]}
 
 
+_ONLINE_PRE_TURN_AS_OF_GRACE_SECONDS = 300.0
+
+
+def _pre_turn_as_of(
+    payload_occurred_at: datetime | None,
+    effective_occurred_at: datetime,
+    *,
+    now_utc: datetime | None = None,
+) -> datetime | None:
+    """Pass ``as_of`` only for explicitly backdated historical turns (>5m behind now).
+
+    Live online turns omit ``as_of`` so MR-Mem / TrueSpan reuses its O(1)
+    generation-cached ``ProjectTreeForest`` instead of running a full historical
+    time-travel rebuild on every message.
+    """
+    if payload_occurred_at is None:
+        return None
+    ref_now = now_utc if now_utc is not None else datetime.now(UTC)
+    if (ref_now - effective_occurred_at).total_seconds() > _ONLINE_PRE_TURN_AS_OF_GRACE_SECONDS:
+        return effective_occurred_at
+    return None
+
+
 def _handle_begin_turn(
     pool: MultiAgentRuntimePool,
     payload: BeginTurnPayload,
@@ -1742,7 +1858,7 @@ def _handle_begin_turn(
                     turn_ctx = slot.truespan_inline_engine.pre_turn(
                         session_id=payload.session_id,
                         user_message=payload.message,
-                        as_of=effective_occurred_at,
+                        as_of=_pre_turn_as_of(payload.occurred_at, effective_occurred_at),
                         include_inspiration_piggyback=bool(
                             slot.truespan_inspiration_worker is not None
                         ),
@@ -2565,8 +2681,23 @@ def create_app(
 
         return _dep
 
+    def _agent_auth_scope_dep(
+        required_capability: str = "chat",
+    ) -> Callable[..., tuple[str, frozenset[str]]]:
+        def _dep(
+            agent_id: str,
+            authorization: str | None = Header(default=None),
+        ) -> tuple[str, frozenset[str]]:
+            authorized = _authorize_request(
+                authorization, required_capability=required_capability, agent_id=agent_id
+            )
+            return agent_id, authorized
+
+        return _dep
+
     chat_auth = Depends(_require_auth_dep("chat"))
     chat_agent = Depends(_agent_auth_dep("chat"))
+    chat_agent_scope = Depends(_agent_auth_scope_dep("chat"))
     proactive_agent = Depends(_agent_auth_dep("proactive"))
 
     @app.get("/health")
@@ -2726,21 +2857,52 @@ def create_app(
     @app.get("/ow/{agent_id}")
     async def ow_agent_root(
         request: Request,
-        agent_id: str = chat_agent,
+        auth_ctx: tuple[str, frozenset[str]] = chat_agent_scope,
     ) -> Response:
+        agent_id, authorized_agents = auth_ctx
         slot = _resolve_slot(agent_id)
-        return await _forward_to_ow_app(slot.ow_app, request, "", slot.agent_id)
+        visible_agents = _visible_ow_agents(pool, authorized_agents, slot.agent_id)
+        return await _forward_to_ow_app(
+            slot.ow_app,
+            request,
+            "",
+            slot.agent_id,
+            available_agents=visible_agents,
+        )
 
     @app.get("/ow/{agent_id}/{subpath:path}")
     async def ow_agent_subpath(
         subpath: str,
         request: Request,
-        agent_id: str = chat_agent,
+        auth_ctx: tuple[str, frozenset[str]] = chat_agent_scope,
     ) -> Response:
+        agent_id, authorized_agents = auth_ctx
         slot = _resolve_slot(agent_id)
         if subpath == "api/interaction-quantification":
             return JSONResponse(_compute_slot_quantification(slot, window_days=7))
-        return await _forward_to_ow_app(slot.ow_app, request, subpath, slot.agent_id)
+        visible_agents = _visible_ow_agents(pool, authorized_agents, slot.agent_id)
+        if subpath == "api/pool-agents":
+            active = set(pool.agent_ids())
+            return JSONResponse(
+                {
+                    "current_agent_id": slot.agent_id,
+                    "agents": [
+                        {
+                            "agent_id": aid,
+                            "active": aid in active,
+                            "panel_url": f"/ow/{aid}/",
+                        }
+                        for aid in visible_agents
+                    ],
+                }
+            )
+        return await _forward_to_ow_app(
+            slot.ow_app,
+            request,
+            subpath,
+            slot.agent_id,
+            available_agents=visible_agents,
+        )
 
     return app
 
