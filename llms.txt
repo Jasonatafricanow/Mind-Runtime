@@ -1,0 +1,73 @@
+# Mind-Runtime
+
+> Persistent Soul/Body cognitive runtime (`v0.3.4`) where foundation models propose state changes and prose, while deterministic Python code decides what commits to SQLite across turns, crashes, and container restarts.
+
+Layer **L3 · Cognitive Runtime** in the `Jasonatafricanow` 5-layer local-first personal AI stack. Runs standalone as a FastAPI HTTP runtime (`mind-runtime-server` on `:8881`) plus read-only Observation Window (`mind-runtime-ow`), or composes into the 7-repo Docker Compose stack in `Agent-WorkBench` (`deploy/compose.stack.yaml`) alongside `MR-Mem` (`v0.4.6`) and `Agent-WorkBench`.
+
+**Explicit Non-Goals:** Not a generic agent framework, open-ended planner, tool router, or carrier platform; no cross-process multi-writer SQLite coordination; no live third-party external-provider shadow validation claims; longitudinal cognition research remains separated in standalone `LCE-Longitudinal-Cognition-Engine`.
+
+## Core Invariants & Surfaces
+
+- **Soul vs Body Separation (`MR_ARCHITECTURE_LOCK_v1_1.md`)**: Model output (`<mr_ir>`, prose) is never self-authorizing canonical state; retrieval returns context candidates only (never authority); assistant output is not external evidence; projected/uncommitted state and derived caches/embeddings/summaries are non-authoritative and rebuildable.
+- **Atomic Commit/Abort Turn Recovery (`src/mind_runtime/host/http_server.py`, `pipeline/`, `certification/validation/restart.py`)**: Host turns follow `POST /v1/turns/begin` (one active turn per agent; `409 agent_turn_in_progress` on overlap) → `commit` (stages `<mr_ir>`, runs deterministic expression guard, commits atomically) or `abort`. Durable terminal markers survive restarts (`ALREADY_PROCESSED` on replay; `cannot_abort_committed` on post-commit abort).
+- **Cross-Restart Proactive Delivery Ledger (`src/mind_runtime/host/proactive_routes.py`, `delivery/`, `intents/`)**: Transactional lifecycle (`POST /v1/proactive/{begin,guard,commit,abort}`) persists intents and receipts in SQLite, settling recovered pending intents idempotently (`COMPLETED` / `SUPERSEDED`) without deadlocking `ALLOWED` intents. Policy knobs (`MR_PROACTIVE_COOLDOWN_MINUTES`, `MR_PROACTIVE_QUIET_HOURS`, `MR_PROACTIVE_MAX_UNANSWERED`, `MR_PROACTIVE_MAX_PER_DAY`) live in `host/default_profiles.py`.
+- **Read-Only Observation Window & Storage Isolation (`src/observation_window/`, `ADR-0020`)**: `GET`-only inspection API/UI (`/api/runtime-bindings/{binding_id}/...`) exposing live bindings, facts, state, and causal traces without creating a second write path. Each runtime binding owns an isolated storage root (WHERE-filter sharing is forbidden).
+- **Dual-Mode `MR-Mem v0.4.6` Integration (`docs/mr-mem-core.md`, `integrations/mr_mem_core.py`, `integrations/truespan_inline_adapter.py`, `integrations/truespan_inspiration.py`)**: Zero mandatory vector-DB baseline; pairs with `MR-Mem` via Mode A zero-LLM inline `<mr_mem_proposal>` fast path or Mode B `TrueSpan` HTTP sidecar (`MR_MEM_API_MODE=truespan_v41`, canonical host memory exits `/v1/agents/{agent_id}/memory/{write,compact-flush,search,session-search,sleep,watermarks}`, per-agent `MR_MEM_AGENTS` isolation). Admin routes require a separate `MR_HTTP_ADMIN_TOKEN`; zero private personas ship in-repo (`MR_PERSONAS_DIR`).
+- **Package Boundaries (`src/` vs `xiyue/` vs `historical/`)**: `src/mind_runtime/` and `src/observation_window/` are the active installed runtime packages; root `xiyue/` holds the Hermes host adapter seam and `SemanticDelta` patch tooling; root `historical/` holds frozen offline source-curation and rebuild tooling outside the installed runtime package.
+
+## Reading Guide (Start Here by Question)
+
+- **Want the package dependency graph, HTTP turn contracts, and known pitfalls?** → Read [ARCHITECTURE.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/ARCHITECTURE.md)
+- **Want the 14-variable Docker/security matrix and subsystem reference?** → Read [docs/TECHNICAL_REFERENCE.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/TECHNICAL_REFERENCE.md)
+- **Want `MR-Mem v0.4.6` dual-mode integration, canonical memory exits, and `TrueSpanInspirationPort`?** → Read [docs/mr-mem-core.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/mr-mem-core.md)
+- **Want the Soul/Body product ontology and authority freeze?** → Read [docs/architecture/MR_ARCHITECTURE_LOCK_v1_1.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/architecture/MR_ARCHITECTURE_LOCK_v1_1.md)
+- **Want the staged retirement plan for transitional in-core `memory/` and `integrations/lce*.py`?** → Read [docs/adr/0036-memory-authority-consolidates-on-mr-mem.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/adr/0036-memory-authority-consolidates-on-mr-mem.md)
+- **Want the ownership split between Agent Host, `Agent-WorkBench`, `Mind-Runtime`, and `MR-Mem`?** → Read [docs/integrations/WORKBENCH_DESIGN_RATIONALE.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/integrations/WORKBENCH_DESIGN_RATIONALE.md)
+
+**Authority Order:** current source code (`src/`) → executable tests & runtime config (`pyproject.toml`) → accepted ADRs (`docs/adr/`) & specs → historical design records (`PROJECT-HISTORY.md`, `docs/case-studies/`).
+
+**Do-Not-Confuse / Trap Warnings:**
+- `historical/` is frozen offline tooling and evidence — NOT an active runtime contract, online import, or default verification surface.
+- `src/mind_runtime/memory/` (in-core store) and `src/mind_runtime/integrations/lce*.py` are deliberate transitional double-tracks retired step-by-step under `ADR-0036`; do not delete or rewire them ad hoc.
+- Public Git history is a cleaned publication baseline (see `PROJECT-HISTORY.md`); never fabricate or backdate pre-publication commits.
+
+## Quickstart & Verification
+
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest -q                    # 3,524 collected offline tests (-m "not live" default)
+python scripts/check_ruff_baseline.py  # Ruff monotonic baseline (incl. BLE001, C901)
+python scripts/check_mypy_baseline.py  # Strict mypy monotonic baseline
+```
+
+Standalone HTTP server (`:8881`) and optional seam tests (when `MR-Mem` is installed):
+
+```bash
+MR_HTTP_REQUIRE_ADMIN_TOKEN=1 MR_HTTP_TOKEN="<token>" MR_HTTP_ADMIN_TOKEN="<admin-token>" \
+  mind-runtime-server --host 127.0.0.1 --port 8881
+python -m pytest -q xiyue/tests
+python -m pytest historical/tests -q
+```
+
+## Documentation
+
+- [AGENTS.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/AGENTS.md): Authority hierarchy, change-control law, test discipline, and Ruff/mypy ratchets.
+- [ARCHITECTURE.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/ARCHITECTURE.md): One-page package map, turn HTTP contract, MR-Mem seam, and known pitfalls.
+- [README.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/README.md): Runtime overview, quickstart, Docker deployment, and explicit scope limits.
+- [docs/TECHNICAL_REFERENCE.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/TECHNICAL_REFERENCE.md): Complete env-var matrix, Mermaid topology, proactive ledger, and memory projections.
+- [docs/mr-mem-core.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/mr-mem-core.md): Dual-mode `MR-Mem` sidecar, inline `<mr_mem_proposal>`, and `TrueSpanInspirationPort` contract.
+- [docs/architecture/MR_ARCHITECTURE_LOCK_v1_1.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/architecture/MR_ARCHITECTURE_LOCK_v1_1.md): Product ontology and Soul/Body authority freeze.
+- [docs/adr/0036-memory-authority-consolidates-on-mr-mem.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/adr/0036-memory-authority-consolidates-on-mr-mem.md): Staged retirement plan for transitional in-core memory paths.
+- [docs/integrations/WORKBENCH_DESIGN_RATIONALE.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/integrations/WORKBENCH_DESIGN_RATIONALE.md): Ownership split across Host, WorkBench, Mind-Runtime, and MR-Mem.
+- [PROJECT-HISTORY.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/PROJECT-HISTORY.md): Public publication-baseline boundary and architectural lineage.
+
+## Optional
+
+- [docs/design-philosophy.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/design-philosophy.md): Core design philosophy and authority rationale.
+- [docs/architecture/STATEBAR_MR_INTEGRATION.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/architecture/STATEBAR_MR_INTEGRATION.md): Statebar integration and layered projection contract.
+- [docs/architecture/MR_SEMANTIC_EXECUTOR_BOUNDARY_V1.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/architecture/MR_SEMANTIC_EXECUTOR_BOUNDARY_V1.md): Online vs offline semantic executor separation.
+- [docs/adr/0020-runtime-identity-binding-storage-isolation.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/adr/0020-runtime-identity-binding-storage-isolation.md): Physical storage isolation per runtime binding.
+- [docs/adr/0034-body-owned-online-semantics-and-decision-model-option.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/adr/0034-body-owned-online-semantics-and-decision-model-option.md): Body-owned online semantics and optional `DecisionModelPort`.
+- [xiyue/SEMANTIC_DELTA_V1.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/xiyue/SEMANTIC_DELTA_V1.md): Hermes host `SemanticDelta` protocol contract.
+- [historical/README.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/historical/README.md): Frozen offline historical curation and rebuild tooling guide.
+- [Portfolio Master Guide (Jasonatafricanow)](https://github.com/Jasonatafricanow/Jasonatafricanow/blob/main/llms.txt): Cross-repo reading map for all 20 repositories in the stack.

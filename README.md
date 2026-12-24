@@ -6,6 +6,8 @@
 ![Storage](https://img.shields.io/badge/storage-SQLite-003B57?logo=sqlite&logoColor=white)
 ![Tests](https://img.shields.io/badge/tests-3%2C524%20collected-2e7d4f)
 
+[LLM Guide (llms.txt)](llms.txt)
+
 **A persistent cognitive runtime where the LLM proposes changes, and deterministic Python code decides what actually commits to SQLite — across turns, crashes, and container restarts.**
 
 <p align="center">
